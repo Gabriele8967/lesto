@@ -1,0 +1,528 @@
+#include "GitClient.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcessEnvironment>
+#include <QStandardPaths>
+
+GitClient::GitClient(QObject *parent) : QObject(parent)
+{
+    m_gitExe = QStandardPaths::findExecutable(QStringLiteral("git"));
+    m_refreshTimer.setSingleShot(true);
+    connect(&m_refreshTimer, &QTimer::timeout, this, &GitClient::refreshStatusNow);
+}
+
+GitClient::~GitClient()
+{
+    m_refreshTimer.stop();
+    const auto procs = findChildren<QProcess *>();
+    for (QProcess *p : procs) {
+        p->disconnect(this);
+        if (p->state() != QProcess::NotRunning) {
+            p->kill();
+            p->waitForFinished(500);
+        }
+    }
+}
+
+void GitClient::setRepositoryDir(const QString &dirPath)
+{
+    m_repoDir = dirPath.isEmpty() ? QString() : QDir(dirPath).absolutePath();
+    m_lastStatus = GitStatusSnapshot{};
+    m_lastStatus.gitAvailable = !m_gitExe.isEmpty();
+    if (!m_repoDir.isEmpty())
+        refreshStatusNow();
+    else
+        emit statusUpdated(m_lastStatus);
+}
+
+void GitClient::scheduleRefresh(int delayMs)
+{
+    if (m_repoDir.isEmpty())
+        return;
+    m_refreshTimer.start(delayMs);
+}
+
+void GitClient::runGitAsync(const QString &cwd, const QStringList &args, DoneCallback cb)
+{
+    if (m_gitExe.isEmpty()) {
+        cb({false, 127, {}, tr("Git non trovato nel sistema.")});
+        return;
+    }
+    auto *p = new QProcess(this);
+    p->setWorkingDirectory(cwd);
+    p->setProgram(m_gitExe);
+    p->setArguments(args);
+
+    // Usa il gestore di credenziali di sistema senza bloccarsi su prompt da terminale
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+    env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+    p->setProcessEnvironment(env);
+
+    connect(p, &QProcess::finished, this, [p, cb = std::move(cb)](int code, QProcess::ExitStatus st) {
+        GitCommandResult r;
+        r.exitCode = code;
+        r.ok = (st == QProcess::NormalExit && code == 0);
+        r.stdoutText = QString::fromUtf8(p->readAllStandardOutput());
+        r.stderrText = QString::fromUtf8(p->readAllStandardError());
+        p->deleteLater();
+        cb(r);
+    });
+    connect(p, &QProcess::errorOccurred, this, [p](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart)
+            p->deleteLater();
+    });
+    p->start();
+}
+
+void GitClient::enqueueWrite(std::function<void(std::function<void()>)> task)
+{
+    m_writeQueue.enqueue(std::move(task));
+    if (!m_writeActive)
+        drainWriteQueue();
+}
+
+void GitClient::drainWriteQueue()
+{
+    if (m_writeActive)
+        return;
+    if (m_writeQueue.isEmpty()) {
+        refreshStatusNow();
+        return;
+    }
+    m_writeActive = true;
+    auto task = m_writeQueue.dequeue();
+    task([this] {
+        m_writeActive = false;
+        drainWriteQueue();
+    });
+}
+
+GitStatusSnapshot GitClient::parsePorcelainV2(const QByteArray &raw, const QString &repoRoot)
+{
+    GitStatusSnapshot snap;
+    snap.isRepo = true;
+    snap.repoRoot = repoRoot;
+
+    const QList<QByteArray> entries = raw.split('\0');
+    for (int i = 0; i < entries.size(); ++i) {
+        const QByteArray &e = entries.at(i);
+        if (e.isEmpty())
+            continue;
+        if (e.startsWith("# ")) {
+            const QString line = QString::fromUtf8(e);
+            if (line.startsWith(QLatin1String("# branch.head "))) {
+                snap.branch = line.mid(14).trimmed();
+                if (snap.branch == QLatin1String("(detached)"))
+                    snap.branch = QStringLiteral("HEAD scollegato");
+            } else if (line.startsWith(QLatin1String("# branch.oid "))) {
+                if (line.mid(13).trimmed() == QLatin1String("(initial)"))
+                    snap.unbornHead = true;
+            } else if (line.startsWith(QLatin1String("# branch.upstream "))) {
+                snap.upstream = line.mid(18).trimmed();
+            } else if (line.startsWith(QLatin1String("# branch.ab "))) {
+                const QStringList parts = line.mid(12).trimmed().split(' ', Qt::SkipEmptyParts);
+                for (const QString &p : parts) {
+                    if (p.startsWith('+'))
+                        snap.ahead = p.mid(1).toInt();
+                    else if (p.startsWith('-'))
+                        snap.behind = p.mid(1).toInt();
+                }
+            }
+            continue;
+        }
+
+        if (e.startsWith("? ")) {
+            GitFileEntry fe;
+            fe.relPath = QString::fromUtf8(e.mid(2));
+            fe.untracked = true;
+            fe.indexStatus = '?';
+            fe.workTreeStatus = '?';
+            snap.files.push_back(fe);
+            continue;
+        }
+
+        if (e.startsWith("1 ") && e.size() > 4) {
+            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            int spaceCount = 0;
+            int pathStart = -1;
+            for (int k = 0; k < e.size(); ++k) {
+                if (e.at(k) == ' ') {
+                    if (++spaceCount == 8) {
+                        pathStart = k + 1;
+                        break;
+                    }
+                }
+            }
+            if (pathStart > 0) {
+                GitFileEntry fe;
+                fe.indexStatus = QChar(e.at(2));
+                fe.workTreeStatus = QChar(e.at(3));
+                fe.relPath = QString::fromUtf8(e.mid(pathStart));
+                snap.files.push_back(fe);
+            }
+            continue;
+        }
+
+        if (e.startsWith("2 ") && e.size() > 4) {
+            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>
+            int spaceCount = 0;
+            int pathStart = -1;
+            for (int k = 0; k < e.size(); ++k) {
+                if (e.at(k) == ' ') {
+                    if (++spaceCount == 9) {
+                        pathStart = k + 1;
+                        break;
+                    }
+                }
+            }
+            if (pathStart > 0) {
+                GitFileEntry fe;
+                fe.indexStatus = QChar(e.at(2));
+                fe.workTreeStatus = QChar(e.at(3));
+                fe.relPath = QString::fromUtf8(e.mid(pathStart));
+                if (i + 1 < entries.size())
+                    fe.origPath = QString::fromUtf8(entries.at(++i));
+                snap.files.push_back(fe);
+            }
+            continue;
+        }
+
+        if (e.startsWith("u ") && e.size() > 4) {
+            // Unmerged: u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+            int spaceCount = 0;
+            int pathStart = -1;
+            for (int k = 0; k < e.size(); ++k) {
+                if (e.at(k) == ' ') {
+                    if (++spaceCount == 10) {
+                        pathStart = k + 1;
+                        break;
+                    }
+                }
+            }
+            if (pathStart > 0) {
+                GitFileEntry fe;
+                fe.indexStatus = QChar(e.at(2));
+                fe.workTreeStatus = QChar(e.at(3));
+                fe.unmerged = true;
+                fe.relPath = QString::fromUtf8(e.mid(pathStart));
+                snap.files.push_back(fe);
+            }
+        }
+    }
+    return snap;
+}
+
+QStringList GitClient::parseCheckoutConflictFiles(const QString &stderrText)
+{
+    QStringList files;
+    bool collecting = false;
+    for (const QString &raw : stderrText.split('\n')) {
+        if (raw.contains(QLatin1String("overwritten by checkout")) ||
+            raw.contains(QLatin1String("overwritten by merge")) ||
+            raw.contains(QLatin1String("would be overwritten"))) {
+            collecting = true;
+            continue;
+        }
+        if (collecting) {
+            if (raw.startsWith('\t')) {
+                files << raw.trimmed();
+            } else if (!raw.trimmed().isEmpty()) {
+                collecting = false;
+            }
+        }
+    }
+    return files;
+}
+
+void GitClient::refreshStatusNow()
+{
+    if (m_repoDir.isEmpty())
+        return;
+    if (m_statusInFlight) {
+        m_statusQueued = true;
+        return;
+    }
+    m_statusInFlight = true;
+    m_statusQueued = false;
+
+    const QString cwd = m_repoDir;
+    // Lettura diretta con --porcelain=v2 --branch -z (spec §5): veloce e non contatta il remoto!
+    if (m_gitExe.isEmpty()) {
+        m_statusInFlight = false;
+        m_lastStatus = GitStatusSnapshot{};
+        m_lastStatus.gitAvailable = false;
+        emit statusUpdated(m_lastStatus);
+        return;
+    }
+
+    auto *p = new QProcess(this);
+    p->setWorkingDirectory(cwd);
+    p->setProgram(m_gitExe);
+    p->setArguments({QStringLiteral("--no-optional-locks"), QStringLiteral("status"),
+                     QStringLiteral("--porcelain=v2"), QStringLiteral("--branch"), QStringLiteral("-z")});
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+    p->setProcessEnvironment(env);
+
+    connect(p, &QProcess::finished, this, [this, p, cwd](int code, QProcess::ExitStatus st) {
+        const QByteArray out = p->readAllStandardOutput();
+        const QString err = QString::fromUtf8(p->readAllStandardError());
+        p->deleteLater();
+
+        m_statusInFlight = false;
+        if (cwd == m_repoDir) {
+            if (st == QProcess::NormalExit && code == 0) {
+                m_lastStatus = parsePorcelainV2(out, cwd);
+            } else {
+                m_lastStatus = GitStatusSnapshot{};
+                m_lastStatus.isRepo = false;
+                m_lastStatus.error = err.trimmed();
+            }
+            emit statusUpdated(m_lastStatus);
+        }
+        if (m_statusQueued)
+            refreshStatusNow();
+    });
+    p->start();
+}
+
+void GitClient::requestFileDiff(const QString &relPath, bool untracked)
+{
+    if (m_repoDir.isEmpty() || relPath.isEmpty())
+        return;
+
+    if (untracked) {
+        QFile f(QDir(m_repoDir).filePath(relPath));
+        QString fakeDiff;
+        if (f.open(QIODevice::ReadOnly)) {
+            const QByteArray data = f.read(512 * 1024);
+            if (data.contains('\0')) {
+                fakeDiff = tr("(File binario non tracciato)");
+            } else {
+                QStringList lines = QString::fromUtf8(data).split('\n');
+                QStringList out;
+                out << QStringLiteral("+++ b/") + relPath;
+                out << QStringLiteral("@@ -0,0 +1,%1 @@").arg(lines.size());
+                for (const QString &l : lines)
+                    out << '+' + l;
+                fakeDiff = out.join('\n');
+            }
+        }
+        emit fileDiffReady(relPath, {}, fakeDiff);
+        return;
+    }
+
+    auto state = std::make_shared<std::pair<QString, QString>>();
+    auto remaining = std::make_shared<int>(2);
+    auto finish = [this, relPath, state, remaining] {
+        if (--(*remaining) == 0)
+            emit fileDiffReady(relPath, state->first, state->second);
+    };
+
+    runGitAsync(m_repoDir, {QStringLiteral("diff"), QStringLiteral("--cached"), QStringLiteral("--no-color"),
+                            QStringLiteral("--"), relPath},
+                [state, finish](const GitCommandResult &r) {
+                    state->first = r.stdoutText;
+                    finish();
+                });
+    runGitAsync(m_repoDir, {QStringLiteral("diff"), QStringLiteral("--no-color"), QStringLiteral("--"), relPath},
+                [state, finish](const GitCommandResult &r) {
+                    state->second = r.stdoutText;
+                    finish();
+                });
+}
+
+void GitClient::initRepository()
+{
+    if (m_repoDir.isEmpty())
+        return;
+    enqueueWrite([this, dir = m_repoDir](std::function<void()> done) {
+        runGitAsync(dir, {QStringLiteral("init")}, [this, done](const GitCommandResult &r) {
+            emit operationFinished(tr("Inizializza"), r.ok, r.ok ? tr("Repository Git inizializzato.") : r.stderrText.trimmed());
+            refreshStatusNow();
+            done();
+        });
+    });
+}
+
+void GitClient::cloneRepository(const QString &url, const QString &destDir)
+{
+    if (url.trimmed().isEmpty() || destDir.trimmed().isEmpty())
+        return;
+    const QString parentDir = QFileInfo(destDir).absolutePath();
+    QDir().mkpath(parentDir);
+    enqueueWrite([this, url, destDir, parentDir](std::function<void()> done) {
+        runGitAsync(parentDir, {QStringLiteral("clone"), url, destDir}, [this, destDir, done](const GitCommandResult &r) {
+            emit operationFinished(tr("Clona"), r.ok,
+                                   r.ok ? tr("Repository clonato in %1").arg(destDir) : r.stderrText.trimmed());
+            if (r.ok)
+                emit repositoryCloned(destDir);
+            done();
+        });
+    });
+}
+
+void GitClient::stageFile(const QString &relPath)
+{
+    if (m_repoDir.isEmpty() || relPath.isEmpty())
+        return;
+    enqueueWrite([this, dir = m_repoDir, relPath](std::function<void()> done) {
+        runGitAsync(dir, {QStringLiteral("add"), QStringLiteral("--"), relPath}, [this, done](const GitCommandResult &r) {
+            if (!r.ok)
+                emit operationFinished(tr("Prepara file"), false, r.stderrText.trimmed());
+            done();
+        });
+    });
+}
+
+void GitClient::unstageFile(const QString &relPath)
+{
+    if (m_repoDir.isEmpty() || relPath.isEmpty())
+        return;
+    const bool unborn = m_lastStatus.unbornHead;
+    enqueueWrite([this, dir = m_repoDir, relPath, unborn](std::function<void()> done) {
+        const QStringList args = unborn
+                                     ? QStringList{QStringLiteral("rm"), QStringLiteral("--cached"), QStringLiteral("--"), relPath}
+                                     : QStringList{QStringLiteral("reset"), QStringLiteral("-q"), QStringLiteral("HEAD"),
+                                                   QStringLiteral("--"), relPath};
+        runGitAsync(dir, args, [this, done](const GitCommandResult &r) {
+            if (!r.ok)
+                emit operationFinished(tr("Rimuovi dall'indice"), false, r.stderrText.trimmed());
+            done();
+        });
+    });
+}
+
+void GitClient::commitStaged(const QString &message)
+{
+    if (m_repoDir.isEmpty() || message.trimmed().isEmpty())
+        return;
+    enqueueWrite([this, dir = m_repoDir, msg = message.trimmed()](std::function<void()> done) {
+        runGitAsync(dir, {QStringLiteral("commit"), QStringLiteral("-m"), msg}, [this, done](const GitCommandResult &r) {
+            const QString info = r.ok ? r.stdoutText.section('\n', 0, 0).trimmed() : r.stderrText.trimmed();
+            emit operationFinished(tr("Commit locale"), r.ok, info);
+            refreshStatusNow();
+            done();
+        });
+    });
+}
+
+void GitClient::pushExplicit(const QString &remote, const QString &branch)
+{
+    if (m_repoDir.isEmpty())
+        return;
+    // MAI push forzato (--force)! (spec §5)
+    enqueueWrite([this, dir = m_repoDir, remote, branch](std::function<void()> done) {
+        QStringList args{QStringLiteral("push")};
+        if (!remote.isEmpty() && !branch.isEmpty())
+            args << QStringLiteral("-u") << remote << branch;
+        runGitAsync(dir, args, [this, done](const GitCommandResult &r) {
+            const QString msg = (r.stderrText + '\n' + r.stdoutText).trimmed();
+            emit pushFinished(r.ok, r.ok ? tr("Pubblicazione riuscita.") : msg);
+            refreshStatusNow();
+            done();
+        });
+    });
+}
+
+void GitClient::updateFastForward()
+{
+    if (m_repoDir.isEmpty())
+        return;
+    enqueueWrite([this, dir = m_repoDir](std::function<void()> done) {
+        // 1) Fetch remoto
+        runGitAsync(dir, {QStringLiteral("fetch"), QStringLiteral("--prune")}, [this, dir, done](const GitCommandResult &fr) {
+            if (!fr.ok) {
+                emit updateFinished(UpdateOutcome::Error, fr.stderrText.trimmed());
+                done();
+                return;
+            }
+            // 2) Avanza SOLO se fast-forward possibile; se i rami divergono conserva lo stato!
+            runGitAsync(dir, {QStringLiteral("merge"), QStringLiteral("--ff-only"), QStringLiteral("@{u}")},
+                        [this, done](const GitCommandResult &mr) {
+                            if (mr.ok) {
+                                const bool already = mr.stdoutText.contains(QLatin1String("Already up to date"));
+                                emit updateFinished(already ? UpdateOutcome::UpToDate : UpdateOutcome::FastForwarded,
+                                                    already ? tr("Il ramo è già aggiornato.")
+                                                            : tr("Aggiornamento fast-forward completato."));
+                            } else if (mr.stderrText.contains(QLatin1String("no upstream")) ||
+                                       mr.stderrText.contains(QLatin1String("no tracking"))) {
+                                emit updateFinished(UpdateOutcome::NoUpstream,
+                                                    tr("Questo ramo non ha un ramo remoto collegato: usa Pubblica per impostarlo."));
+                            } else if (mr.stderrText.contains(QLatin1String("Not possible to fast-forward")) ||
+                                       mr.stderrText.contains(QLatin1String("diverged"))) {
+                                emit updateFinished(
+                                    UpdateOutcome::Diverged,
+                                    tr("I rami locale e remoto divergono: nessuna modifica è stata toccata.\n"
+                                       "Opzioni dal terminale: 'git rebase @{u}' per riapplicare i commit locali "
+                                       "oppure 'git merge @{u}' per creare un commit di unione."));
+                            } else {
+                                emit updateFinished(UpdateOutcome::Error, mr.stderrText.trimmed());
+                            }
+                            refreshStatusNow();
+                            done();
+                        });
+        });
+    });
+}
+
+void GitClient::listBranches()
+{
+    if (m_repoDir.isEmpty())
+        return;
+    runGitAsync(m_repoDir, {QStringLiteral("branch"), QStringLiteral("--format=%(HEAD)|%(refname:short)")},
+                [this](const GitCommandResult &r) {
+                    QStringList branches;
+                    QString current;
+                    if (r.ok) {
+                        for (const QString &line : r.stdoutText.split('\n', Qt::SkipEmptyParts)) {
+                            const QStringList p = line.split('|');
+                            if (p.size() >= 2) {
+                                const QString b = p.at(1).trimmed();
+                                branches << b;
+                                if (p.at(0).trimmed() == QLatin1String("*"))
+                                    current = b;
+                            }
+                        }
+                    }
+                    emit branchesReady(branches, current);
+                });
+}
+
+void GitClient::createBranch(const QString &branchName)
+{
+    if (m_repoDir.isEmpty() || branchName.trimmed().isEmpty())
+        return;
+    enqueueWrite([this, dir = m_repoDir, b = branchName.trimmed()](std::function<void()> done) {
+        runGitAsync(dir, {QStringLiteral("checkout"), QStringLiteral("-b"), b}, [this, b, done](const GitCommandResult &r) {
+            emit operationFinished(tr("Nuovo ramo"), r.ok,
+                                   r.ok ? tr("Creato e attivato il ramo %1.").arg(b) : r.stderrText.trimmed());
+            refreshStatusNow();
+            done();
+        });
+    });
+}
+
+void GitClient::checkoutBranch(const QString &branchName)
+{
+    if (m_repoDir.isEmpty() || branchName.trimmed().isEmpty())
+        return;
+    enqueueWrite([this, dir = m_repoDir, b = branchName.trimmed()](std::function<void()> done) {
+        runGitAsync(dir, {QStringLiteral("checkout"), b}, [this, b, done](const GitCommandResult &r) {
+            if (r.ok) {
+                emit operationFinished(tr("Cambia ramo"), true, tr("Passato al ramo %1.").arg(b));
+            } else {
+                const QStringList conflicts = parseCheckoutConflictFiles(r.stderrText);
+                if (!conflicts.isEmpty())
+                    emit checkoutConflict(b, conflicts, r.stderrText.trimmed());
+                else
+                    emit operationFinished(tr("Cambia ramo"), false, r.stderrText.trimmed());
+            }
+            refreshStatusNow();
+            done();
+        });
+    });
+}

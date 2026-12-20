@@ -156,10 +156,15 @@ private slots:
         win.editor()->setText(txt);
         QVERIFY(win.editor()->isModified());
 
-        QVERIFY(spinUntil([&] {
+        QVERIFY2(spinUntil([&] {
             return win.lastShownRevision() == win.editor()->revision() &&
                    win.preview()->state() == PreviewController::State::Idle;
-        }, 25000));
+        }, 25000), qPrintable(QString("shown=%1 edRev=%2 state=%3 ok=%4 err=%5")
+                                  .arg(win.lastShownRevision())
+                                  .arg(win.editor()->revision())
+                                  .arg(int(win.preview()->state()))
+                                  .arg(win.lastResult().ok)
+                                  .arg(win.errorText())));
         QVERIFY(win.lastResult().ok);
         QVERIFY(pdfText(win.lastResult().pdfPath).contains("98765"));
 

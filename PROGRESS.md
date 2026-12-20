@@ -57,11 +57,11 @@ Le voci vengono spuntate `[x]` solo dopo esecuzione e verifica reale.
 
 ## Fase 4 · Git in un solo pannello
 
-- [ ] **§5** Backend Git CLI asincrono (`git status --porcelain=v2 --branch -z`, lettura locale senza rete, aggiornamenti raggruppati, serializzazione scritture per repository, nessun push forzato/reset/scarto automatico) — `src/GitClient.cpp` — verifica: `unit_tests` + `phase4_tests`.
-- [ ] **§5** Pannello Git: indicatore `Git · <branch> · <N>`, **Inizializza** e **Clona** se manca repo, spunta a tre stati (non preparato / parziale / preparato) con conservazione selezioni esterne — `src/GitPanel.cpp` — verifica: `phase4_tests`.
-- [ ] **§5** Differenze riga per riga al clic su un file, con chiara distinzione tra modifiche preparate nell'indice e modifiche ancora da preparare — `src/DiffView.cpp`, `src/GitPanel.cpp` — verifica: `phase4_tests` + schermate Xvfb.
-- [ ] **§5** **Commit locale** (riepilogo aggiornato dell'indice, messaggio obbligatorio), **Pubblica** (mostra ramo e destinazione, push esplicito, se respinto conserva il commit locale e diventa **Riprova pubblicazione**), **Aggiorna** (fetch + fast-forward only, spiega le opzioni se divergono) — `src/GitPanel.cpp` — verifica: `phase4_tests`.
-- [ ] **§5** Gestione rami (ricerca, creazione, cambio ramo; elenco esplicito dei file confliggenti in caso di modifiche incompatibili) — `src/GitPanel.cpp` — verifica: `phase4_tests`.
+- [x] **§5** Backend Git CLI asincrono (`git --no-optional-locks status --porcelain=v2 --branch -z`, lettura locale senza rete, aggiornamenti raggruppati, serializzazione scritture per repository, nessun push forzato/reset/scarto automatico) — `src/GitClient.cpp` — verificato da `unit_tests::gitPorcelainV2AndConflicts` e `phase4_tests::partialCommitBranchesRejectedPushAndDivergedUpdate`.
+- [x] **§5** Pannello Git: indicatore `Git · <branch> · <N>`, **Inizializza** e **Clona** se manca repo, spunta a tre stati (non preparato / parziale / preparato) con conservazione selezioni esterne — `src/GitPanel.cpp`, `src/MainWindow.cpp` — verificato da `phase4_tests::partialCommitBranchesRejectedPushAndDivergedUpdate`.
+- [x] **§5** Differenze riga per riga al clic su un file, con chiara distinzione tra modifiche preparate nell'indice e modifiche ancora da preparare — `src/DiffView.cpp`, `src/GitPanel.cpp`, `src/MainWindow.cpp` — verificato da `phase4_tests::partialCommitBranchesRejectedPushAndDivergedUpdate`.
+- [x] **§5** **Commit locale** (riepilogo aggiornato dell'indice, messaggio obbligatorio), **Pubblica** (mostra ramo e destinazione, push esplicito, se respinto conserva il commit locale e diventa **Riprova pubblicazione**), **Aggiorna** (fetch + fast-forward only, spiega le opzioni se divergono) — `src/GitPanel.cpp`, `src/GitClient.cpp` — verificato da `phase4_tests::partialCommitBranchesRejectedPushAndDivergedUpdate`.
+- [x] **§5** Gestione rami (ricerca, creazione, cambio ramo; elenco esplicito dei file confliggenti in caso di modifiche incompatibili) — `src/GitPanel.cpp`, `src/GitClient.cpp` — verificato da `unit_tests::gitPorcelainV2AndConflicts` e `phase4_tests::partialCommitBranchesRejectedPushAndDivergedUpdate`.
 
 ---
 

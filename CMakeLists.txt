@@ -30,6 +30,8 @@ add_library(lesto_core STATIC
   src/CompletionIndex.cpp
   src/DiffView.cpp
   src/FileExplorer.cpp
+  src/GitClient.cpp
+  src/GitPanel.cpp
   src/LanguageProfile.cpp
   src/LanguageSelector.cpp
   src/LatexContext.cpp
@@ -94,5 +96,9 @@ add_executable(phase3_tests tests/phase3_tests.cpp)
 target_link_libraries(phase3_tests PRIVATE lesto_core Qt6::Test)
 add_test(NAME phase3_tests COMMAND phase3_tests)
 
-set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests PROPERTIES
+add_executable(phase4_tests tests/phase4_tests.cpp)
+target_link_libraries(phase4_tests PRIVATE lesto_core Qt6::Test)
+add_test(NAME phase4_tests COMMAND phase4_tests)
+
+set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

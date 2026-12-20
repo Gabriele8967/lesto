@@ -1,6 +1,7 @@
 #include "CompletionIndex.h"
 #include "DiffView.h"
 #include "FileExplorer.h"
+#include "GitClient.h"
 #include "LanguageProfile.h"
 #include "LatexContext.h"
 #include "LogParser.h"
@@ -318,6 +319,37 @@ private slots:
         const QStringList rTargets = RunController::detectProjectTargets(dir.path(), "rust");
         QVERIFY(rTargets.contains("Cargo --bin primo"));
         QVERIFY(rTargets.contains("Cargo --bin secondo"));
+    }
+
+    void gitPorcelainV2AndConflicts()
+    {
+        QByteArray raw;
+        raw += "# branch.oid 1234567890abcdef"; raw.append('\0');
+        raw += "# branch.head sviluppo"; raw.append('\0');
+        raw += "# branch.upstream origin/sviluppo"; raw.append('\0');
+        raw += "# branch.ab +2 -1"; raw.append('\0');
+        raw += "1 M. N... 100644 100644 100644 aaa bbb src/staged.c"; raw.append('\0');
+        raw += "1 MM N... 100644 100644 100644 aaa bbb src/partial.c"; raw.append('\0');
+        raw += "1 .M N... 100644 100644 100644 aaa bbb src/unstaged.c"; raw.append('\0');
+        raw += "? nuovo.py"; raw.append('\0');
+
+        const GitStatusSnapshot st = GitClient::parsePorcelainV2(raw, "/repo");
+        QCOMPARE(st.branch, QString("sviluppo"));
+        QCOMPARE(st.upstream, QString("origin/sviluppo"));
+        QCOMPARE(st.ahead, 2);
+        QCOMPARE(st.behind, 1);
+        QCOMPARE(st.files.size(), 4);
+        QCOMPARE(st.files[0].checkState(), Qt::Checked);
+        QCOMPARE(st.files[1].checkState(), Qt::PartiallyChecked);
+        QCOMPARE(st.files[2].checkState(), Qt::Unchecked);
+        QCOMPARE(st.files[3].checkState(), Qt::Unchecked);
+        QVERIFY(st.files[3].untracked);
+
+        const QString err = "error: Your local changes to the following files would be overwritten by checkout:\n"
+                            "\tsrc/main.c\n"
+                            "\tREADME.md\n"
+                            "Please commit your changes or stash them before you switch branches.\n";
+        QCOMPARE(GitClient::parseCheckoutConflictFiles(err), QStringList({"src/main.c", "README.md"}));
     }
 };
 

@@ -4,6 +4,7 @@
 #include "Clock.h"
 #include "DiffView.h"
 #include "FileExplorer.h"
+#include "GitPanel.h"
 #include "LanguageProfile.h"
 #include "LanguageSelector.h"
 #include "LatexContext.h"
@@ -328,15 +329,31 @@ void MainWindow::buildUi()
     m_sidebarStack = new QStackedWidget;
     m_explorer = new FileExplorer;
     m_searchPanel = new SearchPanel;
-    m_gitPlaceholder = new QWidget;
-    auto *gpl = new QVBoxLayout(m_gitPlaceholder);
-    gpl->addWidget(new QLabel(tr("Pannello Git (in attivazione nella fase 4)")));
-    gpl->addStretch();
+    m_gitPanel = new GitPanel;
 
     m_sidebarStack->addWidget(m_explorer);
     m_sidebarStack->addWidget(m_searchPanel);
-    m_sidebarStack->addWidget(m_gitPlaceholder);
+    m_sidebarStack->addWidget(m_gitPanel);
     sbl->addWidget(m_sidebarStack, 1);
+
+    connect(m_gitPanel, &GitPanel::statusSummaryChanged, this, [this](const QString &branch, int count, bool isRepo) {
+        if (!isRepo) {
+            m_gitBtn->setText(tr("Git"));
+        } else if (count > 0) {
+            m_gitBtn->setText(tr("Git · %1 · %2").arg(branch.isEmpty() ? QStringLiteral("HEAD") : branch).arg(count));
+        } else {
+            m_gitBtn->setText(tr("Git · %1").arg(branch.isEmpty() ? QStringLiteral("HEAD") : branch));
+        }
+    });
+    connect(m_gitPanel, &GitPanel::showDiffRequested, this,
+            [this](const QString &relPath, const QString &stagedDiff, const QString &unstagedDiff) {
+                m_diffTitle->setText(tr("Differenze Git — %1").arg(relPath));
+                m_gitDiffView->setUnifiedDiff(relPath, stagedDiff, unstagedDiff);
+                m_diffPane->show();
+            });
+    connect(m_gitPanel, &GitPanel::openClonedFolderRequested, this, [this](const QString &dirPath) {
+        openFolder(dirPath, false);
+    });
 
     connect(m_sbFilesBtn, &QToolButton::clicked, this, [this] { showSidebarView(SidebarView::Files); });
     connect(m_sbSearchBtn, &QToolButton::clicked, this, [this] { showSidebarView(SidebarView::Search); });
@@ -383,6 +400,29 @@ void MainWindow::buildUi()
     });
     m_workSplit->addWidget(m_tabs);
 
+    // Pannello Differenze Git (aperto al clic su un file nel pannello Git)
+    m_diffPane = new QWidget;
+    auto *diffLayout = new QVBoxLayout(m_diffPane);
+    diffLayout->setContentsMargins(0, 0, 0, 0);
+    diffLayout->setSpacing(0);
+    auto *diffHdr = new QWidget;
+    auto *dhl = new QHBoxLayout(diffHdr);
+    dhl->setContentsMargins(8, 3, 6, 3);
+    m_diffTitle = new QLabel(tr("Differenze Git"));
+    m_diffTitle->setStyleSheet(QStringLiteral("font-weight: 600;"));
+    dhl->addWidget(m_diffTitle, 1);
+    auto *diffClose = new QToolButton;
+    diffClose->setText(QStringLiteral("×"));
+    diffClose->setToolTip(tr("Chiudi vista differenze"));
+    connect(diffClose, &QToolButton::clicked, m_diffPane, &QWidget::hide);
+    dhl->addWidget(diffClose);
+    diffLayout->addWidget(diffHdr);
+    m_gitDiffView = new DiffView;
+    m_gitDiffView->setMinimumWidth(260);
+    diffLayout->addWidget(m_gitDiffView, 1);
+    m_diffPane->hide();
+    m_workSplit->addWidget(m_diffPane);
+
     // Pannello PDF (destra)
     m_pdfPane = new QWidget;
     auto *pdfLayout = new QVBoxLayout(m_pdfPane);
@@ -426,6 +466,7 @@ void MainWindow::buildUi()
     m_workSplit->addWidget(m_pdfPane);
     m_workSplit->setStretchFactor(0, 1);
     m_workSplit->setStretchFactor(1, 1);
+    m_workSplit->setStretchFactor(2, 1);
     m_pdfPane->hide();
 
     m_verticalSplit = new QSplitter(Qt::Vertical);
@@ -645,6 +686,10 @@ void MainWindow::applyTheme()
     m_pdf->applyTheme();
     if (m_bottomPanel)
         m_bottomPanel->applyTheme();
+    if (m_gitPanel)
+        m_gitPanel->applyTheme();
+    if (m_gitDiffView)
+        m_gitDiffView->applyTheme();
     for (EditorTab *t : m_tabList)
         if (t->editor)
             t->editor->applyTheme();
@@ -727,6 +772,7 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
     m_explorer->setRootPath(m_projectDir);
     m_searchPanel->setRootPath(m_projectDir);
     m_bottomPanel->setProjectDir(m_projectDir);
+    m_gitPanel->setProjectDir(m_projectDir);
     setSidebarVisible(true);
     showSidebarView(SidebarView::Files);
 
@@ -829,6 +875,7 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         m_explorer->setRootPath(m_projectDir);
         m_searchPanel->setRootPath(m_projectDir);
         m_bottomPanel->setProjectDir(m_projectDir);
+        m_gitPanel->setProjectDir(m_projectDir);
         updateProjectMenu();
     }
 
@@ -1236,6 +1283,8 @@ bool MainWindow::saveTab(int index, bool saveAs)
         if (LspClient *c = m_lsp->existingClientFor(t->languageId, rootDir))
             c->didSave(t->filePath);
     }
+    if (m_gitPanel)
+        m_gitPanel->scheduleRefresh();
     return true;
 }
 
@@ -2197,10 +2246,12 @@ void MainWindow::setViewMode(ViewMode mode)
         m_tabs->setVisible(mode != ViewMode::PdfOnly);
         m_pdfPane->setVisible(mode != ViewMode::SourceOnly);
         if (mode == ViewMode::Split) {
-            if (m_splitSizes.size() == 2 && m_splitSizes[0] > 0 && m_splitSizes[1] > 0)
-                m_workSplit->setSizes(m_splitSizes);
+            const int half = qMax(200, m_workSplit->width() / 2);
+            const int diffW = m_diffPane->isVisible() ? qMax(260, m_workSplit->width() / 3) : 0;
+            if (m_splitSizes.size() == 3 && m_splitSizes[0] > 0 && m_splitSizes[2] > 0)
+                m_workSplit->setSizes({m_splitSizes[0], diffW, m_splitSizes[2]});
             else
-                m_workSplit->setSizes({m_workSplit->width() / 2, m_workSplit->width() / 2});
+                m_workSplit->setSizes({half, diffW, half});
             enforceSmallScreenRule();
         }
         if (mode == ViewMode::PdfOnly)
@@ -2259,6 +2310,7 @@ bool MainWindow::fileLoaded() const
 
 QString MainWindow::statusText() const { return m_statusChip->text(); }
 QString MainWindow::errorText() const { return m_errorLabel->text(); }
+QString MainWindow::gitButtonText() const { return m_gitBtn ? m_gitBtn->text() : QString(); }
 
 void MainWindow::closeEvent(QCloseEvent *e)
 {

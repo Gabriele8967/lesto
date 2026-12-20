@@ -12,6 +12,7 @@
 class BottomPanel;
 class DiffView;
 class FileExplorer;
+class GitPanel;
 class LanguageSelectorPopup;
 class LatexEditor;
 class LspClient;
@@ -105,6 +106,9 @@ public:
     BottomPanel *bottomPanel() const { return m_bottomPanel; }
     RunController *runController() const { return m_runner; }
     LspManager *lspManager() const { return m_lsp; }
+    GitPanel *gitPanel() const { return m_gitPanel; }
+    DiffView *gitDiffView() const { return m_gitDiffView; }
+    QString gitButtonText() const;
     QString statusText() const;
     QString errorText() const;
     bool fileLoaded() const;
@@ -197,7 +201,10 @@ private:
     QStackedWidget *m_sidebarStack = nullptr;
     FileExplorer *m_explorer = nullptr;
     SearchPanel *m_searchPanel = nullptr;
-    QWidget *m_gitPlaceholder = nullptr;
+    GitPanel *m_gitPanel = nullptr;
+    QWidget *m_diffPane = nullptr;
+    QLabel *m_diffTitle = nullptr;
+    DiffView *m_gitDiffView = nullptr;
     QToolButton *m_sbFilesBtn = nullptr;
     QToolButton *m_sbSearchBtn = nullptr;
     QToolButton *m_sbGitBtn = nullptr;
