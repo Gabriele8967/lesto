@@ -715,6 +715,25 @@ FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
     m_replaceRow->hide();
     root->addWidget(m_replaceRow);
 
+    // Ordine di tabulazione logico in tutta la barra (Tab da Trova va subito a Sostituisci se visibile).
+    for (QWidget *w : {static_cast<QWidget *>(m_toggleReplaceBtn), static_cast<QWidget *>(m_caseBtn),
+                       static_cast<QWidget *>(m_wordBtn), static_cast<QWidget *>(m_regexBtn),
+                       static_cast<QWidget *>(m_prevBtn), static_cast<QWidget *>(m_nextBtn),
+                       static_cast<QWidget *>(m_closeBtn), static_cast<QWidget *>(m_replaceBtn),
+                       static_cast<QWidget *>(m_replaceAllBtn)}) {
+        w->setFocusPolicy(Qt::StrongFocus);
+    }
+    setTabOrder(m_toggleReplaceBtn, m_findEdit);
+    setTabOrder(m_findEdit, m_replaceEdit);
+    setTabOrder(m_replaceEdit, m_replaceBtn);
+    setTabOrder(m_replaceBtn, m_replaceAllBtn);
+    setTabOrder(m_replaceAllBtn, m_caseBtn);
+    setTabOrder(m_caseBtn, m_wordBtn);
+    setTabOrder(m_wordBtn, m_regexBtn);
+    setTabOrder(m_regexBtn, m_prevBtn);
+    setTabOrder(m_prevBtn, m_nextBtn);
+    setTabOrder(m_nextBtn, m_closeBtn);
+
     // Debounce su modifica editor: evita ricalcoli sincroni mentre l'utente digita (target ≤ 16 ms p95!)
     m_editReSearchTimer.setSingleShot(true);
     m_editReSearchTimer.setInterval(80);
@@ -1221,10 +1240,12 @@ void FindReplaceBar::applyTheme()
                       "QWidget#FindReplaceBar QToolButton { color: %4; background: transparent; border: 1px solid transparent;"
                       "  border-radius: 3px; padding: 2px 5px; }"
                       "QWidget#FindReplaceBar QToolButton:hover { background: %9; }"
+                      "QWidget#FindReplaceBar QToolButton:focus { border: 1px solid %7; }"
                       "QWidget#FindReplaceBar QToolButton:checked { background: %7; color: %10; border: 1px solid %7; }"
                       "QWidget#FindReplaceBar QPushButton { background: %3; color: %4; border: 1px solid %2;"
                       "  border-radius: 3px; padding: 3px 10px; }"
                       "QWidget#FindReplaceBar QPushButton:hover { background: %9; }"
+                      "QWidget#FindReplaceBar QPushButton:focus { border: 1px solid %7; }"
                       "QWidget#FindReplaceBar QPushButton:disabled { color: %8; }")
                       .arg(p.panelBg.name(), p.border.name(), p.surfaceBg.name(), p.fg.name(), p.selectionBg.name(),
                            p.selectionFg.name(), p.accentBg.name(), p.fgMuted.name(), p.hoverBg.name(),
@@ -1267,6 +1288,32 @@ void FindReplaceBar::keyPressEvent(QKeyEvent *event)
         return;
     }
     QWidget::keyPressEvent(event);
+}
+
+bool FindReplaceBar::focusNextPrevChild(bool next)
+{
+    const QList<QWidget *> chain = {
+        m_findEdit,  m_replaceEdit, m_replaceBtn, m_replaceAllBtn, m_caseBtn,          m_wordBtn,
+        m_regexBtn,  m_prevBtn,     m_nextBtn,    m_closeBtn,      m_toggleReplaceBtn,
+    };
+    QList<QWidget *> active;
+    active.reserve(chain.size());
+    for (QWidget *w : chain) {
+        if (w && w->isVisible() && w->isEnabled() && (w->focusPolicy() & Qt::TabFocus))
+            active.push_back(w);
+    }
+    if (active.isEmpty())
+        return QWidget::focusNextPrevChild(next);
+
+    QWidget *cur = QApplication::focusWidget();
+    const int idx = active.indexOf(cur);
+    const int nextIdx =
+        (idx < 0) ? (next ? 0 : active.size() - 1) : ((idx + (next ? 1 : -1) + active.size()) % active.size());
+    QWidget *target = active[nextIdx];
+    target->setFocus(next ? Qt::TabFocusReason : Qt::BacktabFocusReason);
+    if (auto *le = qobject_cast<QLineEdit *>(target))
+        le->selectAll();
+    return true;
 }
 
 // ------------------------------------------------------------------ GotoLineDialog

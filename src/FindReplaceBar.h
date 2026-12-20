@@ -93,6 +93,8 @@ public:
     QToolButton *regexButton() const { return m_regexBtn; }
     QToolButton *prevButton() const { return m_prevBtn; }
     QToolButton *nextButton() const { return m_nextBtn; }
+    QToolButton *closeButton() const { return m_closeBtn; }
+    QToolButton *toggleReplaceButton() const { return m_toggleReplaceBtn; }
     QPushButton *replaceButton() const { return m_replaceBtn; }
     QPushButton *replaceAllButton() const { return m_replaceAllBtn; }
     QLabel *countLabel() const { return m_countLabel; }
@@ -110,6 +112,7 @@ signals:
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
+    bool focusNextPrevChild(bool next) override;
 
 private:
     void startAsyncSearch(bool jumpToNearest);

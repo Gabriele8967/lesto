@@ -656,6 +656,95 @@ private slots:
         QTest::qWait(200);
         verifyEditorFocusAndCtrlJ("dopo Ctrl+P apri file");
     }
+
+    // 7. C2 (g1.sh): ordine di tabulazione logico in tutta la barra Trova/Sostituisci (Tab e Shift+Tab)
+    void findBarTabOrderForwardAndBackward()
+    {
+        MainWindow win;
+        win.resize(1100, 700);
+        showAndActivate(win);
+
+        LatexEditor *ed = win.editor();
+        QVERIFY(ed != nullptr);
+        ed->setText(QStringLiteral("alfa beta\nAlfa gamma\nalfabeto\nalfa\n"));
+        ed->setCursorPosition(0, 0);
+        ed->setFocus();
+        QCoreApplication::processEvents();
+
+        // Scenario g1.sh: Ctrl+H -> digita "alfa" -> Tab -> digita "omega" -> deve finire nel campo Sostituisci!
+        QTest::keyClick(ed, Qt::Key_H, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        FindReplaceBar *bar = win.findReplaceBar();
+        QVERIFY(bar && bar->isVisible() && bar->isReplaceMode());
+        QCOMPARE(QApplication::focusWidget(), static_cast<QWidget *>(bar->findInput()));
+
+        QTest::keyClicks(bar->findInput(), QStringLiteral("alfa"));
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 4; }, 3000));
+
+        // Tab dal campo Trova deve portare SUBITO al campo Sostituisci!
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
+        QCoreApplication::processEvents();
+        QCOMPARE(QApplication::focusWidget(), static_cast<QWidget *>(bar->replaceInput()));
+
+        QTest::keyClicks(bar->replaceInput(), QStringLiteral("omega"));
+        QCOMPARE(bar->replaceInput()->text(), QStringLiteral("omega"));
+
+        // Prosegue con Tab attraverso tutta la barra in ordine logico
+        const QList<QWidget *> expectedReplaceOrder = {
+            bar->replaceButton(),
+            bar->replaceAllButton(),
+            bar->caseButton(),
+            bar->wordButton(),
+            bar->regexButton(),
+            bar->prevButton(),
+            bar->nextButton(),
+            bar->closeButton(),
+        };
+        for (QWidget *w : expectedReplaceOrder) {
+            QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
+            QCoreApplication::processEvents();
+            QCOMPARE(QApplication::focusWidget(), w);
+        }
+
+        // Shift+Tab deve ripercorrere esattamente l'ordine inverso fino a Trova!
+        for (int i = expectedReplaceOrder.size() - 2; i >= 0; --i) {
+            QTest::keyClick(QApplication::focusWidget(), Qt::Key_Backtab, Qt::ShiftModifier);
+            QCoreApplication::processEvents();
+            QCOMPARE(QApplication::focusWidget(), expectedReplaceOrder[i]);
+        }
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_Backtab, Qt::ShiftModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(QApplication::focusWidget(), static_cast<QWidget *>(bar->replaceInput()));
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_Backtab, Qt::ShiftModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(QApplication::focusWidget(), static_cast<QWidget *>(bar->findInput()));
+
+        // Anche in modalità solo Trova (Ctrl+F), Tab passa logicamente ai toggle e alla navigazione
+        bar->setReplaceMode(false);
+        bar->findInput()->setFocus();
+        QCoreApplication::processEvents();
+        const QList<QWidget *> expectedFindOnlyOrder = {
+            bar->caseButton(),
+            bar->wordButton(),
+            bar->regexButton(),
+            bar->prevButton(),
+            bar->nextButton(),
+            bar->closeButton(),
+        };
+        for (QWidget *w : expectedFindOnlyOrder) {
+            QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab);
+            QCoreApplication::processEvents();
+            QCOMPARE(QApplication::focusWidget(), w);
+        }
+        for (int i = expectedFindOnlyOrder.size() - 2; i >= 0; --i) {
+            QTest::keyClick(QApplication::focusWidget(), Qt::Key_Backtab, Qt::ShiftModifier);
+            QCoreApplication::processEvents();
+            QCOMPARE(QApplication::focusWidget(), expectedFindOnlyOrder[i]);
+        }
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_Backtab, Qt::ShiftModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(QApplication::focusWidget(), static_cast<QWidget *>(bar->findInput()));
+    }
 };
 
 QTEST_MAIN(FindEditTests)
