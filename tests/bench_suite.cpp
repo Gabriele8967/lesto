@@ -388,7 +388,9 @@ int main(int argc, char **argv)
     // -------------------------------------------------------- 8. Stato Git locale su 5.000 file con 10 modifiche (20 prove)
     std::vector<double> gitStatus5000Times;
     {
-        const QString tmpBase = QDir::cleanPath(QDir::currentPath() + "/../.dev/tmp");
+        QString tmpBase = QDir::cleanPath(QDir::currentPath() + "/.dev/tmp");
+        if (!QFileInfo::exists(QDir::currentPath() + "/CMakeLists.txt"))
+            tmpBase = QDir::cleanPath(QDir::currentPath() + "/../.dev/tmp");
         QDir().mkpath(tmpBase);
         qputenv("GIT_CEILING_DIRECTORIES", tmpBase.toUtf8());
         QTemporaryDir gitDir(tmpBase + "/bench-git-XXXXXX");

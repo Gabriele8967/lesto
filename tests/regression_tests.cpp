@@ -3,6 +3,7 @@
 #include "LatexEditor.h"
 #include "LspClient.h"
 #include "MainWindow.h"
+#include "PreviewController.h"
 #include "PtyProcess.h"
 #include "RunController.h"
 #include "SearchPanel.h"
@@ -416,6 +417,78 @@ private slots:
         }
         QVERIFY(statusLbl != nullptr);
         QCOMPARE(statusLbl->text(), QString("1 risultato in 1 file"));
+    }
+
+    // =========================================================================
+    // VOCE 9: Formato precompilato non compresso del preambolo + ripiego automatico
+    // =========================================================================
+    void item9_precompiledPreambleFormatAndAutomaticFallback()
+    {
+        // 1) splitPreamble preserva i numeri di riga e scarta \input nel preambolo
+        const QByteArray sample =
+            "\\documentclass{article}\n"
+            "\\usepackage{amsmath}\n"
+            "\\begin{document}\n"
+            "Ciao mondo.\n"
+            "\\end{document}\n";
+        const auto sp = PreviewController::splitPreamble(sample);
+        QVERIFY(sp.valid);
+        QCOMPARE(sp.preambleNewlines, 2);
+        QVERIFY(sp.body.startsWith("\n\n\\begin{document}\n"));
+        QVERIFY(!sp.hash.isEmpty());
+
+        const auto spInput = PreviewController::splitPreamble(
+            "\\documentclass{article}\n\\input{extra}\n\\begin{document}\nHi\n\\end{document}\n");
+        QVERIFY(!spInput.valid);
+
+        if (QStandardPaths::findExecutable("pdflatex").isEmpty())
+            QSKIP("pdflatex non presente");
+
+        QTemporaryDir proj;
+        const QString texPath = proj.path() + "/doc.tex";
+        writeFile(texPath, sample);
+
+        PreviewController pc;
+        pc.setProject(proj.path(), "doc.tex");
+        QByteArray currentSrc = sample;
+        pc.setSourceProvider([&] { return currentSrc; });
+        pc.setBaseDebounceMs(10);
+
+        CompileResult lastRes;
+        int deliveries = 0;
+        connect(&pc, &PreviewController::resultReady, this, [&](const CompileResult &r) {
+            lastRes = r;
+            ++deliveries;
+        });
+
+        // Prima compilazione: standard, avvia costruzione asincrona del .raw.fmt
+        pc.notifyEdit(1);
+        pc.requestDraftNow();
+        QVERIFY(spinUntil([&] { return deliveries == 1; }, 15000));
+        QVERIFY(lastRes.ok);
+        QVERIFY(!lastRes.usedPrecompiledFmt);
+
+        // Attendi che il formato non compresso sia pronto nella cache
+        const QString rawFmt = pc.cacheDir() + "/fmt/pre-" + sp.hash + ".raw.fmt";
+        QVERIFY2(spinUntil([&] { return QFileInfo::exists(rawFmt); }, 15000), qPrintable(rawFmt));
+
+        // Seconda compilazione: usa il formato precompilato!
+        currentSrc = "\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}\nCiao mondo 2.\n\\end{document}\n";
+        pc.notifyEdit(2);
+        pc.requestDraftNow();
+        QVERIFY(spinUntil([&] { return deliveries == 2; }, 15000));
+        QVERIFY(lastRes.ok);
+        QVERIFY2(lastRes.usedPrecompiledFmt, "La seconda compilazione Draft non ha usato il formato precompilato!");
+
+        // Terza compilazione con .raw.fmt corrotto: DEVE ripiegare automaticamente su pdflatex standard!
+        writeFile(rawFmt, "CORRUPT_FORMAT_DATA_NOT_VALID_FMT");
+        currentSrc = "\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}\nCiao mondo 3.\n\\end{document}\n";
+        pc.notifyEdit(3);
+        pc.requestDraftNow();
+        QVERIFY(spinUntil([&] { return deliveries == 3; }, 15000));
+        QVERIFY2(lastRes.ok, qPrintable(lastRes.failure));
+        QVERIFY2(!lastRes.usedPrecompiledFmt, "Doveva ripiegare su pdflatex standard dopo formato corrotto");
+        QVERIFY(!QFileInfo::exists(rawFmt));
     }
 };
 

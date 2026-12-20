@@ -6,6 +6,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
+#include <QSet>
 #include <QThreadPool>
 #include <QTimer>
 
@@ -38,6 +39,7 @@ struct CompileResult {
     double compileMs = 0;
     double postMs = 0;
     double finishedAt = 0;
+    bool usedPrecompiledFmt = false;
 };
 
 // Gestisce la compilazione dell'anteprima e quella completa:
@@ -80,6 +82,17 @@ public:
     void setSimulatedDelayMs(int ms) { m_simulatedDelayMs = ms; }
     int simulatedDelayMs() const { return m_simulatedDelayMs; }
     void setEngineOverride(const QString &engine) { m_engineOverride = engine; }
+    void setPrecompiledPreambleEnabled(bool on) { m_precompiledPreambleEnabled = on; }
+    bool isPrecompiledPreambleEnabled() const { return m_precompiledPreambleEnabled; }
+
+    struct PreambleSplit {
+        bool valid = false;
+        QByteArray preamble;
+        QByteArray body;
+        QString hash;
+        int preambleNewlines = 0;
+    };
+    static PreambleSplit splitPreamble(const QByteArray &text);
 
     State state() const;
     quint64 latestRev() const { return m_latestRev; }
@@ -110,6 +123,7 @@ private:
         QHash<QString, QByteArray> overlays;
         double editedAt = 0;
         double requestedAt = 0;
+        bool forceNoPrecompiledFmt = false;
     };
     struct Active;
 
@@ -122,6 +136,8 @@ private:
     void abortActive();
     void recordDuration(double ms);
     QString engine(const QByteArray &text) const;
+    QString rawFmtPath(const QString &hash) const;
+    void schedulePreambleFormatBuild(const QString &hash, const QByteArray &preamble);
 
     QString m_projectDir, m_mainRel, m_cacheDir;
     std::function<QByteArray()> m_source;
@@ -150,4 +166,8 @@ private:
     int m_startedJobs = 0;
     int m_discarded = 0;
     quint64 m_jobSerial = 0;
+    bool m_precompiledPreambleEnabled = true;
+    QSet<QString> m_failedPreambleHashes;
+    QSet<QString> m_buildingPreambleHashes;
+    QPointer<QProcess> m_fmtBuildProc;
 };

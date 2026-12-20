@@ -36,11 +36,11 @@ static bool writeIfChanged(const QString &path, const QByteArray &data)
         return false;
     existing.close();
     QDir().mkpath(QFileInfo(path).absolutePath());
-    QSaveFile out(path);
-    if (!out.open(QIODevice::WriteOnly))
+    // File nella cache temporanea del mirror: non serve fsync() di QSaveFile a ogni battuta
+    QFile out(path);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate))
         return false;
-    out.write(data);
-    return out.commit();
+    return out.write(data) == data.size();
 }
 
 ProjectMirror::Stats ProjectMirror::sync(const QHash<QString, QByteArray> &overlays)
