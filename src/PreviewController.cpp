@@ -6,15 +6,258 @@
 #include "TimingLog.h"
 
 #include <QCryptographicHash>
+#include <QDate>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
+
+namespace {
+
+QByteArray computeFileSha256Hex(const QString &absPath)
+{
+    QFile f(absPath);
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    while (!f.atEnd())
+        h.addData(f.read(65536));
+    return h.result().toHex();
+}
+
+bool writeFileIfDifferent(const QString &absPath, const QByteArray &data)
+{
+    QFile ex(absPath);
+    if (ex.open(QIODevice::ReadOnly) && ex.size() == data.size() && ex.readAll() == data)
+        return true;
+    ex.close();
+    QDir().mkpath(QFileInfo(absPath).absolutePath());
+    QFile out(absPath);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    return out.write(data) == data.size();
+}
+
+// Impronta deterministica di TUTTI i file presenti nel mirror del progetto (escluso il .tex principale):
+// invalida automaticamente il formato precompilato se compare o sparisce un qualsiasi file locale
+// (es. nuovo .sty/.cls/.cfg che fa shadowing di un pacchetto di sistema, o file per \InputIfFileExists).
+QString computeProjectShadowFingerprint(const QString &mirrorSrcDir, const QString &mainRelPath)
+{
+    const QDir root(mirrorSrcDir);
+    const QString normMain = QDir::cleanPath(mainRelPath);
+    QStringList relFiles;
+    QDirIterator it(mirrorSrcDir, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString abs = it.next();
+        const QString rel = QDir::cleanPath(root.relativeFilePath(abs));
+        if (rel == normMain)
+            continue;
+        relFiles.push_back(rel);
+    }
+    std::sort(relFiles.begin(), relFiles.end());
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    for (const QString &rel : relFiles) {
+        h.addData(rel.toUtf8());
+        h.addData(QByteArrayView("\0", 1));
+    }
+    return QString::fromLatin1(h.result().toHex());
+}
+
+QString resolveFlsPath(const QString &pwd, const QString &rawPath)
+{
+    const QString joined = QFileInfo(rawPath).isAbsolute() ? rawPath : QDir(pwd).filePath(rawPath);
+    const QFileInfo fi(joined);
+    const QString canon = fi.canonicalFilePath();
+    return canon.isEmpty() ? QDir::cleanPath(fi.absoluteFilePath()) : canon;
+}
+
+struct FlsBuildResult {
+    bool ok = false;
+    bool hardReject = false; // true se ha aperto file di output imprevisti (es. imakeidx, minitoc)
+    QJsonObject manifest;
+};
+
+FlsBuildResult parseFlsAndBuildManifest(const QString &flsPath,
+                                        const QString &mirrorSrcDir,
+                                        const QString &mainRelPath,
+                                        const QString &preambleHash,
+                                        const QString &preTexPath,
+                                        const QString &preLogPath,
+                                        const QString &preFmtPath,
+                                        const QString &pdflatexExe,
+                                        const QString &preBuildShadowFp)
+{
+    FlsBuildResult res;
+    QFile f(flsPath);
+    if (!f.open(QIODevice::ReadOnly))
+        return res;
+
+    const QString canonMirror = QFileInfo(mirrorSrcDir).canonicalFilePath().isEmpty()
+                                    ? QDir::cleanPath(QFileInfo(mirrorSrcDir).absoluteFilePath())
+                                    : QFileInfo(mirrorSrcDir).canonicalFilePath();
+    const QString mirrorPrefix = canonMirror.endsWith('/') ? canonMirror : (canonMirror + '/');
+    const QString canonPreTex = resolveFlsPath(canonMirror, preTexPath);
+    const QString canonPreLog = resolveFlsPath(canonMirror, preLogPath);
+    const QString canonPreFmt = resolveFlsPath(canonMirror, preFmtPath);
+    const QString canonFls = resolveFlsPath(canonMirror, flsPath);
+
+    QString pwd = canonMirror;
+    QSet<QString> seenInputs;
+    QStringList projectInputPaths;
+    QStringList systemInputPaths;
+
+    while (!f.atEnd()) {
+        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+        if (line.startsWith(QLatin1String("PWD "))) {
+            pwd = line.mid(4).trimmed();
+        } else if (line.startsWith(QLatin1String("OUTPUT "))) {
+            const QString outAbs = resolveFlsPath(pwd, line.mid(7).trimmed());
+            if (outAbs != canonPreLog && outAbs != canonPreFmt && outAbs != canonFls) {
+                // Il preambolo ha aperto un file di output (es. .idx di imakeidx, .mtc di minitoc, .bcf di biblatex):
+                // non è sicuro precompilarlo!
+                res.hardReject = true;
+                return res;
+            }
+        } else if (line.startsWith(QLatin1String("INPUT "))) {
+            const QString inAbs = resolveFlsPath(pwd, line.mid(6).trimmed());
+            if (inAbs.isEmpty() || inAbs == canonPreTex || seenInputs.contains(inAbs))
+                continue;
+            seenInputs.insert(inAbs);
+            if (inAbs.startsWith(mirrorPrefix))
+                projectInputPaths.push_back(inAbs);
+            else
+                systemInputPaths.push_back(inAbs);
+        }
+    }
+
+    if (systemInputPaths.isEmpty())
+        return res; // .fls incompleto o invalido
+
+    std::sort(projectInputPaths.begin(), projectInputPaths.end());
+    std::sort(systemInputPaths.begin(), systemInputPaths.end());
+
+    QJsonArray projArr;
+    const QDir mirrorDir(canonMirror);
+    for (const QString &abs : projectInputPaths) {
+        const QByteArray sha = computeFileSha256Hex(abs);
+        if (sha.isEmpty())
+            return res;
+        projArr.append(QJsonObject{
+            {QStringLiteral("relPath"), QDir::cleanPath(mirrorDir.relativeFilePath(abs))},
+            {QStringLiteral("sha256"), QString::fromLatin1(sha)},
+        });
+    }
+
+    QJsonArray sysArr;
+    for (const QString &abs : systemInputPaths) {
+        const QFileInfo fi(abs);
+        if (!fi.exists())
+            return res;
+        sysArr.append(QJsonObject{
+            {QStringLiteral("path"), abs},
+            {QStringLiteral("size"), fi.size()},
+            {QStringLiteral("mtimeMs"), fi.lastModified().toMSecsSinceEpoch()},
+        });
+    }
+
+    const QFileInfo pdfFi(pdflatexExe);
+    if (!pdfFi.exists())
+        return res;
+
+    // Se i file del progetto sono cambiati durante -ini, scarta questo formato senza metterlo in blacklist
+    const QString postShadowFp = computeProjectShadowFingerprint(canonMirror, mainRelPath);
+    if (!preBuildShadowFp.isEmpty() && postShadowFp != preBuildShadowFp)
+        return res;
+
+    res.manifest = QJsonObject{
+        {QStringLiteral("version"), 2},
+        {QStringLiteral("preambleHash"), preambleHash},
+        {QStringLiteral("date"), QDate::currentDate().toString(Qt::ISODate)},
+        {QStringLiteral("pdflatexPath"), pdfFi.canonicalFilePath().isEmpty() ? pdflatexExe : pdfFi.canonicalFilePath()},
+        {QStringLiteral("pdflatexSize"), pdfFi.size()},
+        {QStringLiteral("pdflatexMtimeMs"), pdfFi.lastModified().toMSecsSinceEpoch()},
+        {QStringLiteral("projectShadowFingerprint"), postShadowFp},
+        {QStringLiteral("projectInputs"), projArr},
+        {QStringLiteral("systemInputs"), sysArr},
+    };
+    res.ok = true;
+    return res;
+}
+
+bool validatePreambleManifest(const QString &manifestFile,
+                              const QString &rawFmtFile,
+                              const QString &mirrorSrcDir,
+                              const QString &preambleHash,
+                              const QString &pdflatexExe,
+                              const QString &currentShadowFp)
+{
+    if (!QFileInfo::exists(rawFmtFile) || !QFileInfo::exists(manifestFile))
+        return false;
+    QFile mf(manifestFile);
+    if (!mf.open(QIODevice::ReadOnly))
+        return false;
+    QJsonParseError pe;
+    const QJsonDocument doc = QJsonDocument::fromJson(mf.readAll(), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject())
+        return false;
+    const QJsonObject o = doc.object();
+    if (o.value(QStringLiteral("version")).toInt() != 2)
+        return false;
+    if (o.value(QStringLiteral("preambleHash")).toString() != preambleHash)
+        return false;
+    if (o.value(QStringLiteral("date")).toString() != QDate::currentDate().toString(Qt::ISODate))
+        return false;
+    if (o.value(QStringLiteral("projectShadowFingerprint")).toString() != currentShadowFp)
+        return false;
+
+    const QFileInfo pdfFi(pdflatexExe);
+    const QString canonPdf = pdfFi.canonicalFilePath().isEmpty() ? pdflatexExe : pdfFi.canonicalFilePath();
+    if (!pdfFi.exists() ||
+        o.value(QStringLiteral("pdflatexPath")).toString() != canonPdf ||
+        o.value(QStringLiteral("pdflatexSize")).toInteger(-1) != pdfFi.size() ||
+        o.value(QStringLiteral("pdflatexMtimeMs")).toInteger(-1) != pdfFi.lastModified().toMSecsSinceEpoch()) {
+        return false;
+    }
+
+    const QDir mirrorDir(mirrorSrcDir);
+    const QJsonArray projArr = o.value(QStringLiteral("projectInputs")).toArray();
+    for (const QJsonValue &v : projArr) {
+        const QJsonObject item = v.toObject();
+        const QString rel = item.value(QStringLiteral("relPath")).toString();
+        const QByteArray expectedSha = item.value(QStringLiteral("sha256")).toString().toLatin1();
+        if (rel.isEmpty() || expectedSha.isEmpty())
+            return false;
+        const QString abs = mirrorDir.filePath(rel);
+        if (!QFileInfo::exists(abs) || computeFileSha256Hex(abs) != expectedSha)
+            return false;
+    }
+
+    const QJsonArray sysArr = o.value(QStringLiteral("systemInputs")).toArray();
+    if (sysArr.isEmpty())
+        return false;
+    for (const QJsonValue &v : sysArr) {
+        const QJsonObject item = v.toObject();
+        const QString abs = item.value(QStringLiteral("path")).toString();
+        const QFileInfo fi(abs);
+        if (!fi.exists() ||
+            fi.size() != item.value(QStringLiteral("size")).toInteger(-1) ||
+            fi.lastModified().toMSecsSinceEpoch() != item.value(QStringLiteral("mtimeMs")).toInteger(-1)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // namespace
 
 struct PreviewController::Active {
     enum Phase { Sync, Delay, Process, Post };
@@ -27,6 +270,7 @@ struct PreviewController::Active {
     QString preambleHash;
     QByteArray preambleBytes;
     QString fmtPathNoExt;
+    QString shadowFingerprint;
     int preambleNewlines = 0;
     double phaseStart = 0;
     QString outDir;
@@ -63,35 +307,99 @@ PreviewController::PreambleSplit PreviewController::splitPreamble(const QByteArr
     PreambleSplit out;
     int pos = 0;
     int beginDocPos = -1;
+    int braceDepth = 0;
+    bool inSkipEnv = false;
+    QByteArray strippedPreamble;
+
     while (pos < text.size()) {
         int lineEnd = text.indexOf('\n', pos);
         if (lineEnd < 0)
             lineEnd = text.size();
-        // Trova eventuale commento % non preceduto da backslash
+        // Rimuovi commento % non preceduto da backslash (gestendo \\% correttamente)
         int commentPos = lineEnd;
         for (int i = pos; i < lineEnd; ++i) {
-            if (text.at(i) == '%' && (i == pos || text.at(i - 1) != '\\')) {
-                commentPos = i;
-                break;
+            if (text.at(i) == '%') {
+                int bs = 0;
+                for (int k = i - 1; k >= pos && text.at(k) == '\\'; --k)
+                    ++bs;
+                if ((bs % 2) == 0) {
+                    commentPos = i;
+                    break;
+                }
             }
         }
         const QByteArray codePart = text.mid(pos, commentPos - pos);
+        if (codePart.contains("\\begin{verbatim}") || codePart.contains("\\begin{comment}") ||
+            codePart.contains("\\begin{lstlisting}") || codePart.contains("\\iffalse")) {
+            inSkipEnv = true;
+        }
+
+        // Cerca \begin{document} SOLO a livello top-level (braceDepth == 0, fuori da verbatim/macro)
         const int idx = codePart.indexOf("\\begin{document}");
-        if (idx >= 0) {
+        if (idx >= 0 && !inSkipEnv) {
+            // Calcola profondità graffe prima di \begin{document} sulla stessa riga
+            int localDepth = braceDepth;
+            for (int i = 0; i < idx; ++i) {
+                const char ch = codePart.at(i);
+                if (ch == '\\' && i + 1 < idx) {
+                    ++i;
+                    continue;
+                }
+                if (ch == '{')
+                    ++localDepth;
+                else if (ch == '}')
+                    --localDepth;
+            }
+            const QByteArray prefix = codePart.left(idx);
+            const bool insideMacroOrVerb = localDepth != 0 ||
+                                           prefix.contains("\\def") || prefix.contains("\\edef") ||
+                                           prefix.contains("\\gdef") || prefix.contains("\\xdef") ||
+                                           prefix.contains("\\newcommand") || prefix.contains("\\renewcommand") ||
+                                           prefix.contains("\\verb") || prefix.contains("\\lstinline");
+            if (insideMacroOrVerb)
+                return out; // Nel dubbio, usa pdflatex standard!
             beginDocPos = pos + idx;
+            strippedPreamble.append(prefix);
             break;
+        }
+
+        strippedPreamble.append(codePart);
+        strippedPreamble.append('\n');
+
+        // Aggiorna braceDepth sulla riga corrente
+        for (int i = 0; i < codePart.size(); ++i) {
+            const char ch = codePart.at(i);
+            if (ch == '\\' && i + 1 < codePart.size()) {
+                ++i;
+                continue;
+            }
+            if (ch == '{')
+                ++braceDepth;
+            else if (ch == '}')
+                --braceDepth;
         }
         pos = (lineEnd < text.size()) ? lineEnd + 1 : text.size();
     }
-    if (beginDocPos <= 0)
+    if (beginDocPos <= 0 || inSkipEnv)
         return out;
 
     const QByteArray preamble = text.left(beginDocPos);
-    if (!preamble.contains("\\documentclass"))
+    if (!strippedPreamble.contains("\\documentclass"))
         return out;
-    // Evita preamboli con \input/\include (potrebbero cambiare su disco) o \dump espliciti
-    if (preamble.contains("\\input") || preamble.contains("\\include") || preamble.contains("\\dump"))
-        return out;
+
+    // Nel dubbio usa pdflatex standard: escludi costrutti o pacchetti che dipendono da \jobname,
+    // aprono stream di scrittura nel preambolo o contengono \begin{document}/\input/\include/\dump.
+    static const QList<QByteArray> unsafeTokens{
+        "\\input", "\\include", "\\dump", "\\end{document}", "\\begin{document}",
+        "\\jobname", "\\newwrite", "\\openout", "\\immediate\\write",
+        "\\makeindex", "\\printindex", "\\makeglossary", "\\makenomenclature",
+        "\\verb", "\\begin{verbatim}", "\\begin{comment}", "\\iffalse",
+        "imakeidx", "minitoc", "biblatex", "makeidx", "multind", "splitidx"
+    };
+    for (const QByteArray &tok : unsafeTokens) {
+        if (strippedPreamble.contains(tok))
+            return out;
+    }
 
     out.valid = true;
     out.preamble = preamble;
@@ -107,13 +415,18 @@ QString PreviewController::rawFmtPath(const QString &hash) const
     return m_cacheDir + QStringLiteral("/fmt/pre-") + hash + QStringLiteral(".raw.fmt");
 }
 
+QString PreviewController::manifestPath(const QString &hash) const
+{
+    return m_cacheDir + QStringLiteral("/fmt/pre-") + hash + QStringLiteral(".manifest.json");
+}
+
 void PreviewController::schedulePreambleFormatBuild(const QString &hash, const QByteArray &preamble)
 {
     if (!m_precompiledPreambleEnabled || m_cacheDir.isEmpty() || hash.isEmpty())
         return;
     if (m_failedPreambleHashes.contains(hash) || m_buildingPreambleHashes.contains(hash))
         return;
-    if (QFileInfo::exists(rawFmtPath(hash)))
+    if (QFileInfo::exists(rawFmtPath(hash)) && QFileInfo::exists(manifestPath(hash)))
         return;
     if (m_fmtBuildProc && m_fmtBuildProc->state() != QProcess::NotRunning)
         return;
@@ -123,6 +436,7 @@ void PreviewController::schedulePreambleFormatBuild(const QString &hash, const Q
         return;
 
     const QString fmtDir = m_cacheDir + QStringLiteral("/fmt");
+    const QString mirrorSrc = m_cacheDir + QStringLiteral("/src");
     QDir().mkpath(fmtDir);
     const QString preTex = fmtDir + QStringLiteral("/pre-") + hash + QStringLiteral(".tex");
     {
@@ -133,12 +447,14 @@ void PreviewController::schedulePreambleFormatBuild(const QString &hash, const Q
         f.write("\n\\dump\n");
     }
 
+    const QString preShadowFp = m_active ? m_active->shadowFingerprint : QString();
+    const QString mainRel = m_mainRel;
     m_buildingPreambleHashes.insert(hash);
     auto *p = new QProcess(this);
     m_fmtBuildProc = p;
-    p->setWorkingDirectory(m_cacheDir + QStringLiteral("/src"));
+    p->setWorkingDirectory(mirrorSrc);
     p->setProgram(pdflatex);
-    p->setArguments({QStringLiteral("-ini"), QStringLiteral("-no-shell-escape"),
+    p->setArguments({QStringLiteral("-ini"), QStringLiteral("-recorder"), QStringLiteral("-no-shell-escape"),
                      QStringLiteral("-interaction=nonstopmode"), QStringLiteral("-halt-on-error"),
                      QStringLiteral("-jobname=pre-") + hash, QStringLiteral("-output-directory=") + fmtDir,
                      QStringLiteral("&pdflatex"), preTex});
@@ -154,72 +470,114 @@ void PreviewController::schedulePreambleFormatBuild(const QString &hash, const Q
     });
     killTimer->start(15000);
 
-    connect(p, &QProcess::finished, this, [this, p, hash, fmtDir, preTex](int code, QProcess::ExitStatus st) {
+    connect(p, &QProcess::finished, this,
+            [this, p, hash, fmtDir, mirrorSrc, mainRel, preTex, pdflatex, preShadowFp](int code, QProcess::ExitStatus st) {
         p->deleteLater();
         if (m_fmtBuildProc == p)
             m_fmtBuildProc = nullptr;
         const QString gzFmt = fmtDir + QStringLiteral("/pre-") + hash + QStringLiteral(".fmt");
+        const QString flsFile = fmtDir + QStringLiteral("/pre-") + hash + QStringLiteral(".fls");
+        const QString logFile = fmtDir + QStringLiteral("/pre-") + hash + QStringLiteral(".log");
         const QString rawFmt = rawFmtPath(hash);
-        if (st != QProcess::NormalExit || code != 0 || !QFileInfo::exists(gzFmt)) {
+        const QString manifestFile = manifestPath(hash);
+        if (st != QProcess::NormalExit || code != 0 || !QFileInfo::exists(gzFmt) || !QFileInfo::exists(flsFile)) {
             m_buildingPreambleHashes.remove(hash);
             m_failedPreambleHashes.insert(hash);
             QFile::remove(preTex);
             QFile::remove(gzFmt);
-            QFile::remove(fmtDir + QStringLiteral("/pre-") + hash + QStringLiteral(".log"));
+            QFile::remove(flsFile);
+            QFile::remove(logFile);
             return;
         }
-        // Decompressione asincrona del file .fmt (pdftex accetta .fmt non compressi: -125 ms a ogni avvio!)
-        auto *watcher = new QFutureWatcher<bool>(this);
-        connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, hash] {
-            const bool ok = watcher->result();
+        struct BuildOutcome {
+            bool ok = false;
+            bool hardReject = false;
+        };
+        auto *watcher = new QFutureWatcher<BuildOutcome>(this);
+        connect(watcher, &QFutureWatcher<BuildOutcome>::finished, this, [this, watcher, hash] {
+            const BuildOutcome bo = watcher->result();
             watcher->deleteLater();
             m_buildingPreambleHashes.remove(hash);
-            if (!ok)
+            if (!bo.ok && bo.hardReject)
                 m_failedPreambleHashes.insert(hash);
         });
-        watcher->setFuture(QtConcurrent::run([fmtDir, hash, gzFmt, rawFmt, preTex]() -> bool {
+        watcher->setFuture(QtConcurrent::run([fmtDir, mirrorSrc, mainRel, hash, gzFmt, flsFile, logFile,
+                                              rawFmt, manifestFile, preTex, pdflatex, preShadowFp]() -> BuildOutcome {
+            BuildOutcome bo;
+            const FlsBuildResult flsRes = parseFlsAndBuildManifest(
+                flsFile, mirrorSrc, mainRel, hash, preTex, logFile, gzFmt, pdflatex, preShadowFp);
+            bo.hardReject = flsRes.hardReject;
+
             const QString tmpRaw = rawFmt + QStringLiteral(".tmp");
+            const QString tmpMan = manifestFile + QStringLiteral(".tmp");
             QFile::remove(tmpRaw);
+            QFile::remove(tmpMan);
+
             bool unpacked = false;
-            // Verifica magic gzip (0x1f 0x8b)
-            bool isGzip = false;
-            {
-                QFile gf(gzFmt);
-                if (gf.open(QIODevice::ReadOnly)) {
-                    const QByteArray hdr = gf.read(2);
-                    isGzip = (hdr.size() == 2 && static_cast<unsigned char>(hdr[0]) == 0x1f &&
-                              static_cast<unsigned char>(hdr[1]) == 0x8b);
+            if (flsRes.ok) {
+                bool isGzip = false;
+                {
+                    QFile gf(gzFmt);
+                    if (gf.open(QIODevice::ReadOnly)) {
+                        const QByteArray hdr = gf.read(2);
+                        isGzip = (hdr.size() == 2 && static_cast<unsigned char>(hdr[0]) == 0x1f &&
+                                  static_cast<unsigned char>(hdr[1]) == 0x8b);
+                    }
+                }
+                if (isGzip) {
+                    const QString gzip = QStandardPaths::findExecutable(QStringLiteral("gzip"));
+                    if (!gzip.isEmpty()) {
+                        QProcess gp;
+                        gp.setStandardOutputFile(tmpRaw);
+                        gp.start(gzip, {QStringLiteral("-dc"), gzFmt});
+                        unpacked = gp.waitForFinished(10000) && gp.exitStatus() == QProcess::NormalExit &&
+                                   gp.exitCode() == 0 && QFileInfo(tmpRaw).size() > 0;
+                    }
+                } else {
+                    unpacked = QFile::rename(gzFmt, tmpRaw) || QFile::copy(gzFmt, tmpRaw);
                 }
             }
-            if (isGzip) {
-                const QString gzip = QStandardPaths::findExecutable(QStringLiteral("gzip"));
-                if (!gzip.isEmpty()) {
-                    QProcess gp;
-                    gp.setStandardOutputFile(tmpRaw);
-                    gp.start(gzip, {QStringLiteral("-dc"), gzFmt});
-                    unpacked = gp.waitForFinished(10000) && gp.exitStatus() == QProcess::NormalExit &&
-                               gp.exitCode() == 0 && QFileInfo(tmpRaw).size() > 0;
-                }
-            } else {
-                unpacked = QFile::rename(gzFmt, tmpRaw) || QFile::copy(gzFmt, tmpRaw);
-            }
+
             QFile::remove(gzFmt);
             QFile::remove(preTex);
-            QFile::remove(fmtDir + QStringLiteral("/pre-") + hash + QStringLiteral(".log"));
-            if (!unpacked) {
+            QFile::remove(flsFile);
+            QFile::remove(logFile);
+
+            if (!flsRes.ok || !unpacked) {
                 QFile::remove(tmpRaw);
-                return false;
+                return bo;
             }
+
+            // Scrive manifest JSON atomicamente prima di esporre .raw.fmt
+            {
+                QFile mf(tmpMan);
+                if (!mf.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+                    mf.write(QJsonDocument(flsRes.manifest).toJson(QJsonDocument::Indented)) < 0) {
+                    QFile::remove(tmpRaw);
+                    QFile::remove(tmpMan);
+                    return bo;
+                }
+            }
+            QFile::remove(manifestFile);
             QFile::remove(rawFmt);
-            if (!QFile::rename(tmpRaw, rawFmt)) {
+            if (!QFile::rename(tmpMan, manifestFile) || !QFile::rename(tmpRaw, rawFmt)) {
+                QFile::remove(tmpMan);
                 QFile::remove(tmpRaw);
-                return false;
+                QFile::remove(manifestFile);
+                QFile::remove(rawFmt);
+                return bo;
             }
-            // Conserva al massimo 4 formati precompilati recenti nella cache
+            // Conserva al massimo 4 formati precompilati recenti nella cache (con relativo manifest)
             const QFileInfoList old = QDir(fmtDir).entryInfoList({QStringLiteral("pre-*.raw.fmt")}, QDir::Files, QDir::Time);
-            for (int i = 4; i < old.size(); ++i)
-                QFile::remove(old.at(i).absoluteFilePath());
-            return true;
+            for (int i = 4; i < old.size(); ++i) {
+                const QString oldFmt = old.at(i).absoluteFilePath();
+                QFile::remove(oldFmt);
+                QString oldMan = oldFmt;
+                oldMan.replace(QStringLiteral(".raw.fmt"), QStringLiteral(".manifest.json"));
+                QFile::remove(oldMan);
+            }
+            bo.ok = true;
+            return bo;
         }));
     });
     connect(p, &QProcess::errorOccurred, this, [this, p, hash](QProcess::ProcessError e) {
@@ -238,6 +596,8 @@ void PreviewController::setProject(const QString &projectDir, const QString &mai
 {
     m_projectDir = QDir(projectDir).absolutePath();
     m_mainRel = mainRelPath;
+    m_failedPreambleHashes.clear();
+    m_buildingPreambleHashes.clear();
     const QByteArray key = QCryptographicHash::hash(m_projectDir.toUtf8(), QCryptographicHash::Sha1).toHex().left(16);
     m_cacheDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/lesto/projects/" +
                  QString::fromLatin1(key);
@@ -415,41 +775,58 @@ void PreviewController::startNext()
     a.phaseStart = a.result.startedAt;
     ++m_startedJobs;
 
-    // 1) Copia privata, nel lavoratore.
+    // 1) Copia privata + convalida manifest dipendenze (-recorder .fls), nel lavoratore.
     auto mirror = m_mirror;
     QHash<QString, QByteArray> overlays = a.job.overlays.isEmpty()
                                               ? QHash<QString, QByteArray>{{m_mainRel, a.job.text}}
                                               : a.job.overlays;
+    overlays.insert(m_mainRel, a.job.text);
 
-    // Ottimizzazione anteprima (spec §8): se abbiamo un formato precompilato non compresso del preambolo
-    // per pdflatex in modalità Draft, lo usiamo sostituendo il preambolo con righe vuote (SyncTeX esatto!).
+    bool eligibleForFmt = false;
+    PreambleSplit sp;
+    QString rawFmt, manifestFile, pdflatexExe;
     if (a.job.kind == CompileResult::Draft && a.result.engine == QLatin1String("pdflatex") &&
         m_precompiledPreambleEnabled && !a.job.forceNoPrecompiledFmt) {
-        const PreambleSplit sp = splitPreamble(a.job.text);
+        sp = splitPreamble(a.job.text);
         if (sp.valid && !m_failedPreambleHashes.contains(sp.hash)) {
             a.preambleHash = sp.hash;
             a.preambleBytes = sp.preamble;
             a.preambleNewlines = sp.preambleNewlines;
-            const QString rawFmt = rawFmtPath(sp.hash);
-            if (QFileInfo::exists(rawFmt)) {
-                a.usedPrecompiledFmt = true;
-                a.result.usedPrecompiledFmt = true;
-                a.fmtPathNoExt = m_cacheDir + QStringLiteral("/fmt/pre-") + sp.hash + QStringLiteral(".raw");
-                overlays.insert(m_mainRel, sp.body);
-            }
+            rawFmt = rawFmtPath(sp.hash);
+            manifestFile = manifestPath(sp.hash);
+            pdflatexExe = QStandardPaths::findExecutable(QStringLiteral("pdflatex"));
+            eligibleForFmt = !pdflatexExe.isEmpty();
         }
     }
 
+    struct SyncOut {
+        ProjectMirror::Stats stats;
+        bool usePrecompiledFmt = false;
+        QString shadowFingerprint;
+    };
+
     const QString outDir = a.outDir;
-    auto *watcher = new QFutureWatcher<ProjectMirror::Stats>(this);
+    const QString mirrorSrc = m_cacheDir + QStringLiteral("/src");
+    const QString mainRel = m_mainRel;
+    const QByteArray fullMainBytes = a.job.text;
+    const QByteArray bodyMainBytes = sp.body;
+    const QString preambleHash = sp.hash;
+    auto *watcher = new QFutureWatcher<SyncOut>(this);
     const quint64 serial = a.serial;
-    connect(watcher, &QFutureWatcher<ProjectMirror::Stats>::finished, this, [this, watcher, serial] {
+    connect(watcher, &QFutureWatcher<SyncOut>::finished, this, [this, watcher, serial] {
         watcher->deleteLater();
         if (!m_active || m_active->serial != serial)
             return;
         Active &a = *m_active;
-        const ProjectMirror::Stats st = watcher->result();
+        const SyncOut so = watcher->result();
+        const ProjectMirror::Stats &st = so.stats;
         a.result.syncMs = Clock::nowMs() - a.phaseStart;
+        a.shadowFingerprint = so.shadowFingerprint;
+        if (so.usePrecompiledFmt) {
+            a.usedPrecompiledFmt = true;
+            a.result.usedPrecompiledFmt = true;
+            a.fmtPathNoExt = m_cacheDir + QStringLiteral("/fmt/pre-") + a.preambleHash + QStringLiteral(".raw");
+        }
         if (a.aborted) {
             finishActive(a.result);
             return;
@@ -469,12 +846,32 @@ void PreviewController::startNext()
             launchProcess();
         }
     });
-    watcher->setFuture(QtConcurrent::run(&m_pool, [mirror, overlays, outDir] {
-        ProjectMirror::Stats st = mirror->sync(overlays);
+    watcher->setFuture(QtConcurrent::run(&m_pool, [mirror, overlays, outDir, mirrorSrc, mainRel,
+                                                   fullMainBytes, bodyMainBytes, eligibleForFmt,
+                                                   rawFmt, manifestFile, preambleHash, pdflatexExe]() -> SyncOut {
+        SyncOut out;
+        out.stats = mirror->sync(overlays);
         QDir().mkpath(outDir);
         for (const QString &d : mirror->directories())
             QDir().mkpath(outDir + '/' + d);
-        return st;
+
+        // Convalida manifest -recorder DOPO la sincronizzazione del mirror (include disk + schede non salvate!).
+        if (eligibleForFmt) {
+            out.shadowFingerprint = computeProjectShadowFingerprint(mirrorSrc, mainRel);
+            if (validatePreambleManifest(manifestFile, rawFmt, mirrorSrc, preambleHash, pdflatexExe,
+                                         out.shadowFingerprint)) {
+                out.usePrecompiledFmt = true;
+            } else {
+                // Formato assente o obsoleto: rimuovi la vecchia copia e compila con pdflatex standard!
+                QFile::remove(rawFmt);
+                QFile::remove(manifestFile);
+            }
+        }
+        // Scrive esplicitamente il contenuto scelto nel mirror (body se -fmt valido, sorgente completo altrimenti)
+        // così non può mai restare un body senza preambolo da una compilazione precedente!
+        writeFileIfDifferent(QDir(mirrorSrc).filePath(mainRel),
+                             out.usePrecompiledFmt ? bodyMainBytes : fullMainBytes);
+        return out;
     }));
     emit stateChanged();
 }
@@ -584,6 +981,7 @@ void PreviewController::onProcessFinished(int exitCode, QProcess::ExitStatus sta
             const QString badHash = m_active->preambleHash;
             m_failedPreambleHashes.insert(badHash);
             QFile::remove(rawFmtPath(badHash));
+            QFile::remove(manifestPath(badHash));
             Job retryJob = m_active->job;
             retryJob.forceNoPrecompiledFmt = true;
             m_active.reset();

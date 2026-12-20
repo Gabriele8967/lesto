@@ -13,15 +13,81 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QStackedWidget>
+#include <QStyledItemDelegate>
 #include <QToolButton>
 #include <QVBoxLayout>
 
 namespace {
 constexpr int kRelPathRole = Qt::UserRole + 1;
 constexpr int kUntrackedRole = Qt::UserRole + 2;
+
+class GitFileDelegate : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        QStyleOptionViewItem opt(option);
+        initStyleOption(&opt, index);
+
+        const ThemePalette &p = ThemeManager::instance().palette();
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+
+        // Sfondo selezione / hover
+        if (opt.state & QStyle::State_Selected)
+            painter->fillRect(opt.rect, p.selectionBg);
+        else if (opt.state & QStyle::State_MouseOver)
+            painter->fillRect(opt.rect, p.hoverBg);
+
+        // Casella di spunta allineata verticalmente con 8 px di spazio prima del nome file
+        const int boxSize = 14;
+        const int boxX = opt.rect.left() + 4;
+        const int boxY = opt.rect.top() + (opt.rect.height() - boxSize) / 2;
+        const QRect boxRect(boxX, boxY, boxSize, boxSize);
+
+        const auto cs = static_cast<Qt::CheckState>(index.data(Qt::CheckStateRole).toInt());
+        if (cs == Qt::Checked) {
+            painter->setPen(QPen(p.accentBg, 1.0));
+            painter->setBrush(p.accentBg);
+            painter->drawRoundedRect(boxRect, 3, 3);
+            painter->setPen(QPen(p.accentFg, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter->drawLine(boxRect.left() + 3, boxRect.top() + 7, boxRect.left() + 6, boxRect.top() + 10);
+            painter->drawLine(boxRect.left() + 6, boxRect.top() + 10, boxRect.left() + 11, boxRect.top() + 4);
+        } else if (cs == Qt::PartiallyChecked) {
+            painter->setPen(QPen(p.accentBg, 1.2));
+            painter->setBrush(p.selectionBg);
+            painter->drawRoundedRect(boxRect, 3, 3);
+            painter->setPen(QPen(p.accentText, 2.0, Qt::SolidLine, Qt::RoundCap));
+            painter->drawLine(boxRect.left() + 3, boxRect.center().y(), boxRect.right() - 3, boxRect.center().y());
+        } else {
+            painter->setPen(QPen(p.fgMuted, 1.1));
+            painter->setBrush(p.bg);
+            painter->drawRoundedRect(boxRect, 3, 3);
+        }
+
+        // Testo nome file + badge ben separato dal quadratino
+        const QRect textRect(boxRect.right() + 9, opt.rect.top(),
+                             opt.rect.width() - (boxRect.right() - opt.rect.left()) - 13, opt.rect.height());
+        painter->setPen((opt.state & QStyle::State_Selected) ? p.selectionFg : p.fg);
+        painter->setFont(opt.font);
+        const QString elided = painter->fontMetrics().elidedText(opt.text, Qt::ElideMiddle, qMax(10, textRect.width()));
+        painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, elided);
+
+        painter->restore();
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        QSize sz = QStyledItemDelegate::sizeHint(option, index);
+        sz.setHeight(qMax(sz.height(), 24));
+        return sz;
+    }
+};
 } // namespace
 
 GitPanel::GitPanel(QWidget *parent) : QWidget(parent), m_git(new GitClient(this))
@@ -96,6 +162,7 @@ GitPanel::GitPanel(QWidget *parent) : QWidget(parent), m_git(new GitClient(this)
 
     m_files = new QListWidget;
     m_files->setUniformItemSizes(true);
+    m_files->setItemDelegate(new GitFileDelegate(m_files));
     connect(m_files, &QListWidget::itemChanged, this, &GitPanel::onItemChanged);
     connect(m_files, &QListWidget::itemClicked, this, &GitPanel::onItemClicked);
     rl->addWidget(m_files, 1);

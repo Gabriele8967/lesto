@@ -137,6 +137,7 @@ private:
     void recordDuration(double ms);
     QString engine(const QByteArray &text) const;
     QString rawFmtPath(const QString &hash) const;
+    QString manifestPath(const QString &hash) const;
     void schedulePreambleFormatBuild(const QString &hash, const QByteArray &preamble);
 
     QString m_projectDir, m_mainRel, m_cacheDir;

@@ -420,6 +420,9 @@ void ThemeManager::applyToApplication()
             background-color: %6;
             color: %7;
         }
+        QCheckBox {
+            spacing: 6px;
+        }
         QCheckBox::indicator, QListWidget::indicator {
             width: 14px;
             height: 14px;

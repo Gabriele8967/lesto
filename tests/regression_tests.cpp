@@ -8,6 +8,7 @@
 #include "RunController.h"
 #include "SearchPanel.h"
 #include "SessionManager.h"
+#include "SyncTex.h"
 #include "TerminalWidget.h"
 
 #include <QApplication>
@@ -489,6 +490,424 @@ private slots:
         QVERIFY2(lastRes.ok, qPrintable(lastRes.failure));
         QVERIFY2(!lastRes.usedPrecompiledFmt, "Doveva ripiegare su pdflatex standard dopo formato corrotto");
         QVERIFY(!QFileInfo::exists(rawFmt));
+    }
+
+    // =========================================================================
+    // REVISIONE 3 — A: Anteprima mai obsoleta con .sty/.cls/.cfg locali,
+    // dipendenze annidate, overlay non salvati, \InputIfFileExists,
+    // shadowing di file di sistema e aggiornamento TeX Live
+    // =========================================================================
+    void regressionA_stalePreambleCacheInvalidatedOnAllDependencies()
+    {
+        if (QStandardPaths::findExecutable("pdflatex").isEmpty() ||
+            QStandardPaths::findExecutable("pdftotext").isEmpty())
+            QSKIP("pdflatex o pdftotext non presenti");
+
+        auto pdfText = [](const QString &pdfPath) -> QString {
+            QProcess p;
+            p.start(QStringLiteral("pdftotext"), {pdfPath, QStringLiteral("-")});
+            p.waitForFinished(8000);
+            return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+        };
+
+        // --- A1 + A2: riproduzione esatta di c.sh (miostile.sty modificato su disco + F5 + overlay non salvato)
+        {
+            QTemporaryDir proj;
+            writeFile(proj.path() + "/miostile.sty",
+                      "\\ProvidesPackage{miostile}\n\\newcommand{\\saluto}{VECCHIO}\n");
+            QByteArray doc =
+                "\\documentclass{article}\n"
+                "\\usepackage{miostile}\n"
+                "\\begin{document}\n"
+                "Parola \\saluto.\n"
+                "\\end{document}\n";
+            writeFile(proj.path() + "/doc.tex", doc);
+
+            PreviewController pc;
+            pc.setProject(proj.path(), "doc.tex");
+            QHash<QString, QByteArray> overlays{{"doc.tex", doc}};
+            pc.setSourceProvider([&] { return overlays.value("doc.tex"); });
+            pc.setOverlaysProvider([&] { return overlays; });
+            pc.setBaseDebounceMs(10);
+
+            CompileResult lastRes;
+            int deliveries = 0;
+            connect(&pc, &PreviewController::resultReady, this, [&](const CompileResult &r) {
+                lastRes = r;
+                ++deliveries;
+            });
+
+            auto compileRev = [&](quint64 rev, const QByteArray &newDoc) {
+                overlays["doc.tex"] = newDoc;
+                const int want = deliveries + 1;
+                pc.notifyEdit(rev);
+                pc.requestDraftNow();
+                QVERIFY2(spinUntil([&] { return deliveries == want; }, 20000), "Timeout compilazione Draft");
+                QVERIFY2(lastRes.ok, qPrintable(lastRes.failure + "\n" + lastRes.log));
+            };
+
+            compileRev(1, doc);
+            QVERIFY2(pdfText(lastRes.pdfPath).contains("VECCHIO"), qPrintable(pdfText(lastRes.pdfPath)));
+
+            // Attendi costruzione del formato precompilato
+            const auto sp = PreviewController::splitPreamble(doc);
+            QVERIFY(sp.valid);
+            const QString rawFmt = pc.cacheDir() + "/fmt/pre-" + sp.hash + ".raw.fmt";
+            QVERIFY2(spinUntil([&] { return QFileInfo::exists(rawFmt); }, 15000), "raw.fmt non creato");
+
+            // Seconda bozza: usa formato precompilato e mostra VECCHIO
+            compileRev(2, doc.replace("Parola", "Parola uno"));
+            QVERIFY(lastRes.usedPrecompiledFmt);
+            QVERIFY(pdfText(lastRes.pdfPath).contains("VECCHIO"));
+
+            // Modifica miostile.sty su disco: VECCHIO -> NUOVO!
+            QTest::qWait(50);
+            writeFile(proj.path() + "/miostile.sty",
+                      "\\ProvidesPackage{miostile}\n\\newcommand{\\saluto}{NUOVO}\n");
+
+            // La bozza seguente DEVE mostrare NUOVO (non il vecchio .raw.fmt!)
+            compileRev(3, doc.replace("uno", "due"));
+            QVERIFY2(pdfText(lastRes.pdfPath).contains("NUOVO"),
+                     qPrintable("Anteprima obsoleta dopo modifica miostile.sty: " + pdfText(lastRes.pdfPath)));
+            QVERIFY(!pdfText(lastRes.pdfPath).contains("VECCHIO"));
+
+            // Anche la bozza successiva e una bozza dopo F5 devono mostrare NUOVO!
+            compileRev(4, doc.replace("due", "tre"));
+            QVERIFY2(pdfText(lastRes.pdfPath).contains("NUOVO"), qPrintable(pdfText(lastRes.pdfPath)));
+
+            // A2: modifica miostile.sty SOLO in una scheda aperta non salvata (overlay)!
+            overlays["miostile.sty"] = "\\ProvidesPackage{miostile}\n\\newcommand{\\saluto}{BOZZANON}\n";
+            compileRev(5, doc.replace("tre", "quattro"));
+            QVERIFY2(pdfText(lastRes.pdfPath).contains("BOZZANON"),
+                     qPrintable("Overlay non salvato di miostile.sty ignorato: " + pdfText(lastRes.pdfPath)));
+            overlays.remove("miostile.sty");
+        }
+
+        // --- A3 + A4: dipendenza annidata (outer.sty -> inner.sty) + .cls locale + \InputIfFileExists
+        {
+            QTemporaryDir proj;
+            writeFile(proj.path() + "/inner.sty", "\\ProvidesPackage{inner}\n\\newcommand{\\nido}{NIDOUNO}\n");
+            writeFile(proj.path() + "/outer.sty", "\\ProvidesPackage{outer}\n\\RequirePackage{inner}\n");
+            QByteArray doc =
+                "\\documentclass{article}\n"
+                "\\usepackage{outer}\n"
+                "\\InputIfFileExists{localeopt.tex}{}{}\n"
+                "\\begin{document}\n"
+                "Valore \\nido.\\ifdefined\\extraopt \\extraopt\\fi\n"
+                "\\end{document}\n";
+            writeFile(proj.path() + "/doc.tex", doc);
+
+            PreviewController pc;
+            pc.setProject(proj.path(), "doc.tex");
+            QByteArray cur = doc;
+            pc.setSourceProvider([&] { return cur; });
+            pc.setBaseDebounceMs(10);
+            CompileResult lastRes;
+            int deliveries = 0;
+            connect(&pc, &PreviewController::resultReady, this, [&](const CompileResult &r) {
+                lastRes = r;
+                ++deliveries;
+            });
+
+            pc.notifyEdit(1);
+            pc.requestDraftNow();
+            QVERIFY(spinUntil([&] { return deliveries == 1; }, 20000) && lastRes.ok);
+            QVERIFY(pdfText(lastRes.pdfPath).contains("NIDOUNO"));
+
+            const auto sp = PreviewController::splitPreamble(doc);
+            const QString rawFmt = pc.cacheDir() + "/fmt/pre-" + sp.hash + ".raw.fmt";
+            QVERIFY(spinUntil([&] { return QFileInfo::exists(rawFmt); }, 15000));
+
+            // Modifica la dipendenza annidata inner.sty!
+            writeFile(proj.path() + "/inner.sty", "\\ProvidesPackage{inner}\n\\newcommand{\\nido}{NIDODUE}\n");
+            cur = doc + " ";
+            pc.notifyEdit(2);
+            pc.requestDraftNow();
+            QVERIFY(spinUntil([&] { return deliveries == 2; }, 20000) && lastRes.ok);
+            QVERIFY2(pdfText(lastRes.pdfPath).contains("NIDODUE"),
+                     qPrintable("Dipendenza annidata inner.sty ignorata: " + pdfText(lastRes.pdfPath)));
+
+            // Attendi rigenerazione formato e poi CREA un file locale nuovo (localeopt.tex) che prima non esisteva!
+            QVERIFY(spinUntil([&] { return QFileInfo::exists(rawFmt); }, 15000));
+            writeFile(proj.path() + "/localeopt.tex", "\\newcommand{\\extraopt}{APPARSO}\n");
+            cur = doc + "  ";
+            pc.notifyEdit(3);
+            pc.requestDraftNow();
+            QVERIFY(spinUntil([&] { return deliveries == 3; }, 20000) && lastRes.ok);
+            QVERIFY2(pdfText(lastRes.pdfPath).contains("APPARSO"),
+                     qPrintable("Nuovo file locale \\InputIfFileExists ignorato: " + pdfText(lastRes.pdfPath)));
+        }
+
+        // --- A5: file locale nuovo che fa shadowing di un pacchetto di sistema + aggiornamento TeX Live (manifest)
+        {
+            QTemporaryDir proj;
+            QByteArray doc =
+                "\\documentclass{article}\n"
+                "\\usepackage{amsmath}\n"
+                "\\begin{document}\n"
+                "Testo base.\\ifdefined\\ombra \\ombra\\fi\n"
+                "\\end{document}\n";
+            writeFile(proj.path() + "/doc.tex", doc);
+
+            PreviewController pc;
+            pc.setProject(proj.path(), "doc.tex");
+            QByteArray cur = doc;
+            pc.setSourceProvider([&] { return cur; });
+            pc.setBaseDebounceMs(10);
+            CompileResult lastRes;
+            int deliveries = 0;
+            connect(&pc, &PreviewController::resultReady, this, [&](const CompileResult &r) {
+                lastRes = r;
+                ++deliveries;
+            });
+
+            pc.notifyEdit(1);
+            pc.requestDraftNow();
+            QVERIFY(spinUntil([&] { return deliveries == 1; }, 20000) && lastRes.ok);
+            const auto sp = PreviewController::splitPreamble(doc);
+            const QString rawFmt = pc.cacheDir() + "/fmt/pre-" + sp.hash + ".raw.fmt";
+            const QString manifest = pc.cacheDir() + "/fmt/pre-" + sp.hash + ".manifest.json";
+            QVERIFY(spinUntil([&] { return QFileInfo::exists(rawFmt) && QFileInfo::exists(manifest); }, 15000));
+
+            // Simula aggiornamento di TeX Live alterando mtime nel manifest: DEVE invalidare!
+            {
+                QFile mf(manifest);
+                QVERIFY(mf.open(QIODevice::ReadOnly));
+                QByteArray json = mf.readAll();
+                mf.close();
+                json.replace("\"pdflatexMtimeMs\":", "\"pdflatexMtimeMs\": 1, \"_old\":");
+                writeFile(manifest, json);
+            }
+            cur = doc + " ";
+            pc.notifyEdit(2);
+            pc.requestDraftNow();
+            QVERIFY(spinUntil([&] { return deliveries == 2; }, 20000) && lastRes.ok);
+            QVERIFY2(!lastRes.usedPrecompiledFmt, "Il formato non è stato invalidato al cambio di pdflatex!");
+
+            // Attendi nuovo formato e poi crea un file locale amsmath.sty che fa shadowing di quello di sistema!
+            QVERIFY(spinUntil([&] { return QFileInfo::exists(rawFmt) && QFileInfo::exists(manifest); }, 15000));
+            writeFile(proj.path() + "/amsmath.sty",
+                      "\\ProvidesPackage{amsmath}\n\\newcommand{\\ombra}{OMBRALOCALE}\n");
+            cur = doc + "  ";
+            pc.notifyEdit(3);
+            pc.requestDraftNow();
+            QVERIFY(spinUntil([&] { return deliveries == 3; }, 20000) && lastRes.ok);
+            QVERIFY2(pdfText(lastRes.pdfPath).contains("OMBRALOCALE"),
+                     qPrintable("Shadowing locale di amsmath.sty ignorato: " + pdfText(lastRes.pdfPath)));
+        }
+    }
+
+    // =========================================================================
+    // REVISIONE 3 — B: Casi limite semantici del preambolo precompilato vs standard
+    // (\begin{document} in commento/macro, \jobname, \today, imakeidx, \AtBeginDocument,
+    //  hyperref, tikz, fontenc/inputenc, microtype — confronto testo PDF e SyncTeX)
+    // =========================================================================
+    void regressionB_preambleEquivalenceAndUnsafeCases()
+    {
+        // B1: \begin{document} in commento ok; dentro macro/verbatim NON deve splittare in modo errato
+        {
+            const QByteArray inComment =
+                "\\documentclass{article}\n"
+                "% \\begin{document}\n"
+                "\\begin{document}\n"
+                "Testo vero.\n"
+                "\\end{document}\n";
+            const auto sp = PreviewController::splitPreamble(inComment);
+            QVERIFY(sp.valid);
+            QCOMPARE(sp.preambleNewlines, 2);
+            QVERIFY(sp.body.startsWith("\n\n\\begin{document}\nTesto vero."));
+
+            const QByteArray inMacro =
+                "\\documentclass{article}\n"
+                "\\newcommand{\\finto}{\\begin{document}}\n"
+                "\\begin{document}\n"
+                "Testo.\n"
+                "\\end{document}\n";
+            const auto spMacro = PreviewController::splitPreamble(inMacro);
+            QVERIFY2(!spMacro.valid, "splitPreamble non deve accettare \\begin{document} dentro una macro del preambolo");
+
+            const QByteArray withJobname =
+                "\\documentclass{article}\n"
+                "\\edef\\mj{\\jobname}\n"
+                "\\begin{document}\n"
+                "Job=\\mj.\n"
+                "\\end{document}\n";
+            QVERIFY2(!PreviewController::splitPreamble(withJobname).valid,
+                     "splitPreamble deve escludere \\jobname nel preambolo");
+        }
+
+        if (QStandardPaths::findExecutable("pdflatex").isEmpty() ||
+            QStandardPaths::findExecutable("pdftotext").isEmpty())
+            QSKIP("pdflatex o pdftotext non presenti");
+
+        auto pdfText = [](const QString &pdfPath) -> QString {
+            QProcess p;
+            p.start(QStringLiteral("pdftotext"), {pdfPath, QStringLiteral("-")});
+            p.waitForFinished(8000);
+            return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+        };
+
+        // B2: \edef\mj{\jobname} deve produrre "Job=doc." (identico a standard, MAI "Job=pre-...")
+        {
+            QTemporaryDir proj;
+            const QByteArray doc =
+                "\\documentclass{article}\n"
+                "\\edef\\mj{\\jobname}\n"
+                "\\begin{document}\n"
+                "Job=\\mj.\n"
+                "\\end{document}\n";
+            writeFile(proj.path() + "/doc.tex", doc);
+            PreviewController pc;
+            pc.setProject(proj.path(), "doc.tex");
+            pc.setSourceProvider([&] { return doc; });
+            CompileResult res;
+            int n = 0;
+            connect(&pc, &PreviewController::resultReady, this, [&](const CompileResult &r) { res = r; ++n; });
+            pc.notifyEdit(1);
+            pc.requestDraftNow();
+            QVERIFY(spinUntil([&] { return n == 1; }, 15000) && res.ok);
+            QVERIFY2(pdfText(res.pdfPath).contains("Job=doc."), qPrintable(pdfText(res.pdfPath)));
+            QVERIFY(!res.usedPrecompiledFmt);
+        }
+
+        // B3: pacchetti che aprono file di output nel preambolo (imakeidx) NON devono creare .raw.fmt
+        {
+            QTemporaryDir proj;
+            const QByteArray doc =
+                "\\documentclass{article}\n"
+                "\\usepackage{imakeidx}\n"
+                "\\makeindex\n"
+                "\\begin{document}\n"
+                "Voce\\index{Voce}.\n"
+                "\\printindex\n"
+                "\\end{document}\n";
+            writeFile(proj.path() + "/doc.tex", doc);
+            PreviewController pc;
+            pc.setProject(proj.path(), "doc.tex");
+            pc.setSourceProvider([&] { return doc; });
+            CompileResult res;
+            int n = 0;
+            connect(&pc, &PreviewController::resultReady, this, [&](const CompileResult &r) { res = r; ++n; });
+            pc.notifyEdit(1);
+            pc.requestDraftNow();
+            QVERIFY(spinUntil([&] { return n == 1; }, 20000));
+            if (res.ok) {
+                QTest::qWait(800);
+                const QStringList fmts = QDir(pc.cacheDir() + "/fmt").entryList({"*.raw.fmt"}, QDir::Files);
+                QVERIFY2(fmts.isEmpty(), "imakeidx non deve generare un formato precompilato .raw.fmt");
+            }
+        }
+
+        // B4: Confronto testo PDF + SyncTeX (standard vs formato precompilato) su pacchetti sicuri:
+        // \AtBeginDocument, hyperref, fontenc/inputenc/babel, tikz, microtype
+        const QList<QPair<QString, QByteArray>> safeDocs{
+            {"atbegindoc",
+             "\\documentclass{article}\n\\AtBeginDocument{HOOKINIZIO }\n\\begin{document}\nRiga corpo.\n\\end{document}\n"},
+            {"fontenc_babel",
+             "\\documentclass{article}\n\\usepackage[utf8]{inputenc}\n\\usepackage[T1]{fontenc}\n\\usepackage[italian]{babel}\n"
+             "\\begin{document}\nCittà, perché, più, è.\n\\end{document}\n"},
+            {"hyperref",
+             "\\documentclass{article}\n\\usepackage{hyperref}\n\\begin{document}\n\\section{Titolo}\\label{s:1}\nVedi \\ref{s:1}.\n\\end{document}\n"},
+            {"tikz",
+             "\\documentclass{article}\n\\usepackage{tikz}\n\\begin{document}\n\\begin{tikzpicture}\\draw (0,0)--(1,1) node {NODO};\\end{tikzpicture}\n\\end{document}\n"},
+            {"microtype",
+             "\\documentclass{article}\n\\usepackage[T1]{fontenc}\n\\usepackage{microtype}\n\\begin{document}\nMicrotipografia attiva.\n\\end{document}\n"},
+        };
+
+        for (const auto &pair : safeDocs) {
+            const QString &name = pair.first;
+            const QByteArray &doc = pair.second;
+            QTemporaryDir proj;
+            const QString docPath = proj.path() + "/doc.tex";
+            writeFile(docPath, doc);
+
+            PreviewController pc;
+            pc.setProject(proj.path(), "doc.tex");
+            QByteArray cur = doc;
+            pc.setSourceProvider([&] { return cur; });
+            pc.setBaseDebounceMs(10);
+            CompileResult res;
+            int n = 0;
+            connect(&pc, &PreviewController::resultReady, this, [&](const CompileResult &r) { res = r; ++n; });
+
+        // Prima passata: standard (popola .aux e avvia generazione asincrona di .raw.fmt)
+            pc.notifyEdit(1);
+            pc.requestDraftNow();
+            QVERIFY2(spinUntil([&] { return n == 1; }, 20000), qPrintable(name));
+            if (!res.ok)
+                continue; // pacchetto opzionale non installato in ambiente minimo
+            QVERIFY(!res.usedPrecompiledFmt);
+
+            // Seconda passata standard (senza formato precompilato) con .aux già pronto: riferimento esatto!
+            pc.setPrecompiledPreambleEnabled(false);
+            pc.notifyEdit(2);
+            pc.requestDraftNow();
+            QVERIFY2(spinUntil([&] { return n == 2; }, 20000) && res.ok, qPrintable(name));
+            QVERIFY(!res.usedPrecompiledFmt);
+            const QString stdText = pdfText(res.pdfPath);
+            pc.setPrecompiledPreambleEnabled(true);
+
+            const auto sp = PreviewController::splitPreamble(doc);
+            QVERIFY2(sp.valid, qPrintable(name));
+            const QString rawFmt = pc.cacheDir() + "/fmt/pre-" + sp.hash + ".raw.fmt";
+            QVERIFY2(spinUntil([&] { return QFileInfo::exists(rawFmt); }, 20000), qPrintable(name + ": raw.fmt mancante"));
+
+            // Terza passata: con formato precompilato! Testo PDF e SyncTeX devono coincidere con lo standard!
+            pc.notifyEdit(3);
+            pc.requestDraftNow();
+            QVERIFY2(spinUntil([&] { return n == 3; }, 20000) && res.ok, qPrintable(name));
+            QVERIFY2(res.usedPrecompiledFmt, qPrintable(name + ": doveva usare .raw.fmt"));
+            const QString fmtText = pdfText(res.pdfPath);
+            QCOMPARE(fmtText, stdText);
+
+            // Verifica SyncTeX su riga del corpo
+            if (SyncTexRunner::isAvailable()) {
+                SyncTexRunner sync;
+                SyncTexForwardResult fwd;
+                bool done = false;
+                connect(&sync, &SyncTexRunner::forwardReady, this, [&](const SyncTexForwardResult &r) { fwd = r; done = true; });
+                sync.forwardSearch(proj.path(), pc.mirrorSrcDir(), res.pdfPath, docPath, sp.preambleNewlines + 2, 0);
+                QVERIFY2(spinUntil([&] { return done; }, 8000) && fwd.ok, qPrintable(name + " SyncTeX: " + fwd.error));
+                QCOMPARE(fwd.page1Based, 1);
+            }
+        }
+
+        // B5: \today nel preambolo: al cambio di data (manifest con data vecchia) il formato viene invalidato!
+        {
+            QTemporaryDir proj;
+            const QByteArray doc =
+                "\\documentclass{article}\n"
+                "\\edef\\ogg{\\today}\n"
+                "\\begin{document}\n"
+                "Data: \\ogg.\n"
+                "\\end{document}\n";
+            writeFile(proj.path() + "/doc.tex", doc);
+            PreviewController pc;
+            pc.setProject(proj.path(), "doc.tex");
+            pc.setSourceProvider([&] { return doc; });
+            CompileResult res;
+            int n = 0;
+            connect(&pc, &PreviewController::resultReady, this, [&](const CompileResult &r) { res = r; ++n; });
+            pc.notifyEdit(1);
+            pc.requestDraftNow();
+            QVERIFY(spinUntil([&] { return n == 1; }, 15000) && res.ok);
+            const auto sp = PreviewController::splitPreamble(doc);
+            const QString manifest = pc.cacheDir() + "/fmt/pre-" + sp.hash + ".manifest.json";
+            QVERIFY(spinUntil([&] { return QFileInfo::exists(manifest); }, 15000));
+
+            // Altera data nel manifest (simula passaggio alla mezzanotte) -> DEVE invalidare!
+            QFile mf(manifest);
+            QVERIFY(mf.open(QIODevice::ReadOnly));
+            QByteArray json = mf.readAll();
+            mf.close();
+            json.replace("\"date\": \"", "\"date\": \"1999-01-01\", \"_oldDate\": \"");
+            writeFile(manifest, json);
+
+            pc.notifyEdit(2);
+            pc.requestDraftNow();
+            QVERIFY(spinUntil([&] { return n == 2; }, 15000) && res.ok);
+            QVERIFY2(!res.usedPrecompiledFmt, "Il formato non è stato invalidato al cambio data per \\today");
+        }
     }
 };
 
