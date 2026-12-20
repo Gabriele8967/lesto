@@ -11,6 +11,8 @@
 #include "LatexEditor.h"
 #include "LspClient.h"
 #include "MainWindow.h"
+#include "MarkdownPreviewPane.h"
+#include "PdfDocumentTab.h"
 #include "PdfView.h"
 #include "PreviewController.h"
 #include "TerminalWidget.h"
@@ -21,7 +23,11 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QFont>
 #include <QLineEdit>
+#include <QPainter>
+#include <QPageSize>
+#include <QPdfWriter>
 #include <QProcess>
 #include <QSignalSpy>
 #include <QStandardPaths>
@@ -593,6 +599,195 @@ int main(int argc, char **argv)
         }
     }
 
+    // -----------------------------------------------------------------
+    // 11. Nuove funzioni Incarico D:
+    //     - Prima pagina di un PDF di 200 pagine (<= 200 ms p95)
+    //     - Cambio pagina PDF già in cache (<= 16 ms p95)
+    //     - Anteprima Markdown aggiornata dopo ultimo tasto, 500 righe (<= 100 ms p95)
+    //     - Digitazione in Markdown di 5.000 righe con anteprima aperta (<= 16 ms p95)
+    //     - Alt+Z (A capo automatico) su 10.000 righe (<= 100 ms p95)
+    // -----------------------------------------------------------------
+    std::vector<double> pdf200FirstPageTimes;
+    std::vector<double> pdfCachedPageSwitchTimes;
+    std::vector<double> md500UpdateTimes;
+    std::vector<double> md5000TypingTimes;
+    std::vector<double> wrap10kToggleTimes;
+    {
+        QTemporaryDir dDir;
+        const QString pdf200Path = dDir.path() + QStringLiteral("/manuale_200.pdf");
+        {
+            QPdfWriter writer(pdf200Path);
+            writer.setPageSize(QPageSize(QPageSize::A4));
+            writer.setResolution(72);
+            QPainter p(&writer);
+            p.setFont(QFont(QStringLiteral("DejaVu Sans"), 11));
+            for (int pg = 0; pg < 200; ++pg) {
+                if (pg > 0)
+                    writer.newPage();
+                p.drawText(QRect(48, 48, 490, 36), QStringLiteral("Capitolo %1 — Manuale Lesto IDE").arg(pg + 1));
+                p.drawText(QRect(48, 100, 490, 200),
+                           Qt::TextWordWrap,
+                           QStringLiteral("Contenuto della pagina %1 di 200 per la misura delle prestazioni "
+                                          "del visualizzatore PDF nativo con cache e rendering asincrono.")
+                               .arg(pg + 1));
+            }
+            p.end();
+        }
+
+        MainWindow win;
+        win.resize(1280, 820);
+        win.show();
+        (void)QTest::qWaitForWindowExposed(&win);
+
+        // 11a) Prima pagina PDF 200 pagine (15 aperture pulite)
+        for (int i = 0; i < 15; ++i) {
+            const double t0 = Clock::nowMs();
+            win.openFile(pdf200Path, true, false);
+            PdfDocumentTab *pt = win.activePdfTab();
+            spinUntil([&] {
+                return pt && pt->pdfView() && pt->pdfView()->hasDocument() && pt->pdfView()->visiblePagesReady();
+            }, 5000);
+            if (pt && pt->pdfView())
+                pt->pdfView()->viewport()->repaint();
+            pdf200FirstPageTimes.push_back(Clock::nowMs() - t0);
+            if (i < 14) {
+                win.closeTab(win.activeTabIndex());
+                QCoreApplication::processEvents();
+            }
+        }
+
+        // 11b) Cambio pagina già in cache (pagine 0, 1, 2 precaricate in cache)
+        if (PdfDocumentTab *pt = win.activePdfTab()) {
+            PdfView *pv = pt->pdfView();
+            pv->setFitPage();
+            QCoreApplication::processEvents();
+            for (int p = 0; p < 3; ++p) {
+                pv->scrollToPage(p, 0.0);
+                spinUntil([&] { return pv->visiblePagesReady(); }, 3000);
+            }
+            for (int i = 0; i < 50; ++i) {
+                const int target = i % 3;
+                const double t0 = Clock::nowMs();
+                pv->scrollToPage(target, 0.0);
+                QCoreApplication::processEvents();
+                pv->viewport()->repaint();
+                pdfCachedPageSwitchTimes.push_back(Clock::nowMs() - t0);
+            }
+            win.closeTab(win.activeTabIndex());
+            QCoreApplication::processEvents();
+        }
+
+        auto writeFile = [](const QString &path, const QString &text) {
+            QFile f(path);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                f.write(text.toUtf8());
+        };
+
+        // 11c) Anteprima Markdown aggiornata dopo ultimo tasto (500 righe)
+        const QString md500Path = dDir.path() + QStringLiteral("/doc500.md");
+        {
+            QStringList lines;
+            lines.reserve(510);
+            lines << QStringLiteral("# Documento Markdown di 500 righe")
+                  << QStringLiteral("")
+                  << QStringLiteral("- [x] Voce completata")
+                  << QStringLiteral("- [ ] Voce da verificare")
+                  << QStringLiteral("")
+                  << QStringLiteral("| Chiave | Valore |")
+                  << QStringLiteral("|---|---|")
+                  << QStringLiteral("| Alfa | 123 |")
+                  << QStringLiteral("")
+                  << QStringLiteral("```python")
+                  << QStringLiteral("def somma(a: int, b: int) -> int:")
+                  << QStringLiteral("    return a + b")
+                  << QStringLiteral("```")
+                  << QStringLiteral("");
+            for (int i = lines.size(); i < 500; ++i)
+                lines << QStringLiteral("Paragrafo **%1** con *enfasi* e `codice_%1` per test GFM.").arg(i);
+            writeFile(md500Path, lines.join('\n'));
+        }
+        win.openFile(md500Path, true, false);
+        spinUntil([&] { return win.editor() && win.fileLoaded() && win.markdownPreview() && win.markdownPreview()->isVisible(); }, 3000);
+        MarkdownPreviewPane *mdPane = win.markdownPreview();
+        QSignalSpy mdSpy(mdPane, &MarkdownPreviewPane::previewUpdated);
+        spinUntil([&] { return !mdPane->renderedHtml().isEmpty(); }, 3000);
+        LatexEditor *mdEd = win.editor();
+        mdEd->setCursorPosition(0, 10);
+        mdEd->setFocus();
+        QCoreApplication::processEvents();
+        for (int i = 0; i < 20; ++i) {
+            mdSpy.clear();
+            const double t0 = Clock::nowMs();
+            QTest::keyClick(mdEd, (i % 2 == 0) ? Qt::Key_A : Qt::Key_Backspace);
+            spinUntil([&] { return mdSpy.count() >= 1; }, 3000);
+            md500UpdateTimes.push_back(Clock::nowMs() - t0);
+        }
+        win.saveTab(win.activeTabIndex(), false);
+        win.closeTab(win.activeTabIndex());
+        QCoreApplication::processEvents();
+
+        // 11d) Digitazione in Markdown di 5.000 righe con anteprima aperta
+        const QString md5000Path = dDir.path() + QStringLiteral("/doc5000.md");
+        {
+            QStringList lines;
+            lines.reserve(5005);
+            lines << QStringLiteral("# Documento grande 5000 righe") << QStringLiteral("");
+            for (int i = 0; i < 5000; ++i)
+                lines << QStringLiteral("- Elemento **%1** con `tok_%1` e testo di prova.").arg(i);
+            writeFile(md5000Path, lines.join('\n'));
+        }
+        win.openFile(md5000Path, true, false);
+        spinUntil([&] { return win.editor() && win.fileLoaded() && win.markdownPreview() && win.markdownPreview()->isVisible(); }, 4000);
+        QTest::qWait(250);
+        LatexEditor *mdBigEd = win.editor();
+        mdBigEd->setCursorPosition(0, 10);
+        mdBigEd->setFocus();
+        QCoreApplication::processEvents();
+        mdBigEd->resetLatencies();
+        for (int i = 0; i < 100; ++i) {
+            QTest::keyClick(mdBigEd, Qt::Key_B);
+            QCoreApplication::processEvents();
+            mdBigEd->viewport()->repaint();
+            QCoreApplication::processEvents();
+        }
+        md5000TypingTimes = mdBigEd->keyLatencies();
+        win.saveTab(win.activeTabIndex(), false);
+        win.closeTab(win.activeTabIndex());
+        QCoreApplication::processEvents();
+
+        // 11e) Alt+Z (A capo automatico) su 10.000 righe
+        const QString wrap10kPath = dDir.path() + QStringLiteral("/r10k.py");
+        {
+            QStringList lines;
+            lines.reserve(10000);
+            for (int i = 0; i < 10000; ++i)
+                lines << QStringLiteral("valore_%1 = 'testo abbastanza lungo da richiedere il calcolo del wrap automatico %1'").arg(i);
+            writeFile(wrap10kPath, lines.join('\n'));
+        }
+        win.openFile(wrap10kPath, true, false);
+        spinUntil([&] { return win.editor() && win.fileLoaded(); }, 4000);
+        LatexEditor *wEd = win.editor();
+        wEd->setCursorPosition(5000, 0);
+        QCoreApplication::processEvents();
+        QAction *wrapAct = nullptr;
+        for (QAction *a : win.findChildren<QAction *>()) {
+            if (a->shortcut() == QKeySequence(Qt::ALT | Qt::Key_Z)) {
+                wrapAct = a;
+                break;
+            }
+        }
+        for (int i = 0; i < 20; ++i) {
+            const double t0 = Clock::nowMs();
+            if (wrapAct)
+                wrapAct->trigger();
+            else
+                wEd->setWordWrapEnabled(!wEd->wordWrapEnabled());
+            QCoreApplication::processEvents();
+            wEd->viewport()->repaint();
+            wrap10kToggleTimes.push_back(Clock::nowMs() - t0);
+        }
+    }
+
     report << fmtRow(QStringLiteral("Digitazione durante build"), computeStats(keystrokeDuringBuild), 33)
            << fmtRow(QStringLiteral("Suggerimenti locali LaTeX"), computeStats(completionTimes), 50)
            << fmtRow(QStringLiteral("Cambio linguaggio (500 righe)"), computeStats(langSwitchTimes), 50)
@@ -602,7 +797,7 @@ int main(int argc, char **argv)
            << fmtRow(QStringLiteral("Avvio a caldo (finestra + primo carattere)"), computeStats(warmStartupTimes), 500)
            << fmtRow(QStringLiteral("Anteprima LaTeX breve (2 pagine)"), computeStats(preview2PagesTimes), 400)
            << ""
-           << "## Nuove funzioni (Incarico B e C)"
+           << "## Nuove funzioni (Incarico B, C e D)"
            << ""
            << "| Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |"
            << "|---|---:|---:|---:|---:|---:|---|"
@@ -613,6 +808,11 @@ int main(int argc, char **argv)
            << fmtRow(QStringLiteral("Primo risultato file 10 MB"), computeStats(find10MbFirstTimes), 100)
            << fmtRow(QStringLiteral("Digitazione con tutte le occorrenze evidenziate"),
                      computeStats(typingWithFindHighlightsTimes), 16)
+           << fmtRow(QStringLiteral("Prima pagina PDF 200 pagine"), computeStats(pdf200FirstPageTimes), 200)
+           << fmtRow(QStringLiteral("Cambio pagina PDF già in cache"), computeStats(pdfCachedPageSwitchTimes), 16)
+           << fmtRow(QStringLiteral("Anteprima Markdown aggiornata (500 righe)"), computeStats(md500UpdateTimes), 100)
+           << fmtRow(QStringLiteral("Digitazione Markdown 5.000 righe con anteprima"), computeStats(md5000TypingTimes), 16)
+           << fmtRow(QStringLiteral("Alt+Z a capo automatico (10.000 righe)"), computeStats(wrap10kToggleTimes), 100)
            << ""
            << QStringLiteral("- Dettaglio anteprima LaTeX (mediana / p95): pausa `%1 / %2 ms`, pdfLaTeX `%3 / %4 ms`.")
                   .arg(computeStats(previewDebounceOnly).median, 0, 'f', 1)
