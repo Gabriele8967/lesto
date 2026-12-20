@@ -106,6 +106,9 @@ private:
 
     Mode m_mode = Mode::System;
     bool m_effectiveDark = false;
+    bool m_appliedValid = false;
+    bool m_appliedDark = false;
+    QString m_lastAppliedQss;
     ThemePalette m_palette;
     QPalette m_initialSystemPalette;
 };

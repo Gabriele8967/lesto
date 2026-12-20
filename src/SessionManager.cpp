@@ -15,6 +15,7 @@
 #include <QUuid>
 
 #include <csignal>
+#include <functional>
 
 namespace {
 
@@ -384,7 +385,11 @@ static quint64 highestDraftGenInDir(const QString &dir, const QString &draftId)
     return maxGen;
 }
 
-static bool loadDraftFromMeta(const QString &metaPath, const QString &fallbackInst, RecoveredDraft &out)
+static bool loadDraftFromMeta(
+    const QString &metaPath,
+    const QString &fallbackInst,
+    RecoveredDraft &out,
+    const std::function<bool(const QString &projectDir, const QString &filePath)> &metaFilter = {})
 {
     QFile mf(metaPath);
     if (!mf.open(QIODevice::ReadOnly))
@@ -395,6 +400,18 @@ static bool loadDraftFromMeta(const QString &metaPath, const QString &fallbackIn
     const QJsonObject meta = doc.object();
     const QString id = meta.value(QStringLiteral("draftId")).toString();
     if (id.isEmpty())
+        return false;
+
+    const QString metaProjectDir = meta.value(QStringLiteral("projectDir")).toString();
+    QString metaFilePath = meta.value(QStringLiteral("filePath")).toString();
+    if (!metaFilePath.isEmpty()) {
+        const QString mapped = SessionManager::resolveRenameFallback(metaFilePath);
+        if (!mapped.isEmpty())
+            metaFilePath = mapped;
+    }
+
+    // Filtra subito sui metadati prima di leggere/calcolare SHA-256 del file .content (evita I/O su bozze di altri progetti!)
+    if (metaFilter && !metaFilter(metaProjectDir, metaFilePath))
         return false;
 
     const QString dirPath = QFileInfo(metaPath).absolutePath();
@@ -420,13 +437,8 @@ static bool loadDraftFromMeta(const QString &metaPath, const QString &fallbackIn
     out.draftId = id;
     out.originInstanceId = meta.value(QStringLiteral("originInstanceId")).toString();
     out.originDraftId = meta.value(QStringLiteral("originDraftId")).toString();
-    out.projectDir = meta.value(QStringLiteral("projectDir")).toString();
-    out.filePath = meta.value(QStringLiteral("filePath")).toString();
-    if (!out.filePath.isEmpty()) {
-        const QString mapped = SessionManager::resolveRenameFallback(out.filePath);
-        if (!mapped.isEmpty())
-            out.filePath = mapped;
-    }
+    out.projectDir = metaProjectDir;
+    out.filePath = metaFilePath;
     out.languageId = meta.value(QStringLiteral("languageId")).toString();
     out.cursorLine = meta.value(QStringLiteral("cursorLine")).toInt(0);
     out.cursorCol = meta.value(QStringLiteral("cursorCol")).toInt(0);
@@ -599,15 +611,15 @@ QVector<RecoveredDraft> SessionManager::loadRecoverableDrafts(const QString &cur
     const QString normProj = projectDir.isEmpty() ? QString() : QDir(projectDir).absolutePath();
     const QString normFile = filePathFilter.isEmpty() ? QString() : QFileInfo(filePathFilter).absoluteFilePath();
 
-    auto matches = [&](const RecoveredDraft &d) {
+    auto matchesMeta = [&](const QString &dProjectDir, const QString &dFilePath) {
         if (!normFile.isEmpty()) {
-            return (!d.filePath.isEmpty() && QFileInfo(d.filePath).absoluteFilePath() == normFile) ||
-                   (!normProj.isEmpty() && !d.projectDir.isEmpty() && QDir(d.projectDir).absolutePath() == normProj);
+            return (!dFilePath.isEmpty() && QFileInfo(dFilePath).absoluteFilePath() == normFile) ||
+                   (!normProj.isEmpty() && !dProjectDir.isEmpty() && QDir(dProjectDir).absolutePath() == normProj);
         }
         if (!normProj.isEmpty()) {
-            if (!d.projectDir.isEmpty() && QDir(d.projectDir).absolutePath() == normProj)
+            if (!dProjectDir.isEmpty() && QDir(dProjectDir).absolutePath() == normProj)
                 return true;
-            if (!d.filePath.isEmpty() && QFileInfo(d.filePath).absoluteFilePath().startsWith(normProj + '/'))
+            if (!dFilePath.isEmpty() && QFileInfo(dFilePath).absoluteFilePath().startsWith(normProj + '/'))
                 return true;
             return false;
         }
@@ -618,7 +630,7 @@ QVector<RecoveredDraft> SessionManager::loadRecoverableDrafts(const QString &cur
     // 1) File piatti legacy nella radice recovery/
     for (const QFileInfo &fi : root.entryInfoList({QStringLiteral("*.meta.json")}, QDir::Files, QDir::Time)) {
         RecoveredDraft d;
-        if (loadDraftFromMeta(fi.absoluteFilePath(), QStringLiteral("legacy"), d) && matches(d))
+        if (loadDraftFromMeta(fi.absoluteFilePath(), QStringLiteral("legacy"), d, matchesMeta))
             pushDedup(d);
     }
 
@@ -632,7 +644,7 @@ QVector<RecoveredDraft> SessionManager::loadRecoverableDrafts(const QString &cur
         QDir sd(sub.absoluteFilePath());
         for (const QFileInfo &fi : sd.entryInfoList({QStringLiteral("*.meta.json")}, QDir::Files, QDir::Time)) {
             RecoveredDraft d;
-            if (loadDraftFromMeta(fi.absoluteFilePath(), inst, d) && matches(d))
+            if (loadDraftFromMeta(fi.absoluteFilePath(), inst, d, matchesMeta))
                 pushDedup(d);
         }
     }

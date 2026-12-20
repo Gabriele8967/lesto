@@ -255,6 +255,11 @@ void ThemeManager::applyToApplication()
     if (!app)
         return;
 
+    if (m_appliedValid && m_appliedDark == m_effectiveDark && !m_lastAppliedQss.isEmpty() &&
+        app->styleSheet() == m_lastAppliedQss) {
+        return;
+    }
+
     const ThemePalette &p = m_palette;
     QPalette pal;
     pal.setColor(QPalette::Window, p.panelBg);
@@ -578,6 +583,9 @@ void ThemeManager::applyToApplication()
                             .arg(p.bg.name())          // %12
                             .arg(p.isDark ? QStringLiteral("dark") : QStringLiteral("light")); // %13
 
+    m_appliedValid = true;
+    m_appliedDark = m_effectiveDark;
+    m_lastAppliedQss = qss;
     app->setStyleSheet(qss);
 }
 

@@ -11,6 +11,8 @@
 #include <QPointer>
 #include <QSvgRenderer>
 
+#include <algorithm>
+
 namespace Icons {
 namespace {
 
@@ -100,6 +102,8 @@ QIcon icon(Id id, Tone tone)
     auto it = cache.constFind(key);
     if (it != cache.constEnd())
         return *it;
+    if (cache.size() >= 128)
+        cache.clear();
     QIcon ic;
     ic.addPixmap(render(id, color, 16, 1.0));
     ic.addPixmap(render(id, color, 16, 2.0));
@@ -122,6 +126,12 @@ void bind(QAbstractButton *button, Id id, Tone tone)
         }
     }
     bindings().append({button, id, tone});
+    QObject::connect(button, &QObject::destroyed, button, [button] {
+        QList<Binding> &list = bindings();
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [button](const Binding &b) { return !b.button || b.button == button; }),
+                   list.end());
+    });
 }
 
 void bindClearButton(QLineEdit *edit)
