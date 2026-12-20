@@ -7,11 +7,13 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QImage>
 #include <QLabel>
 #include <QMetaObject>
 #include <QRegularExpression>
 #include <QScrollBar>
+#include <QShowEvent>
 #include <QThreadPool>
 #include <QVBoxLayout>
 
@@ -762,15 +764,28 @@ void MarkdownPreviewPane::setSource(const QString &markdown,
     m_pendingMarkdown = markdown;
     m_baseDir = baseDir;
     m_pendingRev = revision;
+    if (isHidden()) {
+        // Non sprecare CPU né bloccare la UI su un pannello nascosto: renderizza appena torna visibile.
+        cancelPending();
+        m_needsRenderOnShow = true;
+        return;
+    }
+    m_needsRenderOnShow = false;
     scheduleRender(immediate);
 }
 
-void MarkdownPreviewPane::clear()
+void MarkdownPreviewPane::cancelPending()
 {
     m_debounceTimer.stop();
     ++m_renderGen;
     if (m_cancelFlag)
         m_cancelFlag->store(true, std::memory_order_relaxed);
+}
+
+void MarkdownPreviewPane::clear()
+{
+    cancelPending();
+    m_needsRenderOnShow = false;
     m_pendingMarkdown.clear();
     m_baseDir.clear();
     m_lastHtml.clear();
@@ -778,6 +793,24 @@ void MarkdownPreviewPane::clear()
     m_browser->setAllowedLocalImages({});
     m_browser->clear();
     m_statusLabel->setText(tr("Pronto"));
+}
+
+void MarkdownPreviewPane::hideEvent(QHideEvent *e)
+{
+    QWidget::hideEvent(e);
+    const bool hadPending = m_debounceTimer.isActive() || (m_cancelFlag && !m_cancelFlag->load(std::memory_order_relaxed));
+    cancelPending();
+    if (hadPending && !m_pendingMarkdown.isEmpty())
+        m_needsRenderOnShow = true;
+}
+
+void MarkdownPreviewPane::showEvent(QShowEvent *e)
+{
+    QWidget::showEvent(e);
+    if (m_needsRenderOnShow && !m_pendingMarkdown.isEmpty()) {
+        m_needsRenderOnShow = false;
+        scheduleRender(true);
+    }
 }
 
 void MarkdownPreviewPane::scheduleRender(bool immediate)
@@ -830,6 +863,10 @@ void MarkdownPreviewPane::onRenderReady(quint64 gen, quint64 revision, MarkdownR
 {
     if (gen != m_renderGen)
         return;
+    if (isHidden()) {
+        m_needsRenderOnShow = !m_pendingMarkdown.isEmpty();
+        return;
+    }
     m_lastHtml = res.html;
     m_anchoredLines = std::move(res.anchoredLines);
     m_lastRemoteBlocked = res.remoteImagesBlocked;

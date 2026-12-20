@@ -62,6 +62,7 @@ public:
     ~MarkdownPreviewPane() override;
 
     void setSource(const QString &markdown, const QString &baseDir, quint64 revision, bool immediate = false);
+    void cancelPending();
     void clear();
     void syncFromEditorScroll(int firstVisibleLine0, int totalLines);
     void applyTheme();
@@ -81,6 +82,10 @@ signals:
     void scrolledToFraction(double fraction);
     void localFileLinkClicked(const QString &absFilePath);
     void blockedLinkClicked(const QString &urlText);
+
+protected:
+    void hideEvent(QHideEvent *e) override;
+    void showEvent(QShowEvent *e) override;
 
 private:
     void scheduleRender(bool immediate);
@@ -105,6 +110,7 @@ private:
     QVector<int> m_anchoredLines;
     int m_lastRemoteBlocked = 0;
     bool m_syncingScroll = false;
+    bool m_needsRenderOnShow = false;
 
     std::function<void(const QUrl &)> m_externalUrlHandler;
 };

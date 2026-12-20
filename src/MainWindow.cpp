@@ -943,8 +943,10 @@ void MainWindow::updateLatexVisibilityForCurrentTab()
         m_errorLabel->clear();
         m_hintLabel->hide();
     }
-    if (!isMd && m_mdPane)
+    if (!isMd && m_mdPane) {
+        m_mdPane->clear();
         m_mdPane->hide();
+    }
 
     if (isLatex) {
         m_editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
