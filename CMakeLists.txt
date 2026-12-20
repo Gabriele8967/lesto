@@ -31,6 +31,7 @@ if(NOT LIBVTERM_INCLUDE_DIR OR NOT LIBVTERM_LIBRARY)
 endif()
 
 add_library(lesto_core STATIC
+  src/AutoIndent.cpp
   src/BottomPanel.cpp
   src/CodeLexer.cpp
   src/CompletionIndex.cpp
@@ -38,6 +39,7 @@ add_library(lesto_core STATIC
   src/FileExplorer.cpp
   src/GitClient.cpp
   src/GitPanel.cpp
+  src/LanguageDetector.cpp
   src/LanguageProfile.cpp
   src/LanguageSelector.cpp
   src/LatexContext.cpp
@@ -131,11 +133,15 @@ add_executable(item10_edgecases_tests tests/item10_edgecases_tests.cpp)
 target_link_libraries(item10_edgecases_tests PRIVATE lesto_core Qt6::Test)
 add_test(NAME item10_edgecases_tests COMMAND item10_edgecases_tests)
 
+add_executable(language_indent_tests tests/language_indent_tests.cpp)
+target_link_libraries(language_indent_tests PRIVATE lesto_core Qt6::Test)
+add_test(NAME language_indent_tests COMMAND language_indent_tests)
+
 add_executable(bench_suite tests/bench_suite.cpp)
 target_link_libraries(bench_suite PRIVATE lesto_core Qt6::Test)
 
 add_executable(gui_visual_check tests/gui_visual_check.cpp)
 target_link_libraries(gui_visual_check PRIVATE lesto_core Qt6::Test)
 
-set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests regression_tests phase2_all_languages_live item10_edgecases_tests PROPERTIES
+set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests regression_tests phase2_all_languages_live item10_edgecases_tests language_indent_tests PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

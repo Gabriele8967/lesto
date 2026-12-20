@@ -6,6 +6,7 @@
 #include "FileExplorer.h"
 #include "GitPanel.h"
 #include "ItalianDialogs.h"
+#include "LanguageDetector.h"
 #include "LanguageProfile.h"
 #include "LanguageSelector.h"
 #include "LatexContext.h"
@@ -298,6 +299,35 @@ void MainWindow::buildUi()
     twl->addWidget(dismissWarn);
     m_toolWarningBar->hide();
     cl->addWidget(m_toolWarningBar);
+
+    // Banner discreto proposta linguaggio dal contenuto per fogli senza nome
+    m_langProposalBar = new QWidget;
+    auto *lpl = new QHBoxLayout(m_langProposalBar);
+    lpl->setContentsMargins(10, 3, 10, 3);
+    m_langProposalLabel = new QLabel;
+    lpl->addWidget(m_langProposalLabel, 1);
+    m_langProposalAcceptBtn = new QToolButton;
+    connect(m_langProposalAcceptBtn, &QToolButton::clicked, this, [this] {
+        if (EditorTab *t = activeTab(); t && !t->proposedLanguageId.isEmpty()) {
+            const QString id = t->proposedLanguageId;
+            t->proposedLanguageId.clear();
+            m_langProposalBar->hide();
+            setActiveTabLanguage(id);
+        }
+    });
+    auto *dismissProp = new QToolButton;
+    dismissProp->setText(tr("Ignora"));
+    connect(dismissProp, &QToolButton::clicked, this, [this] {
+        if (EditorTab *t = activeTab()) {
+            t->proposalDismissed = true;
+            t->proposedLanguageId.clear();
+        }
+        m_langProposalBar->hide();
+    });
+    lpl->addWidget(m_langProposalAcceptBtn);
+    lpl->addWidget(dismissProp);
+    m_langProposalBar->hide();
+    cl->addWidget(m_langProposalBar);
 
     // Splitter esterno: [barra laterale | area di lavoro]
     m_outerSplit = new QSplitter(Qt::Horizontal);
@@ -598,6 +628,19 @@ void MainWindow::buildMenus()
         m_searchPanel->focusSearchInput(editor() ? editor()->selectedText() : QString());
     })->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F));
     edit->addAction(tr("Cambia linguaggio…"), this, &MainWindow::openLanguageSelector);
+    edit->addAction(tr("Commenta / Scommenta"), this, [this] {
+        if (LatexEditor *ed = editor())
+            ed->toggleComment();
+    })->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Slash));
+    m_autoCloseAction = edit->addAction(tr("Chiusura automatica parentesi e virgolette"));
+    m_autoCloseAction->setCheckable(true);
+    m_autoCloseAction->setChecked(QSettings().value(QStringLiteral("editor/autoClose"), true).toBool());
+    connect(m_autoCloseAction, &QAction::toggled, this, [this](bool on) {
+        QSettings().setValue(QStringLiteral("editor/autoClose"), on);
+        for (EditorTab *t : m_tabList)
+            if (t->editor)
+                t->editor->setAutoCloseEnabled(on);
+    });
     edit->addAction(tr("Inserisci modello minimo"), this, [this] {
         EditorTab *t = activeTab();
         if (!t || !t->editor)
@@ -698,6 +741,9 @@ void MainWindow::applyTheme()
                                      .arg(p.infoBannerBg.name(), p.infoBannerFg.name(), p.infoBannerBorder.name()));
     m_toolWarningBar->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
                                         .arg(p.surfaceBg.name(), p.fg.name(), p.border.name()));
+    if (m_langProposalBar)
+        m_langProposalBar->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
+                                             .arg(p.surfaceBg.name(), p.fg.name(), p.border.name()));
     m_pdf->applyTheme();
     if (m_bottomPanel)
         m_bottomPanel->applyTheme();
@@ -828,6 +874,7 @@ LatexEditor *MainWindow::newUntitledTab(const QString &langId, bool insertTempla
     auto *tab = new EditorTab;
     tab->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     tab->languageId = langId.isEmpty() ? QStringLiteral("text") : langId;
+    tab->userChoseLanguage = (!langId.isEmpty() && langId != QLatin1String("text"));
     tab->loaded = true;
     tab->editor = new LatexEditor;
     tab->editor->setLanguage(tab->languageId);
@@ -953,16 +1000,35 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         configureLatexProjectForTab(tab, true);
     }
 
-    // Lettura asincrona nel lavoratore (spec §7)
-    auto *watcher = new QFutureWatcher<QByteArray>(this);
+    // Lettura asincrona + rilevamento linguaggio (shebang, modeline, .h C++, .editorconfig) nel lavoratore (spec §7)
+    struct FileLoadOut {
+        QByteArray bytes;
+        QString detectedLangId;
+        IndentStyle indentStyle;
+    };
+    const QString projSnapshot = m_projectDir;
+    auto *watcher = new QFutureWatcher<FileLoadOut>(this);
     QPointer<LatexEditor> edGuard(tab->editor);
-    connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, tab, edGuard, absPath, targetLine, targetCol] {
+    connect(watcher, &QFutureWatcher<FileLoadOut>::finished, this, [this, watcher, tab, edGuard, absPath, targetLine, targetCol] {
         watcher->deleteLater();
         if (!edGuard || !m_tabList.contains(tab) || tab->filePath != absPath)
             return;
-        const QByteArray bytes = watcher->result();
+        const FileLoadOut out = watcher->result();
+        const QByteArray &bytes = out.bytes;
         tab->diskSnapshot = bytes;
         tab->diskMtime = QFileInfo(absPath).lastModified();
+
+        if (!out.detectedLangId.isEmpty() && out.detectedLangId != tab->languageId) {
+            tab->languageId = out.detectedLangId;
+            tab->editor->setLanguage(tab->languageId);
+            LanguageRegistry::instance().recordUsed(tab->languageId);
+            if (tab == activeTab()) {
+                updateTopBar();
+                updateLatexVisibilityForCurrentTab();
+            }
+        }
+        tab->editor->setIndentStyle(out.indentStyle);
+
         tab->editor->setText(QString::fromUtf8(bytes));
         tab->editor->setModified(false);
         if (targetLine > 0)
@@ -983,9 +1049,15 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         scheduleSessionPersist();
         emit fileOpened();
     });
-    watcher->setFuture(QtConcurrent::run([absPath] {
+    watcher->setFuture(QtConcurrent::run([absPath, projSnapshot]() -> FileLoadOut {
+        FileLoadOut out;
         QFile f(absPath);
-        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        if (f.open(QIODevice::ReadOnly))
+            out.bytes = f.readAll();
+        out.detectedLangId = LanguageDetector::detectForFile(absPath, out.bytes, projSnapshot);
+        const LanguageProfile *p = LanguageRegistry::instance().findById(out.detectedLangId);
+        out.indentStyle = LanguageDetector::detectIndentStyle(absPath, out.bytes, p);
+        return out;
     }));
 }
 
@@ -1065,11 +1137,23 @@ void MainWindow::onCurrentTabChanged(int index)
     EditorTab *tab = m_tabList[index];
     recordMruTab(tab);
 
-    // Aggiorna banner conflitto disco
+    // Aggiorna banner conflitto disco e banner proposta linguaggio
     if (tab->externalChanged)
         showExternalChangeBanner(tab);
     else
         m_conflictBar->hide();
+    if (m_langProposalBar) {
+        if (!tab->proposedLanguageId.isEmpty() && !tab->userChoseLanguage && !tab->proposalDismissed) {
+            if (const LanguageProfile *pp = LanguageRegistry::instance().findById(tab->proposedLanguageId)) {
+                m_langProposalAcceptBtn->setText(tr("Passa a %1").arg(pp->label));
+                m_langProposalBar->show();
+            } else {
+                m_langProposalBar->hide();
+            }
+        } else {
+            m_langProposalBar->hide();
+        }
+    }
 
     // Aggiorna finestra, barra superiore e split PDF
     const QString name = tab->filePath.isEmpty() ? m_tabs->tabText(index) : QFileInfo(tab->filePath).fileName();
@@ -1164,6 +1248,10 @@ void MainWindow::setActiveTabLanguage(const QString &langId)
     if (!t || !t->editor)
         return;
     t->languageId = langId;
+    t->userChoseLanguage = true;
+    t->proposedLanguageId.clear();
+    if (m_langProposalBar)
+        m_langProposalBar->hide();
     t->editor->setLanguage(langId);
     LanguageRegistry::instance().recordUsed(langId);
     updateTopBar();
@@ -1200,8 +1288,24 @@ void MainWindow::onEditorRevisionChanged(EditorTab *tab, quint64 rev)
             updateSyncTexStaleIndicator();
             refreshStatus();
         }
-        if (!tab->filePath.isEmpty())
+        if (!tab->filePath.isEmpty()) {
             m_lspChangeTimer.start();
+        } else if (!tab->userChoseLanguage && !tab->proposalDismissed && tab->languageId == QLatin1String("text") &&
+                   m_langProposalBar) {
+            const LanguageProposal prop = LanguageDetector::proposeFromContent(tab->editor->utf8Text().left(8192));
+            if (!prop.languageId.isEmpty() && prop.languageId != tab->languageId) {
+                if (const LanguageProfile *pp = LanguageRegistry::instance().findById(prop.languageId)) {
+                    tab->proposedLanguageId = prop.languageId;
+                    m_langProposalLabel->setText(
+                        tr("Questo foglio sembra %1 (%2). Vuoi attivare questa modalità?").arg(pp->label, prop.reason));
+                    m_langProposalAcceptBtn->setText(tr("Passa a %1").arg(pp->label));
+                    m_langProposalBar->show();
+                }
+            } else if (prop.languageId.isEmpty()) {
+                tab->proposedLanguageId.clear();
+                m_langProposalBar->hide();
+            }
+        }
     }
 }
 

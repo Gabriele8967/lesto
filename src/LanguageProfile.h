@@ -19,17 +19,39 @@ struct LanguageServerSpec {
     QString languageId; // id LSP (se vuoto usa profile.id)
 };
 
+struct IndentRules {
+    bool useTabs = false;
+    int tabWidth = 4;
+    QStringList increaseAfterChars;     // es. "{", "(", "[", ":"
+    QStringList increaseAfterPatterns;  // regex su riga ripulita da stringhe e commenti
+    QStringList decreaseOnChars;        // es. "}", ")", "]"
+    QStringList decreaseOnKeywords;     // es. "else", "elif", "except", "fi", "done", "end"
+    QStringList dedentAfterKeywords;    // es. "return", "break", "continue", "pass", "raise"
+    bool htmlXmlTags = false;           // tag HTML/XML (<tag>...</tag>)
+    bool latexEnvs = false;             // ambienti LaTeX (\begin{...} / \end{...})
+    bool autoClose = true;
+};
+
 struct LanguageProfile {
-    QString id;              // es. "c", "cpp", "rust", "go", "python", "latex", "ruby", "text"
-    QString label;           // es. "C", "Rust", "Python", "LaTeX"
+    QString id;              // es. "c", "cpp", "rust", "go", "python", "java", "latex", "text"
+    QString label;           // es. "C", "Rust", "Python", "Java", "LaTeX"
     QStringList extensions;  // es. {".c", ".h"}
+    QStringList filenamePatterns; // es. {"Makefile", "GNUmakefile", "*.mk"}
+    QStringList shebangNames;     // es. {"python", "python3"}
+    QStringList aliases;          // alias per modeline (vim/emacs)
     QString defaultExtension;// es. ".c"
-    QString highlight;       // es. "c", "cpp", "rust", "go", "python", "latex", "ruby", "text"
-    QStringList keywords;    // parole chiave (per completamento locale + evidenziazione custom)
+    QString highlight;       // es. "c", "cpp", "rust", "go", "python", "java", "latex", "text"
+    QStringList keywords;    // parole chiave (per completamento locale + evidenziazione)
     QStringList types;       // tipi / parole chiave secondarie
-    QString lineComment;     // es. "//", "#", "%"
+    QString lineComment;     // es. "//", "#", "%", "--", ";"
     QString blockCommentStart;
     QString blockCommentEnd;
+    bool caseInsensitiveKeywords = false;
+    bool nestedBlockComments = false;
+    bool supportsRawStrings = false;
+    bool supportsBacktickStrings = false;
+    bool supportsTripleQuotes = false;
+    IndentRules indent;
     QString templateCode;    // modello minimo disponibile su richiesta
     QVector<RunStepSpec> runSteps;       // passi per prova singola / generico
     LanguageServerSpec languageServer;   // eventuale server LSP

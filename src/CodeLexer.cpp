@@ -17,22 +17,90 @@
 #include <Qsci/qscilexeryaml.h>
 #include <Qsci/qsciscintilla.h>
 
+#include <cstring>
+
+namespace {
+// Stati salvati per riga tramite SCI_SETLINESTATE / SCI_GETLINESTATE:
+// 0        = codice normale
+// 1..15    = dentro commento a blocco a profondità d (supporta commenti annidati Rust/Haskell/Kotlin/Swift)
+// 16       = dentro stringa multiriga """..."""
+// 17       = dentro stringa multiriga '''...'''
+// 18       = dentro stringa multiriga `...`
+// 19       = dentro stringa multiriga Lua [[...]]
+// 20..27   = dentro raw string Rust r#"..."# con (state - 20) simboli '#'
+constexpr int kStateNormal = 0;
+constexpr int kStateCommentMin = 1;
+constexpr int kStateCommentMax = 15;
+constexpr int kStateTripleDouble = 16;
+constexpr int kStateTripleSingle = 17;
+constexpr int kStateBacktick = 18;
+constexpr int kStateLuaLongStr = 19;
+constexpr int kStateRustRawBase = 20;
+constexpr int kStateRustRawMax = 27;
+
+bool isIdentStart(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+bool isIdentCont(unsigned char c)
+{
+    return isIdentStart(c) || (c >= '0' && c <= '9');
+}
+
+bool matchAt(const QByteArray &data, int pos, const QByteArray &pat)
+{
+    return !pat.isEmpty() && pos + pat.size() <= data.size() &&
+           std::memcmp(data.constData() + pos, pat.constData(), size_t(pat.size())) == 0;
+}
+} // namespace
+
 GenericCodeLexer::GenericCodeLexer(const LanguageProfile &profile, QObject *parent)
     : QsciLexerCustom(parent),
       m_langBytes(profile.label.toUtf8()),
-      m_lineComment(profile.lineComment),
-      m_blockStart(profile.blockCommentStart),
-      m_blockEnd(profile.blockCommentEnd),
-      m_isRust(profile.highlight == QLatin1String("rust") || profile.id == QLatin1String("rust"))
+      m_lineComment(profile.lineComment.toUtf8()),
+      m_blockStart(profile.blockCommentStart.toUtf8()),
+      m_blockEnd(profile.blockCommentEnd.toUtf8()),
+      m_caseInsensitive(profile.caseInsensitiveKeywords),
+      m_nestedComments(profile.nestedBlockComments),
+      m_supportsRawStrings(profile.supportsRawStrings),
+      m_supportsBacktick(profile.supportsBacktickStrings),
+      m_supportsTripleQuotes(profile.supportsTripleQuotes)
 {
-    for (const QString &k : profile.keywords)
-        m_keywords.insert(k);
-    for (const QString &t : profile.types)
-        m_types.insert(t);
+    const QString h = profile.highlight.toLower();
+    m_isRust = (h == QLatin1String("rust") || profile.id == QLatin1String("rust"));
+    m_isLua = (h == QLatin1String("lua") || profile.id == QLatin1String("lua"));
+    m_isTomlIni = (h == QLatin1String("toml") || h == QLatin1String("ini"));
+    m_isMakefile = (h == QLatin1String("makefile"));
+    m_isDockerfile = (h == QLatin1String("dockerfile"));
+    m_isAssembly = (h == QLatin1String("assembly"));
+    m_isPhp = (h == QLatin1String("php"));
+    m_hasDollarVars = (m_isPhp || h == QLatin1String("perl") || h == QLatin1String("powershell") ||
+                       m_isMakefile || m_isDockerfile);
+
+    if (m_isTomlIni)
+        m_altLineComment = ";";
+    else if (m_isPhp)
+        m_altLineComment = "#";
+    else if (m_isAssembly)
+        m_altLineComment = "#";
+
+    for (const QString &k : profile.keywords) {
+        QByteArray b = k.toUtf8();
+        if (m_caseInsensitive)
+            b = b.toLower();
+        m_keywords.insert(b);
+    }
+    for (const QString &t : profile.types) {
+        QByteArray b = t.toUtf8();
+        if (m_caseInsensitive)
+            b = b.toLower();
+        m_types.insert(b);
+    }
     if (m_lineComment.isEmpty() && m_blockStart.isEmpty()) {
-        m_lineComment = QStringLiteral("//");
-        m_blockStart = QStringLiteral("/*");
-        m_blockEnd = QStringLiteral("*/");
+        m_lineComment = "//";
+        m_blockStart = "/*";
+        m_blockEnd = "*/";
     }
 }
 
@@ -52,207 +120,483 @@ QString GenericCodeLexer::description(int style) const
     }
 }
 
-static bool isIdentStart(unsigned char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-static bool isIdentCont(unsigned char c)
-{
-    return isIdentStart(c) || (c >= '0' && c <= '9');
-}
-
 void GenericCodeLexer::styleText(int start, int end)
 {
     if (!editor() || end <= start)
         return;
 
-    // Estende indietro all'inizio della riga per mantenere coerente lo stato.
-    const int line = int(editor()->SendScintilla(QsciScintillaBase::SCI_LINEFROMPOSITION, start));
-    start = int(editor()->SendScintilla(QsciScintillaBase::SCI_POSITIONFROMLINE, line));
-    const int len = end - start;
-    if (len <= 0)
-        return;
+    const int firstLine = int(editor()->SendScintilla(QsciScintillaBase::SCI_LINEFROMPOSITION, start));
+    const int lastLine = int(editor()->SendScintilla(QsciScintillaBase::SCI_LINEFROMPOSITION, end));
+    const int totalLines = int(editor()->SendScintilla(QsciScintillaBase::SCI_GETLINECOUNT));
 
-    const QByteArray data = editor()->text(start, end).toUtf8();
-    const int n = data.size();
-    if (n <= 0)
-        return;
+    int state = (firstLine > 0) ? int(editor()->SendScintilla(QsciScintillaBase::SCI_GETLINESTATE, firstLine - 1))
+                                : kStateNormal;
 
-    // Verifica se la riga precedente termina dentro un commento a blocco.
-    bool inBlockComment = false;
-    if (line > 0 && !m_blockStart.isEmpty()) {
-        const int prevEnd = start - 1;
-        if (prevEnd >= 0) {
-            const int prevStyle = int(editor()->SendScintilla(QsciScintillaBase::SCI_GETSTYLEAT, prevEnd));
-            if (prevStyle == Comment) {
-                // Controlla se la riga precedente aveva effettivamente un blocco aperto non chiuso.
-                const int prevStart = int(editor()->SendScintilla(QsciScintillaBase::SCI_POSITIONFROMLINE, line - 1));
-                const QByteArray prevLine = editor()->text(prevStart, start).toUtf8();
-                const int openIdx = prevLine.lastIndexOf(m_blockStart.toUtf8());
-                const int closeIdx = prevLine.lastIndexOf(m_blockEnd.toUtf8());
-                if (openIdx > closeIdx || (openIdx < 0 && closeIdx < 0 && !prevLine.trimmed().startsWith(m_lineComment.toUtf8())))
-                    inBlockComment = true;
-            }
-        }
-    }
-
-    const QByteArray lc = m_lineComment.toUtf8();
-    const QByteArray bs = m_blockStart.toUtf8();
-    const QByteArray be = m_blockEnd.toUtf8();
-
-    startStyling(start);
-    int i = 0;
-    while (i < n) {
-        if (inBlockComment) {
-            int close = be.isEmpty() ? -1 : data.indexOf(be, i);
-            if (close < 0) {
-                setStyling(n - i, Comment);
-                break;
-            }
-            const int span = close + be.size() - i;
-            setStyling(span, Comment);
-            i += span;
-            inBlockComment = false;
+    for (int line = firstLine; line <= qMin(lastLine, totalLines - 1); ++line) {
+        const int lineStart = int(editor()->SendScintilla(QsciScintillaBase::SCI_POSITIONFROMLINE, line));
+        const int lineEnd = (line + 1 < totalLines)
+                                ? int(editor()->SendScintilla(QsciScintillaBase::SCI_POSITIONFROMLINE, line + 1))
+                                : int(editor()->SendScintilla(QsciScintillaBase::SCI_GETLENGTH));
+        const int n = lineEnd - lineStart;
+        if (n <= 0) {
+            editor()->SendScintilla(QsciScintillaBase::SCI_SETLINESTATE, line, state);
             continue;
         }
 
-        // Commento a blocco
-        if (!bs.isEmpty() && i + bs.size() <= n && memcmp(data.constData() + i, bs.constData(), size_t(bs.size())) == 0) {
-            int close = be.isEmpty() ? -1 : data.indexOf(be, i + bs.size());
-            if (close < 0) {
-                setStyling(n - i, Comment);
-                inBlockComment = true;
-                break;
-            }
-            const int span = close + be.size() - i;
-            setStyling(span, Comment);
-            i += span;
-            continue;
-        }
+        const QByteArray data = editor()->text(lineStart, lineEnd).toUtf8();
+        const int len = data.size();
+        startStyling(lineStart);
 
-        // Commento su riga
-        if (!lc.isEmpty() && i + lc.size() <= n && memcmp(data.constData() + i, lc.constData(), size_t(lc.size())) == 0) {
-            int nl = data.indexOf('\n', i);
-            const int span = (nl < 0 ? n : nl) - i;
-            setStyling(span, Comment);
-            i += span;
-            continue;
-        }
+        bool atLineCodeStart = true;
+        int i = 0;
 
-        const unsigned char c = static_cast<unsigned char>(data.at(i));
-
-        // Attributo Rust #[...] o decoratore @...
-        if ((m_isRust && c == '#' && i + 1 < n && (data.at(i + 1) == '[' || data.at(i + 1) == '!')) || c == '@') {
-            int j = i + 1;
-            if (c == '#') {
-                while (j < n && data.at(j) != ']' && data.at(j) != '\n')
+        while (i < len) {
+            // ---------------- Stati multiriga attivi ----------------
+            if (state >= kStateCommentMin && state <= kStateCommentMax) {
+                int j = i;
+                while (j < len) {
+                    if (m_nestedComments && matchAt(data, j, m_blockStart) && state < kStateCommentMax) {
+                        ++state;
+                        j += m_blockStart.size();
+                        continue;
+                    }
+                    if (matchAt(data, j, m_blockEnd)) {
+                        --state;
+                        j += m_blockEnd.size();
+                        if (state == kStateNormal)
+                            break;
+                        continue;
+                    }
                     ++j;
-                if (j < n && data.at(j) == ']')
-                    ++j;
-            } else {
-                while (j < n && isIdentCont(static_cast<unsigned char>(data.at(j))))
-                    ++j;
-            }
-            setStyling(j - i, Attribute);
-            i = j;
-            continue;
-        }
-
-        // Stringhe "..." o `...` (Go raw string) o char '...'
-        if (c == '"' || c == '`' || (c == '\'' && !m_isRust)) {
-            int j = i + 1;
-            while (j < n) {
-                const char ch = data.at(j);
-                if (c != '`' && ch == '\\' && j + 1 < n) {
-                    j += 2;
-                    continue;
                 }
-                ++j;
-                if (static_cast<unsigned char>(ch) == c)
-                    break;
-                if (c != '`' && ch == '\n')
-                    break;
+                setStyling(j - i, Comment);
+                i = j;
+                continue;
             }
-            setStyling(j - i, String);
-            i = j;
-            continue;
-        }
 
-        // Carattere Rust 'a' vs lifetime 'a
-        if (m_isRust && c == '\'') {
-            int j = i + 1;
-            if (j < n && data.at(j) == '\\')
-                j += 2;
-            else if (j < n)
-                ++j;
-            if (j < n && data.at(j) == '\'') {
-                ++j;
+            if (state == kStateTripleDouble || state == kStateTripleSingle) {
+                const QByteArray delim = (state == kStateTripleDouble) ? QByteArrayLiteral("\"\"\"")
+                                                                       : QByteArrayLiteral("'''");
+                int j = i;
+                while (j < len) {
+                    if (data.at(j) == '\\' && j + 1 < len) {
+                        j += 2;
+                        continue;
+                    }
+                    if (matchAt(data, j, delim)) {
+                        j += 3;
+                        state = kStateNormal;
+                        break;
+                    }
+                    ++j;
+                }
                 setStyling(j - i, String);
                 i = j;
                 continue;
             }
-            // Lifetime 'a
-            j = i + 1;
-            while (j < n && isIdentCont(static_cast<unsigned char>(data.at(j))))
-                ++j;
-            setStyling(j - i, Attribute);
-            i = j;
-            continue;
-        }
 
-        // Numeri
-        if (c >= '0' && c <= '9') {
-            int j = i + 1;
-            while (j < n) {
-                const unsigned char ch = static_cast<unsigned char>(data.at(j));
-                if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') ||
-                    ch == 'x' || ch == 'X' || ch == 'b' || ch == 'o' || ch == '_' || ch == '.')
+            if (state == kStateBacktick) {
+                int j = i;
+                while (j < len) {
+                    const char ch = data.at(j);
                     ++j;
-                else
-                    break;
+                    if (ch == '`') {
+                        state = kStateNormal;
+                        break;
+                    }
+                }
+                setStyling(j - i, String);
+                i = j;
+                continue;
             }
-            setStyling(j - i, Number);
-            i = j;
-            continue;
-        }
 
-        // Identificatori, parole chiave, tipi, macro Rust (println!), funzioni
-        if (isIdentStart(c)) {
-            int j = i + 1;
-            while (j < n && isIdentCont(static_cast<unsigned char>(data.at(j))))
-                ++j;
-            const QString word = QString::fromUtf8(data.constData() + i, j - i);
-            int style = Default;
-            if (m_isRust && j < n && data.at(j) == '!') {
-                ++j;
-                style = Attribute;
-            } else if (m_keywords.contains(word)) {
-                style = Keyword;
-            } else if (m_types.contains(word)) {
-                style = Type;
-            } else {
-                // Controlla se è una chiamata di funzione foo(
+            if (state == kStateLuaLongStr) {
+                int close = data.indexOf("]]", i);
+                if (close < 0) {
+                    setStyling(len - i, String);
+                    i = len;
+                } else {
+                    const int span = close + 2 - i;
+                    setStyling(span, String);
+                    i += span;
+                    state = kStateNormal;
+                }
+                continue;
+            }
+
+            if (state >= kStateRustRawBase && state <= kStateRustRawMax) {
+                const int hashes = state - kStateRustRawBase;
+                QByteArray closePat = "\"" + QByteArray(hashes, '#');
+                int close = data.indexOf(closePat, i);
+                if (close < 0) {
+                    setStyling(len - i, String);
+                    i = len;
+                } else {
+                    const int span = close + closePat.size() - i;
+                    setStyling(span, String);
+                    i += span;
+                    state = kStateNormal;
+                }
+                continue;
+            }
+
+            // ---------------- Stato normale ----------------
+            const unsigned char c = static_cast<unsigned char>(data.at(i));
+
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                setStyling(1, Default);
+                ++i;
+                continue;
+            }
+
+            // Inizio commento a blocco (controllare PRIMA del commento di riga: es. Lua --[[ vs --!)
+            if (matchAt(data, i, m_blockStart)) {
+                state = 1;
+                int j = i + m_blockStart.size();
+                while (j < len) {
+                    if (m_nestedComments && matchAt(data, j, m_blockStart) && state < kStateCommentMax) {
+                        ++state;
+                        j += m_blockStart.size();
+                        continue;
+                    }
+                    if (matchAt(data, j, m_blockEnd)) {
+                        --state;
+                        j += m_blockEnd.size();
+                        if (state == kStateNormal)
+                            break;
+                        continue;
+                    }
+                    ++j;
+                }
+                setStyling(j - i, Comment);
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // Commento di riga
+            if (matchAt(data, i, m_lineComment) || matchAt(data, i, m_altLineComment)) {
+                int nl = data.indexOf('\n', i);
+                const int span = (nl < 0 ? len : nl) - i;
+                setStyling(span, Comment);
+                i += span;
+                continue;
+            }
+
+            // PHP tag <?php / ?>
+            if (m_isPhp && (matchAt(data, i, "<?php") || matchAt(data, i, "<?=") || matchAt(data, i, "?>"))) {
+                const int span = matchAt(data, i, "<?php") ? 5 : (matchAt(data, i, "<?=") ? 3 : 2);
+                setStyling(span, Attribute);
+                i += span;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // TOML / INI intestazione sezione [section] o [[array]]
+            if (m_isTomlIni && atLineCodeStart && c == '[') {
+                int j = i + 1;
+                while (j < len && data.at(j) != '\n' && data.at(j) != '\r') {
+                    ++j;
+                    if (data.at(j - 1) == ']' && (j >= len || data.at(j) != ']'))
+                        break;
+                }
+                setStyling(j - i, Attribute);
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // TOML / INI chiave = valore
+            if (m_isTomlIni && atLineCodeStart && (isIdentStart(c) || c == '-')) {
+                int j = i + 1;
+                while (j < len && (isIdentCont(static_cast<unsigned char>(data.at(j))) ||
+                                   data.at(j) == '-' || data.at(j) == '.'))
+                    ++j;
                 int k = j;
-                while (k < n && data.at(k) == ' ')
+                while (k < len && (data.at(k) == ' ' || data.at(k) == '\t'))
                     ++k;
-                if (k < n && data.at(k) == '(')
-                    style = Function;
+                if (k < len && data.at(k) == '=') {
+                    setStyling(j - i, Keyword);
+                    i = j;
+                    atLineCodeStart = false;
+                    continue;
+                }
             }
-            setStyling(j - i, style);
-            i = j;
-            continue;
-        }
 
-        // Operatori e punteggiatura
-        if (strchr("+-*/%=!<>&|^~?:;,.()[]{}", c) != nullptr) {
-            setStyling(1, Operator);
+            // Makefile target:
+            if (m_isMakefile && atLineCodeStart && (isIdentStart(c) || c == '.' || c == '-')) {
+                int j = i + 1;
+                while (j < len && (isIdentCont(static_cast<unsigned char>(data.at(j))) ||
+                                   data.at(j) == '.' || data.at(j) == '-' || data.at(j) == '/'))
+                    ++j;
+                int k = j;
+                while (k < len && (data.at(k) == ' ' || data.at(k) == '\t'))
+                    ++k;
+                if (k < len && data.at(k) == ':' && (k + 1 >= len || data.at(k + 1) != '=')) {
+                    const QByteArray word = data.mid(i, j - i);
+                    setStyling(j - i, m_keywords.contains(word) ? Keyword : Function);
+                    i = j;
+                    atLineCodeStart = false;
+                    continue;
+                }
+            }
+
+            // Assembly direttiva .text/.global/.section o registro %rax
+            if (m_isAssembly && c == '.' && i + 1 < len && isIdentStart(static_cast<unsigned char>(data.at(i + 1)))) {
+                int j = i + 2;
+                while (j < len && isIdentCont(static_cast<unsigned char>(data.at(j))))
+                    ++j;
+                setStyling(j - i, Attribute);
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+            if (m_isAssembly && c == '%' && i + 1 < len && isIdentStart(static_cast<unsigned char>(data.at(i + 1)))) {
+                int j = i + 2;
+                while (j < len && isIdentCont(static_cast<unsigned char>(data.at(j))))
+                    ++j;
+                setStyling(j - i, Type);
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // Variabili $var / $(VAR) / ${VAR} in PHP, Perl, PowerShell, Makefile, Dockerfile
+            if (m_hasDollarVars && c == '$') {
+                int j = i + 1;
+                if (j < len && (data.at(j) == '(' || data.at(j) == '{')) {
+                    const char closeCh = (data.at(j) == '(') ? ')' : '}';
+                    ++j;
+                    while (j < len && data.at(j) != closeCh && data.at(j) != '\n')
+                        ++j;
+                    if (j < len && data.at(j) == closeCh)
+                        ++j;
+                } else if (j < len && (isIdentStart(static_cast<unsigned char>(data.at(j))) ||
+                                       data.at(j) == '@' || data.at(j) == '<' || data.at(j) == '^' || data.at(j) == '*')) {
+                    ++j;
+                    while (j < len && isIdentCont(static_cast<unsigned char>(data.at(j))))
+                        ++j;
+                }
+                if (j > i + 1) {
+                    setStyling(j - i, Type);
+                    i = j;
+                    atLineCodeStart = false;
+                    continue;
+                }
+            }
+
+            // Attributo Rust #[...] / #![...] o decoratore/annotazione @...
+            if ((m_isRust && c == '#' && i + 1 < len && (data.at(i + 1) == '[' || data.at(i + 1) == '!')) ||
+                (c == '@' && i + 1 < len && isIdentStart(static_cast<unsigned char>(data.at(i + 1))))) {
+                int j = i + 1;
+                if (c == '#') {
+                    while (j < len && data.at(j) != ']' && data.at(j) != '\n')
+                        ++j;
+                    if (j < len && data.at(j) == ']')
+                        ++j;
+                } else {
+                    while (j < len && (isIdentCont(static_cast<unsigned char>(data.at(j))) || data.at(j) == '.'))
+                        ++j;
+                }
+                setStyling(j - i, Attribute);
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // Stringa raw Rust r#"..."# (anche multiriga!)
+            if (m_supportsRawStrings && c == 'r') {
+                int j = i + 1;
+                int hashes = 0;
+                while (j < len && data.at(j) == '#' && hashes < 7) {
+                    ++hashes;
+                    ++j;
+                }
+                if (j < len && data.at(j) == '"') {
+                    ++j;
+                    const QByteArray closePat = "\"" + QByteArray(hashes, '#');
+                    const int close = data.indexOf(closePat, j);
+                    if (close < 0) {
+                        setStyling(len - i, String);
+                        state = kStateRustRawBase + hashes;
+                        i = len;
+                    } else {
+                        const int span = close + closePat.size() - i;
+                        setStyling(span, String);
+                        i += span;
+                    }
+                    atLineCodeStart = false;
+                    continue;
+                }
+            }
+
+            // Lua stringa multiriga [[...]]
+            if (m_isLua && matchAt(data, i, "[[")) {
+                const int close = data.indexOf("]]", i + 2);
+                if (close < 0) {
+                    setStyling(len - i, String);
+                    state = kStateLuaLongStr;
+                    i = len;
+                } else {
+                    const int span = close + 2 - i;
+                    setStyling(span, String);
+                    i += span;
+                }
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // Stringhe triple """...""" o '''...''' (multiriga!)
+            if (m_supportsTripleQuotes && (matchAt(data, i, "\"\"\"") || matchAt(data, i, "'''"))) {
+                const bool isDbl = (c == '"');
+                const QByteArray delim = isDbl ? QByteArrayLiteral("\"\"\"") : QByteArrayLiteral("'''");
+                int j = i + 3;
+                bool closed = false;
+                while (j < len) {
+                    if (data.at(j) == '\\' && j + 1 < len) {
+                        j += 2;
+                        continue;
+                    }
+                    if (matchAt(data, j, delim)) {
+                        j += 3;
+                        closed = true;
+                        break;
+                    }
+                    ++j;
+                }
+                setStyling(j - i, String);
+                if (!closed)
+                    state = isDbl ? kStateTripleDouble : kStateTripleSingle;
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // Backtick string multiriga `...` (Go, JS, TS)
+            if (m_supportsBacktick && c == '`') {
+                int j = i + 1;
+                bool closed = false;
+                while (j < len) {
+                    const char ch = data.at(j);
+                    ++j;
+                    if (ch == '`') {
+                        closed = true;
+                        break;
+                    }
+                }
+                setStyling(j - i, String);
+                if (!closed)
+                    state = kStateBacktick;
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // Stringhe "..." o '...' su singola riga
+            if (c == '"' || (c == '\'' && !m_isRust)) {
+                int j = i + 1;
+                while (j < len) {
+                    const char ch = data.at(j);
+                    if (ch == '\\' && j + 1 < len) {
+                        j += 2;
+                        continue;
+                    }
+                    ++j;
+                    if (static_cast<unsigned char>(ch) == c || ch == '\n')
+                        break;
+                }
+                setStyling(j - i, String);
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // Rust char 'a' vs lifetime 'a
+            if (m_isRust && c == '\'') {
+                int j = i + 1;
+                if (j < len && data.at(j) == '\\')
+                    j += 2;
+                else if (j < len)
+                    ++j;
+                if (j < len && data.at(j) == '\'') {
+                    ++j;
+                    setStyling(j - i, String);
+                    i = j;
+                    atLineCodeStart = false;
+                    continue;
+                }
+                j = i + 1;
+                while (j < len && isIdentCont(static_cast<unsigned char>(data.at(j))))
+                    ++j;
+                setStyling(j - i, Attribute);
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // Numeri (decimali, hex, binari, ottali, float)
+            if (c >= '0' && c <= '9') {
+                int j = i + 1;
+                while (j < len) {
+                    const unsigned char ch = static_cast<unsigned char>(data.at(j));
+                    if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') ||
+                        ch == 'x' || ch == 'X' || ch == 'b' || ch == 'o' || ch == '_' || ch == '.')
+                        ++j;
+                    else
+                        break;
+                }
+                setStyling(j - i, Number);
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // Identificatori, parole chiave, tipi, macro Rust, etichette Assembly, funzioni
+            if (isIdentStart(c)) {
+                int j = i + 1;
+                while (j < len && (isIdentCont(static_cast<unsigned char>(data.at(j))) ||
+                                   (m_hasDollarVars && data.at(j) == '-')))
+                    ++j;
+                const QByteArray rawWord = data.mid(i, j - i);
+                const QByteArray lookup = m_caseInsensitive ? rawWord.toLower() : rawWord;
+                int style = Default;
+
+                if (m_isRust && j < len && data.at(j) == '!') {
+                    ++j;
+                    style = Attribute;
+                } else if (m_isAssembly && atLineCodeStart && j < len && data.at(j) == ':') {
+                    style = Function;
+                } else if (m_keywords.contains(lookup)) {
+                    style = Keyword;
+                } else if (m_types.contains(lookup)) {
+                    style = Type;
+                } else {
+                    int k = j;
+                    while (k < len && data.at(k) == ' ')
+                        ++k;
+                    if (k < len && data.at(k) == '(')
+                        style = Function;
+                }
+                setStyling(j - i, style);
+                i = j;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            // Operatori e punteggiatura
+            if (std::strchr("+-*/%=!<>&|^~?:;,.()[]{}", c) != nullptr) {
+                setStyling(1, Operator);
+                ++i;
+                atLineCodeStart = false;
+                continue;
+            }
+
+            setStyling(1, Default);
             ++i;
-            continue;
+            atLineCodeStart = false;
         }
 
-        setStyling(1, Default);
-        ++i;
+        editor()->SendScintilla(QsciScintillaBase::SCI_SETLINESTATE, line, state);
     }
 }
 
@@ -267,7 +611,7 @@ QsciLexer *createForProfile(const LanguageProfile &profile, QObject *parent)
         return new QsciLexerCPP(parent);
     if (h == QLatin1String("python") || h == QLatin1String("py"))
         return new QsciLexerPython(parent);
-    if (h == QLatin1String("javascript") || h == QLatin1String("js") || h == QLatin1String("typescript"))
+    if (h == QLatin1String("javascript") || h == QLatin1String("js"))
         return new QsciLexerJavaScript(parent);
     if (h == QLatin1String("json"))
         return new QsciLexerJSON(parent);
@@ -294,7 +638,8 @@ QsciLexer *createForProfile(const LanguageProfile &profile, QObject *parent)
     if (h == QLatin1String("text") || h == QLatin1String("plain") || h.isEmpty())
         return nullptr;
 
-    // Rust, Go e qualsiasi linguaggio personalizzato JSON usano GenericCodeLexer.
+    // Rust, Go, TypeScript, Java, Kotlin, C#, PHP, Lua, Perl, R, Swift, Dart,
+    // Scala, Haskell, Assembly, TOML, INI, Makefile, Dockerfile, PowerShell e JSON utente.
     return new GenericCodeLexer(profile, parent);
 }
 
@@ -368,9 +713,12 @@ void applyTheme(QsciLexer *lexer, const ThemePalette &p, const QFont &font)
         py->setColor(p.synString, QsciLexerPython::TripleDoubleQuotedString);
         py->setColor(p.synString, QsciLexerPython::DoubleQuotedFString);
         py->setColor(p.synString, QsciLexerPython::SingleQuotedFString);
+        py->setColor(p.synString, QsciLexerPython::TripleSingleQuotedFString);
+        py->setColor(p.synString, QsciLexerPython::TripleDoubleQuotedFString);
         py->setColor(p.synKeyword, QsciLexerPython::Keyword);
         py->setFont(bold, QsciLexerPython::Keyword);
         py->setColor(p.synType, QsciLexerPython::ClassName);
+        py->setColor(p.synType, QsciLexerPython::HighlightedIdentifier);
         py->setColor(p.synFunction, QsciLexerPython::FunctionMethodName);
         py->setColor(p.synOperator, QsciLexerPython::Operator);
         py->setColor(p.synPreproc, QsciLexerPython::Decorator);
@@ -398,28 +746,36 @@ void applyTheme(QsciLexer *lexer, const ThemePalette &p, const QFont &font)
         md->setColor(p.synComment, QsciLexerMarkdown::BlockQuote);
     } else if (auto *sh = qobject_cast<QsciLexerBash *>(lexer)) {
         sh->setColor(p.synComment, QsciLexerBash::Comment);
+        sh->setFont(italic, QsciLexerBash::Comment);
         sh->setColor(p.synNumber, QsciLexerBash::Number);
         sh->setColor(p.synKeyword, QsciLexerBash::Keyword);
+        sh->setFont(bold, QsciLexerBash::Keyword);
         sh->setColor(p.synString, QsciLexerBash::DoubleQuotedString);
         sh->setColor(p.synString, QsciLexerBash::SingleQuotedString);
         sh->setColor(p.synType, QsciLexerBash::Scalar);
         sh->setColor(p.synOperator, QsciLexerBash::Operator);
     } else if (auto *cm = qobject_cast<QsciLexerCMake *>(lexer)) {
         cm->setColor(p.synComment, QsciLexerCMake::Comment);
+        cm->setFont(italic, QsciLexerCMake::Comment);
         cm->setColor(p.synString, QsciLexerCMake::String);
         cm->setColor(p.synFunction, QsciLexerCMake::Function);
         cm->setColor(p.synType, QsciLexerCMake::Variable);
         cm->setColor(p.synKeyword, QsciLexerCMake::KeywordSet3);
+        cm->setFont(bold, QsciLexerCMake::KeywordSet3);
     } else if (auto *ym = qobject_cast<QsciLexerYAML *>(lexer)) {
         ym->setColor(p.synComment, QsciLexerYAML::Comment);
+        ym->setFont(italic, QsciLexerYAML::Comment);
         ym->setColor(p.synKeyword, QsciLexerYAML::Identifier);
+        ym->setFont(bold, QsciLexerYAML::Identifier);
         ym->setColor(p.synType, QsciLexerYAML::Keyword);
         ym->setColor(p.synNumber, QsciLexerYAML::Number);
         ym->setColor(p.synString, QsciLexerYAML::TextBlockMarker);
     } else if (auto *rb = qobject_cast<QsciLexerRuby *>(lexer)) {
         rb->setColor(p.synComment, QsciLexerRuby::Comment);
+        rb->setFont(italic, QsciLexerRuby::Comment);
         rb->setColor(p.synNumber, QsciLexerRuby::Number);
         rb->setColor(p.synKeyword, QsciLexerRuby::Keyword);
+        rb->setFont(bold, QsciLexerRuby::Keyword);
         rb->setColor(p.synString, QsciLexerRuby::DoubleQuotedString);
         rb->setColor(p.synString, QsciLexerRuby::SingleQuotedString);
         rb->setColor(p.synType, QsciLexerRuby::ClassName);
@@ -428,8 +784,11 @@ void applyTheme(QsciLexer *lexer, const ThemePalette &p, const QFont &font)
     } else if (auto *sql = qobject_cast<QsciLexerSQL *>(lexer)) {
         sql->setColor(p.synComment, QsciLexerSQL::Comment);
         sql->setColor(p.synComment, QsciLexerSQL::CommentLine);
+        sql->setFont(italic, QsciLexerSQL::Comment);
+        sql->setFont(italic, QsciLexerSQL::CommentLine);
         sql->setColor(p.synNumber, QsciLexerSQL::Number);
         sql->setColor(p.synKeyword, QsciLexerSQL::Keyword);
+        sql->setFont(bold, QsciLexerSQL::Keyword);
         sql->setColor(p.synString, QsciLexerSQL::SingleQuotedString);
         sql->setColor(p.synString, QsciLexerSQL::DoubleQuotedString);
     } else if (auto *diff = qobject_cast<QsciLexerDiff *>(lexer)) {
@@ -442,10 +801,12 @@ void applyTheme(QsciLexer *lexer, const ThemePalette &p, const QFont &font)
         diff->setColor(p.synKeyword, QsciLexerDiff::Header);
     } else if (auto *html = qobject_cast<QsciLexerHTML *>(lexer)) {
         html->setColor(p.synKeyword, QsciLexerHTML::Tag);
+        html->setFont(bold, QsciLexerHTML::Tag);
         html->setColor(p.synType, QsciLexerHTML::Attribute);
         html->setColor(p.synString, QsciLexerHTML::HTMLDoubleQuotedString);
         html->setColor(p.synString, QsciLexerHTML::HTMLSingleQuotedString);
         html->setColor(p.synComment, QsciLexerHTML::HTMLComment);
+        html->setFont(italic, QsciLexerHTML::HTMLComment);
     } else if (auto *css = qobject_cast<QsciLexerCSS *>(lexer)) {
         css->setColor(p.synKeyword, QsciLexerCSS::Tag);
         css->setColor(p.synType, QsciLexerCSS::ClassSelector);
@@ -454,6 +815,7 @@ void applyTheme(QsciLexer *lexer, const ThemePalette &p, const QFont &font)
         css->setColor(p.synFunction, QsciLexerCSS::CSS3Property);
         css->setColor(p.synNumber, QsciLexerCSS::Value);
         css->setColor(p.synComment, QsciLexerCSS::Comment);
+        css->setFont(italic, QsciLexerCSS::Comment);
     }
 }
 

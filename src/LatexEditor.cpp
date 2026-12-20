@@ -1,5 +1,6 @@
 #include "LatexEditor.h"
 
+#include "AutoIndent.h"
 #include "Clock.h"
 #include "CodeLexer.h"
 #include "ThemeManager.h"
@@ -12,6 +13,7 @@
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QSet>
+#include <QSettings>
 #include <QToolTip>
 
 #include <algorithm>
@@ -103,11 +105,15 @@ LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
     setMarginSensitivity(1, false);
     setCaretLineVisible(true);
     setBraceMatching(QsciScintilla::SloppyBraceMatch);
-    setAutoIndent(true);
+    // Disabilita l'auto-indentazione integrata di QScintilla (che copre solo C/Python):
+    // tutta l'indentazione è gestita dal modulo AutoIndent guidato dal profilo linguaggio.
+    setAutoIndent(false);
     setIndentationsUseTabs(false);
     setAutoCompletionSource(QsciScintilla::AcsNone);
     setEolMode(QsciScintilla::EolUnix);
     setScrollWidthTracking(true);
+
+    m_autoCloseEnabled = QSettings().value(QStringLiteral("editor/autoClose"), true).toBool();
 
     indicatorDefine(QsciScintilla::SquiggleIndicator, kErrorIndicator);
     indicatorDefine(QsciScintilla::SquiggleIndicator, kWarningIndicator);
@@ -160,29 +166,81 @@ void LatexEditor::setLanguage(const QString &langId)
     setLexer(newLexer);
     delete oldLexer;
 
-    // Impostazioni di indentazione e a capo per il linguaggio
+    // Impostazioni di indentazione e a capo guidate dal profilo linguaggio
     const bool proseLike = m_isLatex || m_langId == QLatin1String("markdown") || m_langId == QLatin1String("text");
     setWrapMode(proseLike ? QsciScintilla::WrapWord : QsciScintilla::WrapNone);
     setWrapIndentMode(QsciScintilla::WrapIndentSame);
 
-    if (m_langId == QLatin1String("go")) {
-        setIndentationsUseTabs(true);
-        setIndentationWidth(4);
-        setTabWidth(4);
-    } else if (m_isLatex || m_langId == QLatin1String("json") || m_langId == QLatin1String("yaml") ||
-               m_langId == QLatin1String("html") || m_langId == QLatin1String("css") || m_langId == QLatin1String("ruby")) {
-        setIndentationsUseTabs(false);
-        setIndentationWidth(2);
-        setTabWidth(2);
-    } else {
-        setIndentationsUseTabs(false);
-        setIndentationWidth(4);
-        setTabWidth(4);
+    IndentStyle st;
+    if (prof) {
+        st.useTabs = prof->indent.useTabs;
+        st.tabWidth = qBound(1, prof->indent.tabWidth, 16);
     }
+    setIndentStyle(st);
 
     hidePopup();
     endSnippet();
     applyTheme();
+}
+
+void LatexEditor::setIndentStyle(const IndentStyle &style)
+{
+    m_indentStyle = style;
+    m_indentStyle.tabWidth = qBound(1, m_indentStyle.tabWidth, 16);
+    setIndentationsUseTabs(m_indentStyle.useTabs);
+    setIndentationWidth(m_indentStyle.tabWidth);
+    setTabWidth(m_indentStyle.tabWidth);
+}
+
+void LatexEditor::setAutoCloseEnabled(bool enabled)
+{
+    m_autoCloseEnabled = enabled;
+}
+
+void LatexEditor::toggleComment()
+{
+    const LanguageProfile *prof = LanguageRegistry::instance().findById(m_langId);
+    if (!prof)
+        return;
+
+    int lineFrom = 0, idxFrom = 0, lineTo = 0, idxTo = 0;
+    const bool hasSel = hasSelectedText();
+    if (hasSel) {
+        getSelection(&lineFrom, &idxFrom, &lineTo, &idxTo);
+        if (lineTo > lineFrom && idxTo == 0)
+            --lineTo;
+    } else {
+        getCursorPosition(&lineFrom, &idxFrom);
+        lineTo = lineFrom;
+    }
+
+    QStringList lines;
+    lines.reserve(lineTo - lineFrom + 1);
+    for (int ln = lineFrom; ln <= lineTo; ++ln) {
+        QString s = text(ln);
+        while (s.endsWith('\n') || s.endsWith('\r'))
+            s.chop(1);
+        lines.push_back(s);
+    }
+
+    const AutoIndent::BlockEdit edit = AutoIndent::computeToggleComment(lines, *prof);
+    if (!edit.changed)
+        return;
+
+    const int startPos = int(sci(SCI_POSITIONFROMLINE, lineFrom));
+    const int endPos = int(sci(SCI_GETLINEENDPOSITION, lineTo));
+    const QString joined = edit.newLines.join('\n');
+
+    beginUndoAction();
+    replaceRange(startPos, endPos, joined);
+    if (hasSel) {
+        const int newEndPos = startPos + int(joined.toUtf8().size());
+        sci(SCI_SETSEL, startPos, newEndPos);
+    } else {
+        const int newEnd = int(sci(SCI_GETLINEENDPOSITION, lineFrom));
+        sci(SCI_GOTOPOS, newEnd);
+    }
+    endUndoAction();
 }
 
 void LatexEditor::applyTheme()
@@ -341,6 +399,14 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
         return;
     }
 
+    // Ctrl+/: commenta / scommenta riga o selezione
+    if (key == Qt::Key_Slash && (e->modifiers() & Qt::ControlModifier) && !(e->modifiers() & Qt::AltModifier)) {
+        m_keyTime = Clock::nowMs();
+        hidePopup();
+        toggleComment();
+        return;
+    }
+
     const bool printable = !e->text().isEmpty() && e->text().at(0).isPrint() && !mods;
     const bool editing = printable || key == Qt::Key_Backspace || key == Qt::Key_Delete || key == Qt::Key_Return ||
                          key == Qt::Key_Enter || key == Qt::Key_Tab || key == Qt::Key_Backtab;
@@ -405,6 +471,193 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
         if (handleMirroredEdit(e)) {
             updatePopup(false);
             return;
+        }
+    }
+
+    const LanguageProfile *prof = LanguageRegistry::instance().findById(m_langId);
+
+    // Helper per leggere una riga senza \r\n e convertire tra offset byte e QChar
+    auto readLineClean = [this](int line0) -> QString {
+        if (line0 < 0 || line0 >= lines())
+            return {};
+        const int s = int(sci(SCI_POSITIONFROMLINE, line0));
+        const int epos = int(sci(SCI_GETLINEENDPOSITION, line0));
+        return range(s, epos);
+    };
+
+    // Tab / Shift+Tab: indenta o de-indenta selezione (o unità del profilo per cursore singolo)
+    if (!mods && (key == Qt::Key_Tab || key == Qt::Key_Backtab)) {
+        const bool unindent = (key == Qt::Key_Backtab) || (e->modifiers() & Qt::ShiftModifier);
+        const bool hasSel = hasSelectedText();
+        int lineFrom = 0, idxFrom = 0, lineTo = 0, idxTo = 0;
+        if (hasSel) {
+            getSelection(&lineFrom, &idxFrom, &lineTo, &idxTo);
+            if (lineTo > lineFrom && idxTo == 0)
+                --lineTo;
+        } else {
+            getCursorPosition(&lineFrom, &idxFrom);
+            lineTo = lineFrom;
+        }
+
+        if (hasSel || unindent) {
+            QStringList block;
+            for (int ln = lineFrom; ln <= lineTo; ++ln)
+                block.push_back(readLineClean(ln));
+            const AutoIndent::BlockEdit be = AutoIndent::computeIndentBlock(block, unindent, m_indentStyle);
+            if (be.changed) {
+                const int startPos = int(sci(SCI_POSITIONFROMLINE, lineFrom));
+                const int endPos = int(sci(SCI_GETLINEENDPOSITION, lineTo));
+                const QString joined = be.newLines.join('\n');
+                beginUndoAction();
+                replaceRange(startPos, endPos, joined);
+                if (hasSel) {
+                    sci(SCI_SETSEL, startPos, startPos + int(joined.toUtf8().size()));
+                } else {
+                    const int newLineStart = int(sci(SCI_POSITIONFROMLINE, lineFrom));
+                    const int newEnd = int(sci(SCI_GETLINEENDPOSITION, lineFrom));
+                    sci(SCI_GOTOPOS, qMin(newEnd, newLineStart + int(be.newLines.first().toUtf8().size())));
+                }
+                endUndoAction();
+            }
+            return;
+        } else {
+            // Cursore singolo + Tab: inserisce unità (tab per Go/Makefile, spazi per gli altri)
+            const QString unit = AutoIndent::indentUnit(m_indentStyle);
+            const int pos = cursorPosition();
+            beginUndoAction();
+            replaceRange(pos, pos, unit);
+            sci(SCI_GOTOPOS, pos + int(unit.toUtf8().size()));
+            endUndoAction();
+            return;
+        }
+    }
+
+    // Invio (Return / Enter): indentazione automatica guidata dal profilo + blocco su 3 righe
+    if (!mods && (key == Qt::Key_Return || key == Qt::Key_Enter) && prof) {
+        beginUndoAction();
+        if (hasSelectedText())
+            removeSelectedText();
+        const int pos = cursorPosition();
+        const int line0 = int(sci(SCI_LINEFROMPOSITION, pos));
+        const int lineStart = int(sci(SCI_POSITIONFROMLINE, line0));
+        const QString lineStr = readLineClean(line0);
+        const int charCol = range(lineStart, pos).size();
+
+        const AutoIndent::NewlineEdit ne = AutoIndent::computeNewline(lineStr, charCol, *prof, m_indentStyle);
+        const int rightConsumeBytes =
+            ne.consumeRightChars > 0 ? lineStr.mid(charCol, ne.consumeRightChars).toUtf8().size() : 0;
+        replaceRange(pos, pos + rightConsumeBytes, ne.insertText);
+        const int newCursorPos = pos + int(ne.insertText.left(ne.cursorOffset).toUtf8().size());
+        sci(SCI_GOTOPOS, newCursorPos);
+        endUndoAction();
+        hidePopup();
+        return;
+    }
+
+    // Backspace fra coppia vuota auto-chiusa () [] {} "" '' ``
+    if (!mods && key == Qt::Key_Backspace && !hasSelectedText() && m_autoCloseEnabled && prof) {
+        const int pos = cursorPosition();
+        const int line0 = int(sci(SCI_LINEFROMPOSITION, pos));
+        const int lineStart = int(sci(SCI_POSITIONFROMLINE, line0));
+        const QString lineStr = readLineClean(line0);
+        const int charCol = range(lineStart, pos).size();
+        if (AutoIndent::shouldBackspacePair(lineStr, charCol, *prof)) {
+            const int prevBytes = lineStr.mid(charCol - 1, 1).toUtf8().size();
+            const int nextBytes = lineStr.mid(charCol, 1).toUtf8().size();
+            beginUndoAction();
+            replaceRange(pos - prevBytes, pos + nextBytes, {});
+            sci(SCI_GOTOPOS, pos - prevBytes);
+            endUndoAction();
+            updatePopup(false);
+            return;
+        }
+    }
+
+    // Carattere stampabile: 1) rientro elettrico, 2) chiusura automatica parentesi/virgolette
+    if (printable && prof) {
+        const QString typed = e->text();
+        const bool hasSel = hasSelectedText();
+        const int pos = cursorPosition();
+        const int line0 = int(sci(SCI_LINEFROMPOSITION, pos));
+        const int lineStart = int(sci(SCI_POSITIONFROMLINE, line0));
+        const QString lineStr = readLineClean(line0);
+        const int charCol = range(lineStart, pos).size();
+
+        // 1) Rientro automatico (}, ), ], else/elif/except/fi/done/end, \end{}, </tag>)
+        if (!hasSel && typed.size() == 1) {
+            const QString nextLineStr = (line0 + 1 < lines()) ? readLineClean(line0 + 1) : QString();
+            bool balancedAhead = false;
+            if (m_autoCloseEnabled && prof->indent.decreaseOnChars.contains(typed) &&
+                nextLineStr.trimmed() == typed) {
+                const QChar closeCh = typed.at(0);
+                const QChar openCh = (closeCh == '}') ? '{' : (closeCh == ']') ? '[' : '(';
+                int openCnt = 0, closeCnt = 0;
+                const int scanLines = qMin(lines(), 4000);
+                for (int ln = 0; ln < scanLines; ++ln) {
+                    const QString clean = AutoIndent::stripStringsAndComments(readLineClean(ln), *prof);
+                    for (QChar c : clean) {
+                        if (c == openCh) ++openCnt;
+                        else if (c == closeCh) ++closeCnt;
+                    }
+                }
+                balancedAhead = (openCnt <= closeCnt);
+            }
+            const AutoIndent::DedentEdit de = AutoIndent::computeElectricDedent(
+                lineStr, charCol, nextLineStr, typed, *prof, m_indentStyle, balancedAhead);
+            if (de.kind == AutoIndent::DedentEdit::SkipToNextLineEnd) {
+                const int nextLineStart = int(sci(SCI_POSITIONFROMLINE, line0 + 1));
+                const int nextLineEnd = int(sci(SCI_GETLINEENDPOSITION, line0 + 1));
+                beginUndoAction();
+                // Rimuove la riga vuota corrente (fino all'inizio della riga successiva) e posiziona il cursore dopo la parentesi
+                replaceRange(lineStart, nextLineStart, {});
+                const int removed = nextLineStart - lineStart;
+                sci(SCI_GOTOPOS, nextLineEnd - removed);
+                endUndoAction();
+                updatePopup(false);
+                return;
+            }
+            if (de.kind == AutoIndent::DedentEdit::ReplaceLinePrefix) {
+                const int fromByte = lineStart + int(lineStr.left(de.replaceStartCol).toUtf8().size());
+                const int toByte = lineStart + int(lineStr.left(de.replaceEndCol).toUtf8().size());
+                beginUndoAction();
+                replaceRange(fromByte, toByte, de.replacement);
+                sci(SCI_GOTOPOS, fromByte + int(de.replacement.toUtf8().size()));
+                endUndoAction();
+                updatePopup(false);
+                return;
+            }
+        }
+
+        // 2) Chiusura automatica parentesi e virgolette (disattivabile)
+        if (m_autoCloseEnabled) {
+            const QString selText = hasSel ? selectedText() : QString();
+            const AutoIndent::AutoCloseEdit ac =
+                AutoIndent::computeAutoClose(lineStr, charCol, typed, hasSel, selText, *prof);
+            if (ac.kind == AutoIndent::AutoCloseEdit::WrapSelection) {
+                const int selStart = int(sci(SCI_GETSELECTIONSTART));
+                const int selEnd = int(sci(SCI_GETSELECTIONEND));
+                beginUndoAction();
+                replaceRange(selStart, selEnd, ac.insertText);
+                const int innerStart = selStart + 1;
+                const int innerEnd = selStart + int(ac.insertText.left(ac.cursorOffset).toUtf8().size());
+                sci(SCI_SETSEL, innerStart, innerEnd);
+                endUndoAction();
+                return;
+            }
+            if (ac.kind == AutoIndent::AutoCloseEdit::SkipOver) {
+                const int nextBytes = lineStr.mid(charCol, 1).toUtf8().size();
+                sci(SCI_GOTOPOS, pos + nextBytes);
+                updatePopup(false);
+                return;
+            }
+            if (ac.kind == AutoIndent::AutoCloseEdit::InsertPair) {
+                beginUndoAction();
+                replaceRange(pos, pos, ac.insertText);
+                sci(SCI_GOTOPOS, pos + int(ac.insertText.left(ac.cursorOffset).toUtf8().size()));
+                endUndoAction();
+                updatePopup(false);
+                return;
+            }
         }
     }
 

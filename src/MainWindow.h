@@ -44,6 +44,9 @@ struct EditorTab {
     QByteArray diskSnapshot;
     bool externalChanged = false;
     QString runTarget;
+    bool userChoseLanguage = false;
+    bool proposalDismissed = false;
+    QString proposedLanguageId;
     int savedPdfPage = 0;
     double savedPdfZoom = 1.0;
     bool savedPdfFitWidth = true;
@@ -240,6 +243,9 @@ private:
     QLabel *m_conflictLabel = nullptr;
     QWidget *m_toolWarningBar = nullptr;
     QLabel *m_toolWarningLabel = nullptr;
+    QWidget *m_langProposalBar = nullptr;
+    QLabel *m_langProposalLabel = nullptr;
+    QToolButton *m_langProposalAcceptBtn = nullptr;
 
     // Log / barra di stato
     QPlainTextEdit *m_logView = nullptr;
@@ -251,6 +257,7 @@ private:
     // Azioni / dialoghi
     QAction *m_slowAction = nullptr;
     QAction *m_invertPdfAction = nullptr;
+    QAction *m_autoCloseAction = nullptr;
     QAction *m_sidebarAction = nullptr;
     QAction *m_bottomPanelAction = nullptr;
     QAction *m_stopAction = nullptr;

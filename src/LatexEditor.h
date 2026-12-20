@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CompletionIndex.h"
+#include "LanguageDetector.h"
 #include "LatexContext.h"
 #include "LanguageProfile.h"
 
@@ -45,6 +46,15 @@ public:
     void setLanguage(const QString &langId);
     QString languageId() const { return m_langId; }
     bool isLatex() const { return m_isLatex; }
+
+    // Stile di indentazione (da .editorconfig, file o profilo) e chiusura automatica parentesi/virgolette.
+    void setIndentStyle(const IndentStyle &style);
+    IndentStyle indentStyle() const { return m_indentStyle; }
+    void setAutoCloseEnabled(bool enabled);
+    bool autoCloseEnabled() const { return m_autoCloseEnabled; }
+
+    // Commenta/scommenta la riga o selezione corrente secondo il linguaggio (Ctrl+/).
+    void toggleComment();
 
     // Aggiorna colori di editor, margini, lexer e popup dal tema corrente.
     void applyTheme();
@@ -138,6 +148,8 @@ private:
 
     QString m_langId = QStringLiteral("latex");
     bool m_isLatex = true;
+    IndentStyle m_indentStyle;
+    bool m_autoCloseEnabled = true;
     QFont m_monoFont;
 
     quint64 m_rev = 0;
