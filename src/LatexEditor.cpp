@@ -117,6 +117,9 @@ LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
     setAutoCompletionSource(QsciScintilla::AcsNone);
     setEolMode(QsciScintilla::EolUnix);
     setScrollWidthTracking(true);
+    // Ottimizzazione layout e styling differito per file grandi (10.000 righe, righe 100 KB, Alt+Z rapido).
+    sci(SCI_SETLAYOUTCACHE, SC_CACHE_PAGE);
+    sci(SCI_SETIDLESTYLING, SC_IDLESTYLING_ALL);
 
     // d1.sh: rimuove TUTTE le scorciatoie predefinite di QScintilla in conflitto con Lesto
     // (es. Ctrl+L = LineCut, Ctrl+Shift+L = LineDelete, Ctrl+D, Ctrl+T, Ctrl+U, Ctrl+/, Ctrl+\,
@@ -176,6 +179,7 @@ LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
         sci(SCI_CLEARCMDKEY, (SCMOD_CTRL << 16) | ch);
         sci(SCI_CLEARCMDKEY, ((SCMOD_CTRL | SCMOD_SHIFT) << 16) | ch);
     }
+    sci(SCI_CLEARCMDKEY, (SCMOD_ALT << 16) | 'Z');
 
     m_autoCloseEnabled = QSettings().value(QStringLiteral("editor/autoClose"), true).toBool();
 
@@ -234,10 +238,9 @@ void LatexEditor::setLanguage(const QString &langId)
     setLexer(newLexer);
     delete oldLexer;
 
-    // Impostazioni di indentazione e a capo guidate dal profilo linguaggio
-    const bool proseLike = m_isLatex || m_langId == QLatin1String("markdown") || m_langId == QLatin1String("text");
-    setWrapMode(proseLike ? QsciScintilla::WrapWord : QsciScintilla::WrapNone);
+    // Impostazioni di a capo automatico ricordate per linguaggio (partendo dai valori predefiniti)
     setWrapIndentMode(QsciScintilla::WrapIndentSame);
+    setWordWrapEnabled(savedWordWrapForLanguage(m_langId));
 
     IndentStyle st;
     if (prof) {
@@ -263,6 +266,50 @@ void LatexEditor::setIndentStyle(const IndentStyle &style)
 void LatexEditor::setAutoCloseEnabled(bool enabled)
 {
     m_autoCloseEnabled = enabled;
+}
+
+bool LatexEditor::defaultWordWrapForLanguage(const QString &langId)
+{
+    return langId == QLatin1String("latex") || langId == QLatin1String("markdown") ||
+           langId == QLatin1String("text") || langId.isEmpty();
+}
+
+bool LatexEditor::savedWordWrapForLanguage(const QString &langId)
+{
+    const QString key = QStringLiteral("editor/wordWrap/%1").arg(langId.isEmpty() ? QStringLiteral("text") : langId);
+    QSettings s;
+    if (s.contains(key))
+        return s.value(key).toBool();
+    return defaultWordWrapForLanguage(langId);
+}
+
+void LatexEditor::setSavedWordWrapForLanguage(const QString &langId, bool enabled)
+{
+    const QString key = QStringLiteral("editor/wordWrap/%1").arg(langId.isEmpty() ? QStringLiteral("text") : langId);
+    QSettings().setValue(key, enabled);
+}
+
+void LatexEditor::setWordWrapEnabled(bool enabled)
+{
+    const QsciScintilla::WrapMode target = enabled ? QsciScintilla::WrapWord : QsciScintilla::WrapNone;
+    m_wordWrapEnabled = enabled;
+    if (wrapMode() == target)
+        return;
+
+    // Preserva la prima riga logica visibile e cursore senza far saltare la vista né modificare il buffer!
+    const int topDocLine = firstVisibleDocLine();
+    int curLine = 0, curCol = 0;
+    getCursorPosition(&curLine, &curCol);
+
+    setUpdatesEnabled(false);
+    setWrapMode(target);
+    setWrapIndentMode(QsciScintilla::WrapIndentSame);
+    scrollToDocLine(topDocLine);
+    if (!enabled)
+        sci(SCI_SETXOFFSET, 0);
+    setCursorPosition(curLine, curCol);
+    setUpdatesEnabled(true);
+    viewport()->update();
 }
 
 void LatexEditor::toggleComment()

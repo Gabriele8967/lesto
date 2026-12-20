@@ -607,6 +607,16 @@ void MainWindow::buildMenus()
     view->addAction(tr("Solo anteprima"), this, [this] { setViewMode(ViewMode::PdfOnly); });
     view->addAction(tr("Alterna sorgente / anteprima"), this, &MainWindow::toggleSingleView)->setShortcut(Qt::Key_F6);
     view->addSeparator();
+    m_wordWrapAction = view->addAction(tr("A capo automatico"));
+    m_wordWrapAction->setCheckable(true);
+    m_wordWrapAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Z));
+    connect(m_wordWrapAction, &QAction::toggled, this, [this](bool on) {
+        if (LatexEditor *ed = editor()) {
+            ed->setWordWrapEnabled(on);
+            LatexEditor::setSavedWordWrapForLanguage(ed->languageId(), on);
+        }
+    });
+
     m_invertPdfAction = view->addAction(tr("Inverti pagina PDF"));
     m_invertPdfAction->setCheckable(true);
     connect(m_invertPdfAction, &QAction::toggled, this, [this](bool on) {
@@ -970,6 +980,11 @@ void MainWindow::updateTopBar()
             m_runBtn->setText(m_runAction->text());
             m_runBtn->setEnabled(false);
         }
+        if (m_wordWrapAction) {
+            QSignalBlocker b(m_wordWrapAction);
+            m_wordWrapAction->setEnabled(false);
+            m_wordWrapAction->setChecked(false);
+        }
         m_banners->hideToolWarning();
         return;
     }
@@ -977,6 +992,11 @@ void MainWindow::updateTopBar()
     m_runAction->setEnabled(true);
     if (m_runBtn)
         m_runBtn->setEnabled(true);
+    if (m_wordWrapAction) {
+        QSignalBlocker b(m_wordWrapAction);
+        m_wordWrapAction->setEnabled(d && d->editor != nullptr);
+        m_wordWrapAction->setChecked(d && d->editor && d->editor->wordWrapEnabled());
+    }
     const LanguageProfile *p = LanguageRegistry::instance().findById(d ? d->languageId : QStringLiteral("text"));
     m_langBtn->setText((p ? p->label : tr("Testo semplice")) + QStringLiteral(" ▾"));
 

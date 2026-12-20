@@ -209,6 +209,7 @@ private:
     QToolButton *m_logButton = nullptr;
 
     QAction *m_invertPdfAction = nullptr;
+    QAction *m_wordWrapAction = nullptr;
     QAction *m_sidebarAction = nullptr;
     QAction *m_bottomPanelAction = nullptr;
     QAction *m_stopAction = nullptr;

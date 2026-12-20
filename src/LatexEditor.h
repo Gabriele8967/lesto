@@ -47,11 +47,18 @@ public:
     QString languageId() const { return m_langId; }
     bool isLatex() const { return m_isLatex; }
 
-    // Stile di indentazione (da .editorconfig, file o profilo) e chiusura automatica parentesi/virgolette.
+    // Stile di indentazione (da .editorconfig, file o profilo), a capo automatico e chiusura automatica.
     void setIndentStyle(const IndentStyle &style);
     IndentStyle indentStyle() const { return m_indentStyle; }
     void setAutoCloseEnabled(bool enabled);
     bool autoCloseEnabled() const { return m_autoCloseEnabled; }
+
+    // A capo automatico per scheda, con preferenza ricordata per linguaggio (Alt+Z).
+    static bool defaultWordWrapForLanguage(const QString &langId);
+    static bool savedWordWrapForLanguage(const QString &langId);
+    static void setSavedWordWrapForLanguage(const QString &langId, bool enabled);
+    void setWordWrapEnabled(bool enabled);
+    bool wordWrapEnabled() const { return m_wordWrapEnabled; }
 
     // Commenta/scommenta la riga o selezione corrente secondo il linguaggio (Ctrl+/).
     void toggleComment();
@@ -166,6 +173,7 @@ private:
     bool m_isLatex = true;
     IndentStyle m_indentStyle;
     bool m_autoCloseEnabled = true;
+    bool m_wordWrapEnabled = true;
     QFont m_monoFont;
 
     quint64 m_rev = 0;
