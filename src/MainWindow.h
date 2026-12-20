@@ -2,6 +2,7 @@
 
 #include "DocumentController.h"
 #include "PreviewController.h"
+#include "ProjectContext.h"
 #include "ThemeManager.h"
 
 #include <QDateTime>
@@ -37,6 +38,9 @@ class QWidget;
 struct EditorTab {
     QString draftId;
     QString filePath;       // vuoto se foglio senza nome
+    ProjectId ownerProjectId = 0;
+    QString ownerProjectDir;
+    bool isBuiltinSample = false;
     QString languageId;
     LatexEditor *editor = nullptr;
     bool isPreview = false;
@@ -103,6 +107,7 @@ public:
     void persistSession();
     QString instanceId() const { return m_instanceId; }
     DocumentController *documentController() const { return m_docs; }
+    ProjectContext *projectContext() const { return m_project; }
 
     // Vista / pannelli.
     ViewMode viewMode() const { return m_viewMode; }
@@ -209,6 +214,7 @@ private:
     void setSavedRunTargetFor(const QString &langId, const QString &target);
 
     // Controllori
+    ProjectContext *m_project = nullptr;
     PreviewController *m_preview = nullptr;
     RunController *m_runner = nullptr;
     LspManager *m_lsp = nullptr;

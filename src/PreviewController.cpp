@@ -888,18 +888,24 @@ void PreviewController::launchProcess()
         finishActive(a.result);
         return;
     }
+    // #22: prefissa `./` ai percorsi relativi così file inizianti con `-` (es. `-appunti.tex` o `-pdflatex=...`)
+    // non vengono mai interpretati come opzioni da latexmk o pdflatex!
+    const QString safeMainRel =
+        (!m_mainRel.isEmpty() && !m_mainRel.startsWith(QLatin1Char('/')) && !m_mainRel.startsWith(QLatin1String("./")))
+            ? (QStringLiteral("./") + m_mainRel)
+            : m_mainRel;
     QStringList args;
     // Nessuno shell escape e nessun file di configurazione del progetto.
     const QStringList common{"-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-synctex=1"};
     if (a.job.kind == CompileResult::Full) {
         const QString flag = engine == "xelatex" ? "-pdfxe" : engine == "lualatex" ? "-pdflua" : "-pdf";
         args << "-norc" << flag << QStringLiteral("-%1=%1 -no-shell-escape %O %S").arg(engine) << common
-             << "-outdir=" + a.outDir << m_mainRel;
+             << "-outdir=" + a.outDir << safeMainRel;
     } else {
         args << "-no-shell-escape";
         if (a.usedPrecompiledFmt && !a.fmtPathNoExt.isEmpty())
             args << "-fmt" << a.fmtPathNoExt;
-        args << common << "-output-directory=" + a.outDir << m_mainRel;
+        args << common << "-output-directory=" + a.outDir << safeMainRel;
     }
     a.result.command = exe + ' ' + args.join(' ');
 

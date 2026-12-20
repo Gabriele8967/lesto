@@ -190,6 +190,22 @@ GitPanel::GitPanel(QWidget *parent) : QWidget(parent), m_git(new GitClient(this)
 
     m_stack->addWidget(m_repoPage);
 
+    // -------------------------------------------------------- Pagina 2: progetto non attendibile (#4)
+    m_untrustedPage = new QWidget;
+    auto *utl = new QVBoxLayout(m_untrustedPage);
+    utl->setContentsMargins(12, 16, 12, 12);
+    utl->setSpacing(10);
+    auto *utLabel = new QLabel(tr("Repository Git rilevato.\nAbilita gli strumenti del progetto per usare Git "
+                                  "(impedisce l'esecuzione automatica di hook o monitor del repository)."));
+    utLabel->setWordWrap(true);
+    utl->addWidget(utLabel);
+    m_enableTrustBtn = new QPushButton(tr("Abilita strumenti del progetto"));
+    m_enableTrustBtn->setProperty("primary", true);
+    connect(m_enableTrustBtn, &QPushButton::clicked, this, &GitPanel::enableProjectTrustRequested);
+    utl->addWidget(m_enableTrustBtn);
+    utl->addStretch();
+    m_stack->addWidget(m_untrustedPage);
+
     // Connessioni GitClient
     connect(m_git, &GitClient::statusUpdated, this, &GitPanel::onStatusUpdated);
     connect(m_git, &GitClient::fileDiffReady, this, &GitPanel::showDiffRequested);
@@ -231,13 +247,18 @@ void GitPanel::applyTheme()
     m_stagedSummary->setStyleSheet(QStringLiteral("color: %1; font-size: 11px;").arg(p.fgMuted.name()));
 }
 
-void GitPanel::setProjectDir(const QString &dirPath)
+void GitPanel::setProjectContext(quint64 projectId, const QString &dirPath, bool trusted)
 {
     m_lastPushFailed = false;
     m_selectedRelPath.clear();
     m_feedback->hide();
     updatePublishButton();
-    m_git->setRepositoryDir(dirPath);
+    m_git->setContext(projectId, dirPath, trusted);
+}
+
+void GitPanel::setProjectDir(const QString &dirPath)
+{
+    setProjectContext(0, dirPath, true);
 }
 
 void GitPanel::scheduleRefresh()
@@ -277,6 +298,11 @@ void GitPanel::setFeedback(const QString &text, bool isError)
 
 void GitPanel::onStatusUpdated(const GitStatusSnapshot &st)
 {
+    if (st.untrustedRepoDetected) {
+        m_stack->setCurrentWidget(m_untrustedPage);
+        emit statusSummaryChanged({}, 0, false);
+        return;
+    }
     if (!st.isRepo) {
         m_stack->setCurrentWidget(m_noRepoPage);
         emit statusSummaryChanged({}, 0, false);

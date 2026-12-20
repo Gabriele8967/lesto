@@ -27,20 +27,51 @@ GitClient::~GitClient()
     }
 }
 
-void GitClient::setRepositoryDir(const QString &dirPath)
+static bool hasDotGitUpward(const QString &dirPath)
 {
+    if (dirPath.isEmpty())
+        return false;
+    QDir d(dirPath);
+    for (int depth = 0; depth < 32; ++depth) {
+        if (QFileInfo::exists(d.filePath(QStringLiteral(".git"))))
+            return true;
+        if (!d.cdUp())
+            break;
+    }
+    return false;
+}
+
+void GitClient::setContext(quint64 projectId, const QString &dirPath, bool trusted)
+{
+    m_refreshTimer.stop();
+    m_projectId = projectId;
+    m_trusted = trusted;
     m_repoDir = dirPath.isEmpty() ? QString() : QDir(dirPath).absolutePath();
     m_lastStatus = GitStatusSnapshot{};
     m_lastStatus.gitAvailable = !m_gitExe.isEmpty();
-    if (!m_repoDir.isEmpty())
-        refreshStatusNow();
-    else
+
+    if (m_repoDir.isEmpty()) {
         emit statusUpdated(m_lastStatus);
+        return;
+    }
+    if (!m_trusted) {
+        // I9 (#4): MAI avviare `git` (né core.fsmonitor) in un progetto non attendibile!
+        // Esegue solo un controllo passivo sul filesystem per rilevare `.git`.
+        m_lastStatus.untrustedRepoDetected = hasDotGitUpward(m_repoDir);
+        emit statusUpdated(m_lastStatus);
+        return;
+    }
+    refreshStatusNow();
+}
+
+void GitClient::setRepositoryDir(const QString &dirPath)
+{
+    setContext(0, dirPath, true);
 }
 
 void GitClient::scheduleRefresh(int delayMs)
 {
-    if (m_repoDir.isEmpty())
+    if (m_repoDir.isEmpty() || !m_trusted)
         return;
     m_refreshTimer.start(delayMs);
 }
@@ -240,7 +271,7 @@ QStringList GitClient::parseCheckoutConflictFiles(const QString &stderrText)
 
 void GitClient::refreshStatusNow()
 {
-    if (m_repoDir.isEmpty())
+    if (m_repoDir.isEmpty() || !m_trusted)
         return;
     if (m_statusInFlight) {
         m_statusQueued = true;
@@ -292,7 +323,7 @@ void GitClient::refreshStatusNow()
 
 void GitClient::requestFileDiff(const QString &relPath, bool untracked)
 {
-    if (m_repoDir.isEmpty() || relPath.isEmpty())
+    if (m_repoDir.isEmpty() || relPath.isEmpty() || !m_trusted)
         return;
 
     if (untracked) {
@@ -356,13 +387,20 @@ void GitClient::cloneRepository(const QString &url, const QString &destDir)
     const QString parentDir = QFileInfo(destDir).absolutePath();
     QDir().mkpath(parentDir);
     enqueueWrite([this, url, destDir, parentDir](std::function<void()> done) {
-        runGitAsync(parentDir, {QStringLiteral("clone"), url, destDir}, [this, destDir, done](const GitCommandResult &r) {
-            emit operationFinished(tr("Clona"), r.ok,
-                                   r.ok ? tr("Repository clonato in %1").arg(destDir) : r.stderrText.trimmed());
-            if (r.ok)
-                emit repositoryCloned(destDir);
-            done();
-        });
+        // #22: `--` impedisce che URL inizianti con `-` (`--upload-pack=...`) vengano interpretati come opzioni,
+        // e disattiva hook e protocollo ext durante il clone.
+        runGitAsync(parentDir,
+                    {QStringLiteral("-c"), QStringLiteral("core.hooksPath=/dev/null"),
+                     QStringLiteral("-c"), QStringLiteral("protocol.ext.allow=never"),
+                     QStringLiteral("clone"), QStringLiteral("--"), url, destDir},
+                    [this, destDir, done](const GitCommandResult &r) {
+                        emit operationFinished(tr("Clona"), r.ok,
+                                               r.ok ? tr("Repository clonato in %1").arg(destDir)
+                                                    : r.stderrText.trimmed());
+                        if (r.ok)
+                            emit repositoryCloned(destDir);
+                        done();
+                    });
     });
 }
 

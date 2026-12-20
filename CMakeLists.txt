@@ -51,6 +51,7 @@ add_library(lesto_core STATIC
   src/MainWindow.cpp
   src/PdfView.cpp
   src/PreviewController.cpp
+  src/ProjectContext.cpp
   src/ProjectMirror.cpp
   src/PtyProcess.cpp
   src/QuickOpenDialog.cpp

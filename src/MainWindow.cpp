@@ -67,6 +67,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
     m_instanceId = SessionManager::createInstanceId();
     SessionManager::registerInstance(m_instanceId);
+    m_project = new ProjectContext(this);
     m_docs = new DocumentController(m_instanceId, this);
     m_preview = new PreviewController(this);
     m_lsp = new LspManager(this);
@@ -402,6 +403,7 @@ void MainWindow::buildUi()
     m_sidebarStack->addWidget(m_gitPanel);
     sbl->addWidget(m_sidebarStack, 1);
 
+    connect(m_gitPanel, &GitPanel::enableProjectTrustRequested, this, [this] { setTrusted(true); });
     connect(m_gitPanel, &GitPanel::statusSummaryChanged, this, [this](const QString &branch, int count, bool isRepo) {
         if (!isRepo) {
             m_gitBtn->setText(tr("Git"));
@@ -824,13 +826,21 @@ void MainWindow::updateProjectMenu()
             menu->addSeparator();
             menu->addAction(tr("Chiudi cartella"), this, [this] {
                 if (m_runner && m_runner->isRunning())
-        m_runner->stop();
-    if (m_lsp)
-        m_lsp->shutdownAll();
-    persistSession();
+                    m_runner->stop();
+                if (m_lsp)
+                    m_lsp->shutdownAll();
+                flushDraftAutosave();
+                persistSession();
+                m_project->closeProject();
                 m_projectDir.clear();
+                m_trusted = false;
+                m_trustBar->hide();
+                m_preview->setProject({}, {});
+                m_preview->setEnabled(false);
                 m_explorer->setRootPath({});
                 m_searchPanel->setRootPath({});
+                m_gitPanel->setProjectContext(0, {}, false);
+                LanguageRegistry::instance().reloadUserProfiles({});
                 setSidebarVisible(false);
                 updateTopBar();
                 updateProjectMenu();
@@ -846,30 +856,52 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
 {
     if (dirPath.isEmpty())
         return;
-    const QString absDir = QDir(dirPath).absolutePath();
-    if (!QFileInfo::exists(absDir) || !QFileInfo(absDir).isDir())
+    const QString canonDir = ProjectContext::canonicalizeDir(dirPath);
+    if (!QFileInfo::exists(canonDir) || !QFileInfo(canonDir).isDir())
         return;
 
-    if (!m_projectDir.isEmpty() && m_projectDir != absDir)
+    const ProjectId prevProjectId = m_project->id();
+    const bool switchingProject = (!m_project->isScratch() && m_project->canonicalRoot() != canonDir);
+    if (switchingProject) {
         if (m_runner && m_runner->isRunning())
-        m_runner->stop();
-    if (m_lsp)
-        m_lsp->shutdownAll();
-    persistSession();
+            m_runner->stop();
+        if (m_lsp)
+            m_lsp->shutdownAll();
+        flushDraftAutosave();
+        persistSession();
+        // #25: chiudi le schede pulite del vecchio progetto; eventuali schede sporche restano
+        // legate al vecchio ownerProjectId/ownerProjectDir così non contaminano il nuovo progetto!
+        for (int i = m_tabs->count() - 1; i >= 0; --i) {
+            EditorTab *t = tabAt(i);
+            if (t && t->ownerProjectId == prevProjectId && t->editor && !t->editor->isModified()) {
+                if (!t->filePath.isEmpty())
+                    unwatchFile(t->filePath);
+                m_mruOrder.removeAll(t);
+                m_tabList.removeOne(t);
+                m_tabs->removeTab(i);
+                delete t->editor;
+                delete t;
+            }
+        }
+        if (m_tabs->count() == 0)
+            newUntitledTab(QStringLiteral("text"));
+    }
 
-    m_projectDir = absDir;
+    const ProjectIdentity pid = m_project->openProject(canonDir, trusted);
+    m_projectDir = pid.canonicalRoot;
+    m_trusted = pid.isTrusted();
     m_autoClosedSidebarForLatex = false;
     SessionManager::addRecentProject(m_projectDir);
     SessionManager::setLastProjectDir(m_projectDir);
 
-    QSettings settings;
-    const QString key = "trusted/" + QString::fromUtf8(m_projectDir.toUtf8().toBase64());
-    setTrusted(trusted || settings.value(key, false).toBool());
+    m_preview->setEnabled(m_trusted);
+    m_trustBar->setVisible(!m_trusted);
 
     m_explorer->setRootPath(m_projectDir);
     m_searchPanel->setRootPath(m_projectDir);
     m_bottomPanel->setProjectDir(m_projectDir);
-    m_gitPanel->setProjectDir(m_projectDir);
+    // #4: passa lo stato di fiducia esplicito a GitPanel/GitClient (se non attendibile, MAI lanciare git!)
+    m_gitPanel->setProjectContext(pid.id, m_projectDir, m_trusted);
     setSidebarVisible(true);
     showSidebarView(SidebarView::Files);
 
@@ -909,6 +941,8 @@ LatexEditor *MainWindow::newUntitledTab(const QString &langId, bool insertTempla
 {
     auto *tab = new EditorTab;
     tab->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    tab->ownerProjectId = m_project ? m_project->id() : 0;
+    tab->ownerProjectDir = m_project ? m_project->canonicalRoot() : QString();
     tab->languageId = langId.isEmpty() ? QStringLiteral("text") : langId;
     tab->userChoseLanguage = (!langId.isEmpty() && langId != QLatin1String("text"));
     tab->loaded = true;
@@ -1031,21 +1065,21 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
     }
 
     // Imposta cartella progetto se ancora vuota (compatibilità fase 0)
-    if (m_projectDir.isEmpty()) {
-        m_projectDir = fi.absolutePath();
+    if (m_project->isScratch()) {
+        const ProjectIdentity pid = m_project->openProject(fi.absolutePath(), trusted);
+        m_projectDir = pid.canonicalRoot;
+        m_trusted = pid.isTrusted();
+        m_preview->setEnabled(m_trusted);
+        m_trustBar->setVisible(!m_trusted);
         m_explorer->setRootPath(m_projectDir);
         m_searchPanel->setRootPath(m_projectDir);
         m_bottomPanel->setProjectDir(m_projectDir);
-        m_gitPanel->setProjectDir(m_projectDir);
+        m_gitPanel->setProjectContext(pid.id, m_projectDir, m_trusted);
         updateProjectMenu();
-    }
-
-    QSettings settings;
-    const QString trustKey = "trusted/" + QString::fromUtf8(fi.absolutePath().toUtf8().toBase64());
-    if (trusted || settings.value(trustKey, false).toBool())
+    } else if (trusted && ProjectContext::isPathInsideDir(absPath, m_project->canonicalRoot())) {
+        // #5: concedi fiducia al progetto corrente SOLO se il file richiesto appartiene al progetto stesso!
         setTrusted(true);
-    else if (!m_trusted)
-        setTrusted(false);
+    }
 
     // Riutilizza la scheda vuota iniziale se è l'unica scheda non modificata,
     // oppure riutilizza la scheda di anteprima esistente se preview == true (spec §4).
@@ -1075,6 +1109,14 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
     }
 
     tab->filePath = absPath;
+    tab->isBuiltinSample = false;
+    if (!m_project->isScratch() && ProjectContext::isPathInsideDir(absPath, m_project->canonicalRoot())) {
+        tab->ownerProjectId = m_project->id();
+        tab->ownerProjectDir = m_project->canonicalRoot();
+    } else {
+        tab->ownerProjectId = 0;
+        tab->ownerProjectDir.clear();
+    }
     tab->isPreview = preview;
     tab->loaded = false;
     tab->loadState = LoadState::Loading;
@@ -1097,6 +1139,7 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
 
     // Ripristina la modalità vista per progetto LaTeX
     if (tab->editor->isLatex()) {
+        QSettings settings;
         const QString viewKey = "view/" + QString::fromUtf8(fi.absolutePath().toUtf8().toBase64());
         setViewMode(ViewMode(settings.value(viewKey, int(ViewMode::Split)).toInt()));
         configureLatexProjectForTab(tab, true);
@@ -1328,6 +1371,9 @@ void MainWindow::onCurrentTabChanged(int index)
     // Aggiorna finestra, barra superiore e split PDF
     const QString name = tab->filePath.isEmpty() ? m_tabs->tabText(index) : QFileInfo(tab->filePath).fileName();
     setWindowTitle(tr("%1 — Lesto").arg(name));
+    // #5: fiducia effettiva dell'anteprima (l'esempio incorporato è compilabile senza promuovere il progetto!)
+    m_preview->setEnabled(tab->isBuiltinSample || m_trusted);
+    m_trustBar->setVisible(!m_project->isScratch() && !m_trusted && !tab->isBuiltinSample);
     updateTopBar();
     updateLatexVisibilityForCurrentTab();
 
@@ -1952,7 +1998,7 @@ void MainWindow::onPathRenamed(const QString &oldPath, const QString &newPath)
             RecoveredDraft d;
             d.instanceId = m_instanceId;
             d.draftId = t->draftId;
-            d.projectDir = m_projectDir;
+            d.projectDir = t->ownerProjectDir;
             d.filePath = t->filePath;
             d.languageId = t->languageId;
             d.content = t->editor->utf8Text();
@@ -2134,7 +2180,8 @@ void MainWindow::openNewJsonProfileDialog()
         }
     }
     LanguageRegistry::instance().reloadUserProfiles();
-    openFile(filePath, true, false);
+    // #5: aprire un profilo utente in ~/.config non deve mai concedere fiducia al progetto aperto!
+    openFile(filePath, false, false);
 }
 
 void MainWindow::onRunOrCompile()
@@ -2143,12 +2190,22 @@ void MainWindow::onRunOrCompile()
     if (!t || !t->editor)
         return;
     if (t->editor->isLatex()) {
+        if (!t->isBuiltinSample && !m_trusted && !m_project->isScratch()) {
+            if (!ItalianDialogs::askConfirm(
+                    this, tr("Abilita strumenti del progetto"),
+                    tr("Questo progetto è aperto in sola modifica.\nAbilitare compilazione, esecuzione e server LSP per «%1»?")
+                        .arg(QDir(m_projectDir).dirName()),
+                    tr("Abilita")))
+                return;
+            setTrusted(true);
+        }
         m_preview->requestFull();
         return;
     }
 
     // Sicurezza §7: se si esegue in un progetto non attendibile, chiedi conferma
-    const bool inProject = !t->filePath.isEmpty() && !m_projectDir.isEmpty();
+    const bool inProject = !t->filePath.isEmpty() && !m_project->isScratch() &&
+                           ProjectContext::isPathInsideDir(t->filePath, m_project->canonicalRoot());
     if (inProject && !m_trusted) {
         if (!ItalianDialogs::askConfirm(
                 this, tr("Abilita strumenti del progetto"),
@@ -2181,7 +2238,12 @@ void MainWindow::onRunOrCompile()
     req.filePath = t->filePath;
     req.draftId = t->draftId;
     req.bufferText = t->editor->utf8Text();
-    req.projectDir = m_projectDir;
+    // #6: un foglio senza nome o un progetto non attendibile NON deve MAI ereditare la cartella del progetto
+    // (impedisce l'esecuzione di `.venv/bin/python` da una cartella non attendibile!)
+    if (t->filePath.isEmpty())
+        req.projectDir = (m_trusted && !m_project->isScratch() && t->ownerProjectId == m_project->id()) ? m_projectDir : QString();
+    else
+        req.projectDir = m_trusted ? m_projectDir : QString();
     req.selectedTarget = t->runTarget.isEmpty() ? savedRunTargetFor(t->languageId) : t->runTarget;
     req.customCommand = customRunCommandFor(t->languageId);
 
@@ -2382,7 +2444,8 @@ void MainWindow::flushDraftAutosave()
             RecoveredDraft d;
             d.instanceId = m_instanceId;
             d.draftId = t->draftId;
-            d.projectDir = m_projectDir;
+            // #25: conserva la cartella progetto proprietaria della scheda (mai quella di un altro progetto aperto dopo!)
+            d.projectDir = t->ownerProjectDir;
             d.filePath = t->filePath;
             d.languageId = t->languageId;
             d.content = t->editor->utf8Text();
@@ -2472,9 +2535,12 @@ void MainWindow::recoverDraftsIfAny(const QString &projectFilter, const QString 
 
 void MainWindow::persistSession()
 {
+    if (m_project->isScratch() && m_projectDir.isEmpty())
+        return;
+    const ProjectId curProjId = m_project->id();
     ProjectSessionState st;
     st.projectDir = m_projectDir;
-    st.activeTabIndex = m_tabs->currentIndex();
+    st.activeTabIndex = 0;
     st.sidebarVisible = sidebarVisible();
     st.viewMode = int(m_viewMode);
     st.expandedFolders = m_explorer->expandedRelativePaths();
@@ -2482,10 +2548,16 @@ void MainWindow::persistSession()
     st.pdfZoom = m_pdf->zoomFactor();
     st.pdfFitWidth = m_pdf->fitWidth();
     st.latexMainFile = m_preview->mainRelPath();
+    const EditorTab *curTab = activeTab();
     for (int i = 0; i < m_tabs->count(); ++i) {
         EditorTab *t = tabAt(i);
         if (!t)
             continue;
+        // #25: persisti nella sessione del progetto SOLO le schede appartenenti a questo progetto!
+        if (curProjId != 0 && t->ownerProjectId != curProjId)
+            continue;
+        if (t == curTab)
+            st.activeTabIndex = st.tabs.size();
         TabSessionState ts;
         ts.filePath = t->filePath;
         ts.draftId = t->draftId;
@@ -2500,19 +2572,20 @@ void MainWindow::persistSession()
 
 void MainWindow::setTrusted(bool trusted)
 {
-    m_trusted = trusted;
-    m_preview->setEnabled(trusted);
-    m_trustBar->setVisible(!trusted);
-    if (trusted) {
-        const QString dir = !m_projectDir.isEmpty() ? m_projectDir
-                            : (activeTab() && !activeTab()->filePath.isEmpty() ? QFileInfo(activeTab()->filePath).absolutePath()
-                                                                               : QString());
-        if (!dir.isEmpty()) {
-            QSettings settings;
-            settings.setValue("trusted/" + QString::fromUtf8(dir.toUtf8().toBase64()), true);
-            LanguageRegistry::instance().reloadUserProfiles(dir + QStringLiteral("/.lesto/languages"));
-            refreshCMakeTargetsAsync();
-        }
+    if (trusted && !m_project->isScratch()) {
+        m_project->grantTrust(true);
+        m_trusted = m_project->isTrusted();
+    } else {
+        m_trusted = trusted;
+    }
+    const bool sampleActive = activeTab() && activeTab()->isBuiltinSample;
+    m_preview->setEnabled(m_trusted || sampleActive);
+    m_trustBar->setVisible(!m_project->isScratch() && !m_trusted && !sampleActive);
+    if (m_trusted && !m_project->isScratch()) {
+        const QString dir = m_project->canonicalRoot();
+        m_gitPanel->setProjectContext(m_project->id(), dir, true);
+        LanguageRegistry::instance().reloadUserProfiles(dir + QStringLiteral("/.lesto/languages"));
+        refreshCMakeTargetsAsync();
         if (EditorTab *t = activeTab(); t && t->loaded && t->editor->isLatex())
             m_preview->requestDraftNow();
     }
@@ -2692,7 +2765,27 @@ void MainWindow::openSampleLatexDocument()
         QFile(dest + '/' + f).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup |
                                              QFileDevice::ReadOther);
     }
-    openFile(dest + QStringLiteral("/dimostrazione.tex"), true, false);
+    const QString samplePath = dest + QStringLiteral("/dimostrazione.tex");
+    // #5: apri l'esempio in modo isolato (BuiltinSample), SENZA concedere fiducia al progetto corrente!
+    const bool hadProject = !m_project->isScratch();
+    openFile(samplePath, false, false);
+    if (!hadProject) {
+        // Non trasformare la cartella esempio in un progetto utente attendibile
+        m_project->closeProject();
+        m_projectDir.clear();
+        m_trusted = false;
+        m_gitPanel->setProjectContext(0, {}, false);
+        updateTopBar();
+        updateProjectMenu();
+    }
+    if (EditorTab *t = activeTab(); t && t->filePath == QFileInfo(samplePath).absoluteFilePath()) {
+        t->isBuiltinSample = true;
+        t->ownerProjectId = 0;
+        t->ownerProjectDir.clear();
+        m_preview->setEnabled(true);
+        m_trustBar->hide();
+        m_preview->requestDraftNow();
+    }
 }
 
 void MainWindow::setSimulatedDelay(int ms)

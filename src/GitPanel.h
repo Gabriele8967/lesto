@@ -24,6 +24,7 @@ class GitPanel : public QWidget {
 public:
     explicit GitPanel(QWidget *parent = nullptr);
 
+    void setProjectContext(quint64 projectId, const QString &dirPath, bool trusted);
     void setProjectDir(const QString &dirPath);
     void scheduleRefresh();
     void refreshNow();
@@ -44,6 +45,7 @@ signals:
     void statusSummaryChanged(const QString &branch, int modifiedCount, bool isRepo);
     void showDiffRequested(const QString &relPath, const QString &stagedDiff, const QString &unstagedDiff);
     void openClonedFolderRequested(const QString &dirPath);
+    void enableProjectTrustRequested();
 
 private:
     void onStatusUpdated(const GitStatusSnapshot &st);
@@ -61,6 +63,10 @@ private:
     QWidget *m_noRepoPage = nullptr;
     QPushButton *m_initBtn = nullptr;
     QPushButton *m_cloneBtn = nullptr;
+
+    // Pagina 2: repository rilevato ma progetto non ancora attendibile (#4)
+    QWidget *m_untrustedPage = nullptr;
+    QPushButton *m_enableTrustBtn = nullptr;
 
     // Pagina 1: repository attivo
     QWidget *m_repoPage = nullptr;

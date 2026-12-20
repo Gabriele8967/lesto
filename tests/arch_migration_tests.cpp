@@ -2,8 +2,11 @@
 // Ogni passo aggiunge prima test che falliscono, poi la correzione architetturale.
 
 #include "FileExplorer.h"
+#include "GitClient.h"
 #include "LatexEditor.h"
 #include "MainWindow.h"
+#include "PreviewController.h"
+#include "RunController.h"
 #include "SessionManager.h"
 
 #include <QApplication>
@@ -12,6 +15,8 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
+#include <QSettings>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTemporaryDir>
@@ -427,6 +432,211 @@ private slots:
         }
         QVERIFY2(draftPointsToNew, "I metadati della bozza su disco puntano ancora al vecchio percorso!");
         QVERIFY2(sessionPointsToNew, "La sessione su disco punta ancora al vecchio percorso!");
+    }
+
+    // #4: Aprire una cartella Git NON attendibile non deve MAI eseguire git (né core.fsmonitor)!
+    void sec4_untrustedRepoNeverExecutesGitFsmonitor()
+    {
+        QTemporaryDir repo;
+        const QString marker = repo.path() + "/FSMONITOR_PWNED";
+        const QString hook = repo.path() + "/mon.sh";
+        writeBytes(hook, QByteArray("#!/bin/sh\ntouch \"" + marker.toUtf8() + "\"\nprintf '\\0'\n"));
+        QCOMPARE(::chmod(hook.toLocal8Bit().constData(), 0755), 0);
+
+        auto runGit = [&](const QStringList &args) {
+            QProcess p;
+            p.setWorkingDirectory(repo.path());
+            p.start(QStringLiteral("git"), args);
+            QVERIFY(p.waitForFinished(10000));
+            QCOMPARE(p.exitCode(), 0);
+        };
+        runGit({"init", "-q"});
+        runGit({"config", "core.fsmonitor", hook});
+        writeBytes(repo.path() + "/a.txt", "ciao\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        // Apre SENZA --trust!
+        win.openFolder(repo.path(), false);
+        QTest::qWait(800);
+
+        QVERIFY2(!QFileInfo::exists(marker),
+                 "core.fsmonitor eseguito da git in un progetto NON attendibile!");
+    }
+
+    // #5: Aprire l'esempio LaTeX non deve concedere fiducia (né in memoria né in QSettings) al progetto non attendibile!
+    void sec5_sampleLatexDoesNotTrustCurrentProject()
+    {
+        QTemporaryDir proj;
+        writeBytes(proj.path() + "/doc.tex", "\\documentclass{article}\\begin{document}Ciao\\end{document}\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), false);
+        QTest::qWait(150);
+
+        // Apre l'esempio LaTeX incorporato mentre il progetto corrente NON è attendibile
+        win.openSampleLatexDocument();
+        QTest::qWait(250);
+
+        QSettings s;
+        const QString legacyKey = "trusted/" + QString::fromUtf8(QDir(proj.path()).absolutePath().toUtf8().toBase64());
+        const QString canonKey = "trusted/" + QString::fromUtf8(QFileInfo(proj.path()).canonicalFilePath().toUtf8().toBase64());
+        QVERIFY2(!s.value(legacyKey, false).toBool() && !s.value(canonKey, false).toBool(),
+                 "openSampleLatexDocument() ha marcato come attendibile il progetto corrente in QSettings!");
+    }
+
+    // #6: F5 su una prova Python senza nome mentre è aperta una cartella NON attendibile
+    // NON deve eseguire .venv/bin/python della cartella non attendibile!
+    void sec6_scratchPythonIgnoresUntrustedProjectVenv()
+    {
+        QTemporaryDir proj;
+        const QString marker = proj.path() + "/VENV_PWNED";
+        const QString fakePy = proj.path() + "/.venv/bin/python";
+        writeBytes(fakePy, QByteArray("#!/bin/sh\ntouch \"" + marker.toUtf8() + "\"\necho FAKE_VENV\n"));
+        QCOMPARE(::chmod(fakePy.toLocal8Bit().constData(), 0755), 0);
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), false);
+        win.newUntitledTab(QStringLiteral("python"));
+        win.editor()->setText("print('ok_sistema')\n");
+
+        // Simula F5 sul foglio senza nome Python
+        win.runController()->stop();
+        QAction *runAct = nullptr;
+        for (QAction *a : win.findChildren<QAction *>()) {
+            if (a->shortcut() == QKeySequence(Qt::Key_F5)) {
+                runAct = a;
+                break;
+            }
+        }
+        QVERIFY(runAct != nullptr);
+        runAct->trigger();
+        QTest::qWait(800);
+        win.stopExecution();
+
+        QVERIFY2(!QFileInfo::exists(marker),
+                 "F5 su prova Python senza nome ha eseguito .venv/bin/python del progetto non attendibile!");
+    }
+
+    // #22: Nomi file che iniziano con '-' in latexmk/pdflatex e argomenti git clone con '--upload-pack=...'
+    // NON devono essere interpretati come opzioni!
+    void sec22_leadingDashLatexAndGitCloneSafe()
+    {
+        QTemporaryDir dir;
+        // 1) File LaTeX legittimo che inizia con '-' deve compilare senza essere preso per opzione!
+        const QString dashTex = QStringLiteral("-appunti.tex");
+        writeBytes(dir.path() + '/' + dashTex,
+                   "\\documentclass{article}\n\\begin{document}\nAppunti con trattino\n\\end{document}\n");
+        {
+            PreviewController pc;
+            pc.setProject(dir.path(), dashTex);
+            pc.setEnabled(true);
+            pc.setSourceProvider([&] { return readBytes(dir.path() + '/' + dashTex); });
+            bool gotResult = false;
+            CompileResult lastRes;
+            QObject::connect(&pc, &PreviewController::resultReady, [&](const CompileResult &r) {
+                lastRes = r;
+                gotResult = true;
+            });
+            pc.requestFull();
+            QVERIFY(spinUntil([&] { return gotResult; }, 15000));
+            QVERIFY2(lastRes.ok, qPrintable("Compilazione di -appunti.tex fallita (trattato come opzione?): " + lastRes.log));
+        }
+
+        // 2) Nome file ostile '-pdflatex=touch ...' in cartella con altro .tex non deve MAI eseguire il comando!
+        QTemporaryDir evilDir;
+        writeBytes(evilDir.path() + "/a.tex",
+                   "\\documentclass{article}\n\\begin{document}\nA\n\\end{document}\n");
+        const QString pwnFile = evilDir.path() + "/PWN_LATEXMK";
+        const QString evilName = QStringLiteral("-pdflatex=touch %1 #.tex").arg(pwnFile);
+        writeBytes(evilDir.path() + '/' + evilName,
+                   "\\documentclass{article}\n\\begin{document}\nCiao mondo\n\\end{document}\n");
+        {
+            PreviewController pc;
+            pc.setProject(evilDir.path(), evilName);
+            pc.setEnabled(true);
+            pc.setSourceProvider([&] { return readBytes(evilDir.path() + '/' + evilName); });
+            bool gotResult = false;
+            QObject::connect(&pc, &PreviewController::resultReady, [&](const CompileResult &) {
+                gotResult = true;
+            });
+            pc.requestFull();
+            QVERIFY(spinUntil([&] { return gotResult; }, 15000));
+            QVERIFY2(!QFileInfo::exists(pwnFile),
+                     "latexmk ha interpretato il nome file '-pdflatex=...' come opzione eseguendo comandi arbitrari!");
+        }
+
+        // 3) git clone con url='--upload-pack=touch ...' verso un repo bare esistente NON deve eseguire upload-pack!
+        QTemporaryDir bare;
+        {
+            QProcess p;
+            p.setWorkingDirectory(bare.path());
+            p.start(QStringLiteral("git"), {"init", "--bare", "-q"});
+            QVERIFY(p.waitForFinished(5000));
+        }
+        const QString pwnGit = dir.path() + "/PWN_GITCLONE";
+        const QString evilUrl = QStringLiteral("--upload-pack=touch %1").arg(pwnGit);
+        GitClient gc;
+        bool cloneDone = false;
+        QObject::connect(&gc, &GitClient::operationFinished, [&](const QString &, bool, const QString &) {
+            cloneDone = true;
+        });
+        gc.cloneRepository(evilUrl, bare.path());
+        QVERIFY(spinUntil([&] { return cloneDone; }, 10000));
+        QVERIFY2(!QFileInfo::exists(pwnGit),
+                 "git clone ha interpretato '--upload-pack=...' come opzione eseguendo comandi arbitrari!");
+    }
+
+    // #25: Cambiare progetto da A a B isola schede, bozze e sessioni di A da B!
+    void ctx25_projectSwitchIsolatesTabsDraftsAndSessions()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir projA, projB;
+        const QString fileA = projA.path() + "/a.py";
+        const QString fileB = projB.path() + "/b.py";
+        writeBytes(fileA, "a = 1\n");
+        writeBytes(fileB, "b = 2\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+        // Apre progetto A, apre a.py e lo modifica senza salvare
+        win.openFolder(projA.path(), true);
+        win.openFile(fileA, true, false);
+        QVERIFY(spinUntil([&] { return win.editor()->text().contains("a = 1"); }, 3000));
+        win.editor()->setText("a = 100 # modifica di A\n");
+
+        // Passa a progetto B e attende autosalvataggio bozza/sessione
+        win.openFolder(projB.path(), true);
+        win.openFile(fileB, true, false);
+        QVERIFY(spinUntil([&] { return win.editor()->text().contains("b = 2"); }, 3000));
+        QTest::qWait(1100);
+
+        // La sessione di B NON deve contenere a.py (che appartiene a progetto A)!
+        const ProjectSessionState sessB = SessionManager::loadProjectSession(projB.path());
+        for (const auto &ts : sessB.tabs) {
+            QVERIFY2(ts.filePath != QFileInfo(fileA).absoluteFilePath(),
+                     "La sessione del progetto B è stata contaminata da una scheda del progetto A!");
+        }
+        // La bozza di a.py su disco NON deve avere projectDir == projB!
+        const QString instDir = SessionManager::recoveryDir() + '/' + win.instanceId();
+        for (const QFileInfo &fi : QDir(instDir).entryInfoList({QStringLiteral("*.meta.json")}, QDir::Files)) {
+            const QByteArray meta = readBytes(fi.absoluteFilePath());
+            if (meta.contains("a.py")) {
+                QVERIFY2(!meta.contains(projB.path().toUtf8()),
+                         "La bozza di a.py è stata riassegnata al progetto B dopo il cambio progetto!");
+            }
+        }
     }
 };
 

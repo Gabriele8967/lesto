@@ -32,6 +32,7 @@ struct GitFileEntry {
 
 struct GitStatusSnapshot {
     bool isRepo = false;
+    bool untrustedRepoDetected = false;
     bool gitAvailable = true;
     QString repoRoot;
     QString branch;
@@ -74,8 +75,11 @@ public:
     explicit GitClient(QObject *parent = nullptr);
     ~GitClient() override;
 
+    void setContext(quint64 projectId, const QString &dirPath, bool trusted);
     void setRepositoryDir(const QString &dirPath);
     QString repositoryDir() const { return m_repoDir; }
+    bool isTrusted() const { return m_trusted; }
+    quint64 projectId() const { return m_projectId; }
     const GitStatusSnapshot &lastStatus() const { return m_lastStatus; }
     bool isWriteBusy() const { return m_writeActive; }
 
@@ -119,6 +123,8 @@ private:
     void enqueueWrite(std::function<void(std::function<void()>)> task);
     void drainWriteQueue();
 
+    quint64 m_projectId = 0;
+    bool m_trusted = true;
     QString m_repoDir;
     QString m_gitExe;
     GitStatusSnapshot m_lastStatus;
