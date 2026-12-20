@@ -477,7 +477,7 @@ void MainWindow::buildMenus()
 {
     auto *file = menuBar()->addMenu(tr("&File"));
     file->addAction(tr("Nuovo foglio"), this, [this] { newUntitledTab(QStringLiteral("text")); })
-        ->setShortcut(QKeySequence::New);
+        ->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_N));
     file->addAction(tr("Apri file…"), this, [this] {
         const QString start = !projectDir().isEmpty() ? projectDir()
                               : (activeTab() && !activeTab()->filePath.isEmpty()
@@ -486,7 +486,7 @@ void MainWindow::buildMenus()
         const QString p = QFileDialog::getOpenFileName(this, tr("Apri file"), start);
         if (!p.isEmpty())
             openFile(p, isProjectTrusted(), false);
-    })->setShortcut(QKeySequence::Open);
+    })->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_O));
     file->addAction(tr("Apri cartella…"), this, [this] {
         const QString d = QFileDialog::getExistingDirectory(this, tr("Apri cartella"),
                                                             projectDir().isEmpty() ? QDir::currentPath() : projectDir());
@@ -496,16 +496,18 @@ void MainWindow::buildMenus()
     m_recentProjectsMenu = file->addMenu(tr("Progetti recenti"));
     file->addAction(tr("Chiudi cartella"), this, &MainWindow::closeFolder);
     file->addSeparator();
-    file->addAction(tr("Salva"), this, [this] { saveTab(activeTabIndex(), false); })->setShortcut(QKeySequence::Save);
+    file->addAction(tr("Salva"), this, [this] { saveTab(activeTabIndex(), false); })
+        ->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_S));
     file->addAction(tr("Salva con nome…"), this, [this] { saveTab(activeTabIndex(), true); })
-        ->setShortcut(QKeySequence::SaveAs);
+        ->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
     file->addAction(tr("Salva tutto"), this, &MainWindow::saveAll);
-    file->addAction(tr("Chiudi scheda"), this, [this] { closeTab(activeTabIndex()); })->setShortcut(QKeySequence::Close);
+    file->addAction(tr("Chiudi scheda"), this, [this] { closeTab(activeTabIndex()); })
+        ->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_W), QKeySequence::Close});
     file->addSeparator();
     file->addAction(tr("Esporta PDF…"), this, &MainWindow::exportPdf)->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_E));
     file->addAction(tr("Apri documento LaTeX di prova"), this, &MainWindow::openSampleLatexDocument);
     file->addSeparator();
-    file->addAction(tr("Esci"), this, &QWidget::close)->setShortcut(QKeySequence::Quit);
+    file->addAction(tr("Esci"), this, &QWidget::close)->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Q));
 
     auto *edit = menuBar()->addMenu(tr("&Modifica"));
     edit->addAction(tr("Cerca file (Ctrl+P)…"), this, &MainWindow::openQuickOpen);

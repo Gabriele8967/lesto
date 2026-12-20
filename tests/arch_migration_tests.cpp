@@ -102,11 +102,15 @@ private slots:
         win.resize(1000, 700);
         win.show();
         QVERIFY(QTest::qWaitForWindowExposed(&win));
+        bool loadCompleted = false;
+        QObject::connect(win.documentController(), &DocumentController::documentLoadCompleted, &win,
+                         [&](DocumentId) { loadCompleted = true; });
         // Simula main.cpp: apre il file da riga di comando e recupera bozze
         win.openFile(file, true, false);
         win.recoverDraftsIfAny();
-        // Attende che eventuali callback asincroni del caricamento dal disco completino!
-        QTest::qWait(400);
+        // Attende esplicitamente il completamento reale del caricamento asincrono dal disco!
+        QVERIFY2(spinUntil([&] { return loadCompleted; }, 5000),
+                 "Il caricamento asincrono dal disco non ha emesso documentLoadCompleted!");
 
         QVERIFY(win.editor() != nullptr);
         QVERIFY2(win.editor()->text().contains("BOZZA_RECUPERATA_DOC1"),
@@ -114,7 +118,7 @@ private slots:
         QVERIFY2(win.editor()->isModified(), "La scheda con bozza recuperata deve restare modificata");
     }
 
-    // #3: File illeggibile (chmod 200) resta readOnly e NON può essere sovrascritto con 0 byte!
+    // #3: File illeggibile (chmod 200) resta LoadFailed + readOnly e NON può essere sovrascritto con 0 byte!
     void doc3_unreadableFileStaysReadOnlyUnsavable()
     {
         QTemporaryDir proj;
@@ -126,8 +130,12 @@ private slots:
         win.resize(1000, 700);
         win.show();
         QVERIFY(QTest::qWaitForWindowExposed(&win));
+        bool loadFailed = false;
+        QObject::connect(win.documentController(), &DocumentController::documentLoadFailed, &win,
+                         [&](DocumentId, const QString &) { loadFailed = true; });
         win.openFile(file, true, false);
-        QTest::qWait(350);
+        QVERIFY2(spinUntil([&] { return loadFailed && win.activeTab() && win.activeTab()->loadState == LoadState::LoadFailed; }, 5000),
+                 "La lettura del file illeggibile non ha raggiunto lo stato LoadFailed!");
 
         QVERIFY2(win.editor()->isReadOnly(), "Un file illeggibile deve restare in sola lettura!");
         QVERIFY2(!win.saveTab(win.activeTabIndex(), false), "saveTab su file illeggibile deve essere rifiutato!");
@@ -136,7 +144,7 @@ private slots:
         QCOMPARE(readBytes(file), QByteArray("contenuto importante\n"));
     }
 
-    // #7: Dopo trascinamento (riordino) delle schede, Salva agisce sulla scheda visibile, non su un altro file!
+    // #7: Dopo trascinamento (riordino) delle schede, Salva E Chiudi agiscono sulla scheda visibile!
     void doc7_dragReorderTabsSavesAndClosesDisplayedDoc()
     {
         QTemporaryDir proj;
@@ -150,25 +158,35 @@ private slots:
         win.show();
         QVERIFY(QTest::qWaitForWindowExposed(&win));
         win.openFile(fA, true, false);
-        QVERIFY(spinUntil([&] { return win.editor()->text().contains("int a = 1;"); }, 3000));
+        QVERIFY(spinUntil([&] { return win.fileLoaded() && win.editor()->text().contains("int a = 1;"); }, 3000));
         win.openFile(fB, true, false);
-        QVERIFY(spinUntil([&] { return win.editor()->text().contains("int b = 2;"); }, 3000));
+        QVERIFY(spinUntil([&] { return win.fileLoaded() && win.editor()->text().contains("int b = 2;"); }, 3000));
 
         // Scambia le schede trascinando tab 0 -> 1 (come fa Qt su tabsMovable!)
         auto *tabs = win.findChild<QTabWidget *>();
         QVERIFY(tabs != nullptr);
         tabs->tabBar()->moveTab(0, 1);
-        QTest::qWait(50);
+        QCoreApplication::processEvents();
 
         // Attiva scheda visiva 0 (ora è b.c!), modifica e salva
         tabs->setCurrentIndex(0);
-        QTest::qWait(50);
+        QCoreApplication::processEvents();
         QVERIFY2(win.editor()->text().contains("int b = 2;"), qPrintable(win.editor()->text()));
         win.editor()->setText("int b = 999;\n");
         QVERIFY(win.saveTab(0, false));
 
         QCOMPARE(readBytes(fB), QByteArray("int b = 999;\n"));
         QCOMPARE(readBytes(fA), QByteArray("int a = 1;\n"));
+
+        // Chiude la scheda visiva 0 (b.c): deve sopravvivere esattamente a.c, modificabile e salvabile!
+        win.closeTab(0);
+        QCOMPARE(win.tabCount(), 1);
+        QCOMPARE(win.activeTab()->filePath, QFileInfo(fA).canonicalFilePath());
+        QVERIFY(win.editor()->text().contains("int a = 1;"));
+        win.editor()->setText("int a = 777;\n");
+        QVERIFY(win.saveTab(0, false));
+        QCOMPARE(readBytes(fA), QByteArray("int a = 777;\n"));
+        QCOMPARE(readBytes(fB), QByteArray("int b = 999;\n"));
     }
 
     // #8: File Windows-1252 (0xe8) non viene corrotto a U+FFFD, e file CRLF conserva \r\n anche dopo Invio!
@@ -224,8 +242,8 @@ private slots:
         QCOMPARE(savedCrlf, QByteArray("a = 1\r\nc = 3\r\nb = 2\r\n"));
     }
 
-    // #2: Salva con nome senza estensione -> aggiungendo .py coincide con un file esistente:
-    // DEVE chiedere conferma sul percorso finale (needsOverwriteConfirm) e NON sovrascrivere in silenzio!
+    // #2: Salva con nome GUI senza estensione -> aggiungendo .py coincide con un file esistente:
+    // DEVE chiedere conferma sul percorso finale (pippo.py) e NON sovrascrivere se l'utente annulla!
     void doc2_saveAsAppendedExtensionConfirmsOverwrite()
     {
         QTemporaryDir proj;
@@ -239,18 +257,29 @@ private slots:
         win.newUntitledTab(QStringLiteral("python"));
         win.editor()->setText("nuovo = 1\n");
 
-        // Passa percorso SENZA estensione (".../pippo") con allowOverwriteNewPath=false:
-        // appendDefaultExtensionIfMissing produce ".../pippo.py", che esiste già -> DEVE bloccarsi!
         const QString withoutExt = proj.path() + "/pippo";
-        const auto res1 = win.saveTabDirect(win.activeTabIndex(), withoutExt, std::nullopt, false);
-        QVERIFY(!res1.ok);
-        QVERIFY2(res1.needsOverwriteConfirm, "Deve richiedere conferma sovrascrittura sul percorso finale pippo.py!");
-        QCOMPARE(res1.finalTargetPath, QFileInfo(existingPy).absoluteFilePath());
+        bool overwriteAsked = false;
+        QString confirmedPath;
+        bool allowOverwrite = false;
+        win.setSaveAsHooksForTest(
+            [&](const QString &) { return withoutExt; },
+            [&](const QString &finalPath) {
+                overwriteAsked = true;
+                confirmedPath = finalPath;
+                return allowOverwrite;
+            });
+
+        // 1) Utente rifiuta sovrascrittura su pippo.py -> saveTab GUI deve restituire false e non toccare pippo.py!
+        QVERIFY(!win.saveTab(win.activeTabIndex(), true));
+        QVERIFY2(overwriteAsked, "Il flusso GUI Salva con nome non ha chiesto conferma sul percorso con estensione aggiunta!");
+        QCOMPARE(confirmedPath, QFileInfo(existingPy).absoluteFilePath());
         QCOMPARE(readBytes(existingPy), QByteArray("originale_prezioso = True\n"));
 
-        // Con conferma esplicita (allowOverwriteNewPath=true) invece salva su pippo.py
-        const auto res2 = win.saveTabDirect(win.activeTabIndex(), withoutExt, std::nullopt, true);
-        QVERIFY(res2.ok);
+        // 2) Utente conferma sovrascrittura -> saveTab GUI salva davvero su pippo.py
+        overwriteAsked = false;
+        allowOverwrite = true;
+        QVERIFY(win.saveTab(win.activeTabIndex(), true));
+        QVERIFY(overwriteAsked);
         QCOMPARE(readBytes(existingPy), QByteArray("nuovo = 1\n"));
     }
 
@@ -393,10 +422,19 @@ private slots:
             QTest::qWait(250);
         }
 
-        const QDir instRec(SessionManager::recoveryDir() + '/' + win.instanceId());
-        const QStringList files = instRec.entryList(QDir::Files);
-        QVERIFY2(!files.isEmpty(),
-                 "Nessuna bozza salvata su disco durante 5,75 s di digitazione continua (manca max-wait timer)!");
+        // Verifica non solo la presenza di file, ma che la bozza sia realmente caricabile e valida!
+        writeBytes(SessionManager::instancesDir() + '/' + win.instanceId() + ".pid", "999998");
+        const auto drafts = SessionManager::loadRecoverableDrafts(QStringLiteral("other-verifier-inst"));
+        bool validFound = false;
+        for (const auto &d : drafts) {
+            if (d.instanceId == win.instanceId() && d.generation > 0 && !d.contentSha256.isEmpty() &&
+                d.content.contains("aaaaaaaaaa")) {
+                validFound = true;
+            }
+        }
+        SessionManager::clearAllDrafts();
+        QVERIFY2(validFound,
+                 "Nessuna bozza valida e caricabile salvata su disco durante 5,75 s di digitazione continua!");
     }
 
     // #13: Rinominare un file con modifiche non salvate deve aggiornare subito i metadati della bozza e la sessione!
@@ -631,21 +669,68 @@ private slots:
         QVERIFY(spinUntil([&] { return win.editor()->text().contains("b = 2"); }, 3000));
         QTest::qWait(1100);
 
-        // La sessione di B NON deve contenere a.py (che appartiene a progetto A)!
+        // La sessione di B DEVE contenere b.py e NON deve contenere a.py (che appartiene a progetto A)!
+        const QString canonA = QFileInfo(projA.path()).canonicalFilePath();
+        const QString canonFileA = QFileInfo(fileA).canonicalFilePath();
+        const QString canonFileB = QFileInfo(fileB).canonicalFilePath();
         const ProjectSessionState sessB = SessionManager::loadProjectSession(projB.path());
+        bool sessBHasB = false;
         for (const auto &ts : sessB.tabs) {
-            QVERIFY2(ts.filePath != QFileInfo(fileA).absoluteFilePath(),
+            QVERIFY2(ts.filePath != canonFileA,
                      "La sessione del progetto B è stata contaminata da una scheda del progetto A!");
+            if (ts.filePath == canonFileB)
+                sessBHasB = true;
         }
-        // La bozza di a.py su disco NON deve avere projectDir == projB!
-        const QString instDir = SessionManager::recoveryDir() + '/' + win.instanceId();
-        for (const QFileInfo &fi : QDir(instDir).entryInfoList({QStringLiteral("*.meta.json")}, QDir::Files)) {
-            const QByteArray meta = readBytes(fi.absoluteFilePath());
-            if (meta.contains("a.py")) {
-                QVERIFY2(!meta.contains(projB.path().toUtf8()),
-                         "La bozza di a.py è stata riassegnata al progetto B dopo il cambio progetto!");
+        QVERIFY2(sessBHasB, "La sessione del progetto B non contiene la propria scheda b.py!");
+
+        // Verifica POSITIVA della bozza di a.py: esiste, ha projectDir == canonA e contiene la modifica di A!
+        writeBytes(SessionManager::instancesDir() + '/' + win.instanceId() + ".pid", "999997");
+        const auto draftsA = SessionManager::loadRecoverableDrafts(QStringLiteral("probe-ctx25"), canonA);
+        bool sawDraftA = false;
+        for (const auto &dr : draftsA) {
+            if (QFileInfo(dr.filePath).canonicalFilePath() == canonFileA &&
+                QFileInfo(dr.projectDir).canonicalFilePath() == canonA &&
+                dr.content.contains("modifica di A")) {
+                sawDraftA = true;
             }
         }
+        QVERIFY2(sawDraftA, "La bozza di a.py non è stata trovata con projectDir == projA e contenuto integro!");
+        SessionManager::registerInstance(win.instanceId());
+
+        // Ritorno B -> A: grazie al ProjectId stabile per canonicalRoot, la scheda sporca a.py trattenuta
+        // torna a far parte della sessione di A!
+        win.openFolder(projA.path(), true);
+        win.persistSession();
+        const ProjectSessionState sessA = SessionManager::loadProjectSession(projA.path(), win.instanceId());
+        bool sessAHasA = false;
+        for (const auto &ts : sessA.tabs) {
+            if (ts.filePath == canonFileA)
+                sessAHasA = true;
+        }
+        QVERIFY2(sessAHasA, "Tornando B -> A la scheda sporca a.py di A è stata esclusa dalla sessione di A!");
+
+        // Due finestre sullo stesso progetto A scrivono file sessione distinti senza sovrascriversi!
+        const QString fileC = projA.path() + "/c.py";
+        writeBytes(fileC, "c = 3\n");
+        MainWindow win2;
+        win2.resize(1000, 700);
+        win2.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win2));
+        win2.openFolder(projA.path(), true);
+        win2.openFile(fileC, true, false);
+        QVERIFY(spinUntil([&] { return win2.fileLoaded() && win2.editor()->text().contains("c = 3"); }, 3000));
+        win2.persistSession();
+
+        const ProjectSessionState sessW1 = SessionManager::loadProjectSession(projA.path(), win.instanceId());
+        const ProjectSessionState sessW2 = SessionManager::loadProjectSession(projA.path(), win2.instanceId());
+        bool w1HasA = false, w2HasC = false;
+        for (const auto &ts : sessW1.tabs)
+            if (ts.filePath == canonFileA)
+                w1HasA = true;
+        for (const auto &ts : sessW2.tabs)
+            if (ts.filePath == QFileInfo(fileC).canonicalFilePath())
+                w2HasC = true;
+        QVERIFY2(w1HasA && w2HasC, "Due finestre sullo stesso progetto A si sono sovrascritte la sessione!");
     }
 
     // #14: Commit pendente richiesto su repo A NON deve mai eseguirsi su repo B al cambio progetto!
@@ -1138,6 +1223,354 @@ private slots:
         QCOMPARE(win.viewMode(), MainWindow::ViewMode::SourceOnly);
         sendShortcut(win.editor(), Qt::Key_Backslash, Qt::ControlModifier);
         QCOMPARE(win.viewMode(), MainWindow::ViewMode::Split);
+
+        // Ctrl+Shift+G apre pannello Git, Ctrl+N crea nuova scheda, Ctrl+W la chiude, Ctrl+Tab cambia scheda MRU
+        sendShortcut(win.editor(), Qt::Key_G, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY2(win.sidebarVisible(), "Ctrl+Shift+G non ha aperto il pannello Git!");
+
+        const int tabsBefore = win.tabCount();
+        sendShortcut(win.editor(), Qt::Key_N, Qt::ControlModifier);
+        QCOMPARE(win.tabCount(), tabsBefore + 1);
+        sendShortcut(win.editor(), Qt::Key_W, Qt::ControlModifier);
+        QCOMPARE(win.tabCount(), tabsBefore);
+
+        const QString beforeMru = win.activeTab()->filePath;
+        sendShortcut(win.editor(), Qt::Key_Tab, Qt::ControlModifier);
+        QVERIFY2(win.activeTab()->filePath != beforeMru, "Ctrl+Tab non ha commutato alla scheda precedente!");
+    }
+
+    // N1 (c1.sh): Dopo un crash, una modifica fatta sul disco da un altro programma NON viene
+    // cancellata in silenzio al primo Ctrl+S: la bozza conserva la versione di base e mostra il confronto!
+    void new1_recoveredDraftDetectsExternalEditBeforeSave()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir proj;
+        const QString file = proj.path() + "/note.py";
+        writeBytes(file, "originale_A = 1\n");
+
+        // 1) Prima istanza: apre il file, modifica senza salvare, salva bozza su disco e "crash"
+        QString deadInst;
+        {
+            MainWindow win1;
+            deadInst = win1.instanceId();
+            win1.resize(1000, 700);
+            win1.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&win1));
+            win1.openFile(file, true, false);
+            QVERIFY(spinUntil([&] { return win1.fileLoaded() && win1.editor()->text().contains("originale_A"); }, 3000));
+            win1.editor()->setText("mia_bozza_non_salvata = 42\n");
+            QVERIFY(win1.documentController()->flushDrafts());
+        }
+        writeBytes(SessionManager::instancesDir() + '/' + deadInst + ".pid", "999991");
+
+        // 2) Mentre Lesto è morto, un altro programma modifica il file su disco!
+        writeBytes(file, "modifica_esterna_B = 999\n");
+
+        // 3) Nuova istanza: apre file e recupera bozza -> attende completamento caricamento asincrono
+        MainWindow win2;
+        win2.resize(1000, 700);
+        win2.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win2));
+        bool loadDone = false;
+        QObject::connect(win2.documentController(), &DocumentController::documentLoadCompleted, &win2,
+                         [&](DocumentId) { loadDone = true; });
+        win2.openFile(file, true, false);
+        win2.recoverDraftsIfAny();
+        QVERIFY(spinUntil([&] { return loadDone; }, 5000));
+
+        QVERIFY2(win2.editor()->text().contains("mia_bozza_non_salvata"),
+                 "La bozza recuperata non è presente nell'editor!");
+        QVERIFY2(win2.activeTab()->externalConflict,
+                 "Il conflitto con la modifica esterna avvenuta durante il crash non è stato rilevato!");
+
+        // 4) Primo Ctrl+S (flusso reale GUI saveTab): DEVE aprire il confronto e NON sovrascrivere se annullato!
+        bool conflictShown = false;
+        QString seenDisk, seenBuf;
+        int chosenAction = 0; // 0 = Annulla
+        win2.setConflictActionHookForTest([&](const QString &diskText, const QString &bufText) {
+            conflictShown = true;
+            seenDisk = diskText;
+            seenBuf = bufText;
+            return chosenAction;
+        });
+
+        QVERIFY(!win2.saveTab(win2.activeTabIndex(), false));
+        QVERIFY2(conflictShown, "Al primo salvataggio dopo crash+modifica esterna NON è stato mostrato il confronto!");
+        QVERIFY2(seenDisk.contains("modifica_esterna_B"), qPrintable("Il confronto non mostra il testo esterno: " + seenDisk));
+        QVERIFY2(seenBuf.contains("mia_bozza_non_salvata"), qPrintable("Il confronto non mostra la bozza: " + seenBuf));
+        QCOMPARE(readBytes(file), QByteArray("modifica_esterna_B = 999\n"));
+
+        // 5) Confermando esplicitamente "Sovrascrivi con la mia bozza" (choice=2), il salvataggio scrive la bozza
+        conflictShown = false;
+        chosenAction = 2;
+        win2.saveTab(win2.activeTabIndex(), false);
+        QVERIFY(conflictShown);
+        QCOMPARE(readBytes(file), QByteArray("mia_bozza_non_salvata = 42\n"));
+        SessionManager::clearAllDrafts();
+    }
+
+    // N2 (c2.sh) + #8: La bozza conserva codifica/BOM/EOL; il caricamento asincrono post-recupero NON marca
+    // decodeLossy; "Riapri in..." non scarta mai modifiche/bozze senza conferma; recupero senza argomenti conserva Win-1252+CRLF!
+    void new2_reopenEncodingPreservesRecoveredWin1252Draft()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir proj;
+        const QString file = proj.path() + "/latin.py";
+        writeBytes(file, QByteArray("msg = \"caff\xe8\"\r\nx = 1\r\n"));
+
+        // 1) Prima istanza: apre in sola lettura (non UTF-8), riapre in Windows-1252, modifica, autosalva bozza e crasha
+        QString deadInst;
+        {
+            MainWindow win1;
+            deadInst = win1.instanceId();
+            win1.resize(1000, 700);
+            win1.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&win1));
+            bool loadDone = false;
+            QObject::connect(win1.documentController(), &DocumentController::documentLoadCompleted, &win1,
+                             [&](DocumentId) { loadDone = true; });
+            win1.openFile(file, true, false);
+            QVERIFY(spinUntil([&] { return loadDone; }, 5000));
+            QVERIFY(win1.activeTab()->decodeLossy);
+            QVERIFY(win1.editor()->isReadOnly());
+
+            QVERIFY(win1.reopenTabWithEncoding(win1.activeTabIndex(), TextEncoding::Windows1252));
+            QVERIFY(!win1.editor()->isReadOnly());
+            win1.editor()->setText(QString::fromUtf8("msg = \"caffè\"\nx = 1 # LAVORO_MIO_N2\n"));
+            QVERIFY(win1.documentController()->flushDrafts());
+        }
+        writeBytes(SessionManager::instancesDir() + '/' + deadInst + ".pid", "999992");
+
+        // 2) Riapertura file + recupero (c2.sh): decodeLossy DEVE restare false e formato Win-1252+CRLF preservato!
+        MainWindow win2;
+        win2.resize(1000, 700);
+        win2.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win2));
+        bool load2Done = false;
+        QObject::connect(win2.documentController(), &DocumentController::documentLoadCompleted, &win2,
+                         [&](DocumentId) { load2Done = true; });
+        win2.openFile(file, true, false);
+        win2.recoverDraftsIfAny();
+        QVERIFY(spinUntil([&] { return load2Done; }, 5000));
+
+        QVERIFY2(!win2.activeTab()->decodeLossy,
+                 "Il caricamento asincrono post-recupero ha marcato decodeLossy=true sulla bozza Windows-1252!");
+        QVERIFY(!win2.editor()->isReadOnly());
+        QCOMPARE(win2.activeTab()->encoding, TextEncoding::Windows1252);
+        QCOMPARE(win2.activeTab()->eol, EolStyle::CRLF);
+        QVERIFY2(win2.editor()->text().contains("LAVORO_MIO_N2"), "Il testo recuperato è andato perso!");
+
+        // 3) Tentare "Riapri in ISO-8859-1" mentre modificato/recuperato DEVE chiedere conferma e NON scartare se negata!
+        bool discardAsked = false;
+        win2.setEncodingDiscardConfirmHookForTest([&] {
+            discardAsked = true;
+            return false;
+        });
+        QVERIFY(!win2.reopenTabWithEncoding(win2.activeTabIndex(), TextEncoding::Latin1));
+        QVERIFY2(discardAsked, "reopenTabWithEncoding non ha chiesto conferma prima di scartare la bozza!");
+        QVERIFY2(win2.editor()->text().contains("LAVORO_MIO_N2"),
+                 "reopenTabWithEncoding ha distrutto il testo recuperato nonostante il rifiuto!");
+
+        // 4) Salvataggio preserva byte 0xe8 (Windows-1252) e fine riga CRLF!
+        QVERIFY(win2.saveTab(win2.activeTabIndex(), false));
+        QCOMPARE(readBytes(file), QByteArray("msg = \"caff\xe8\"\r\nx = 1 # LAVORO_MIO_N2\r\n"));
+
+        // 5) #8: Recupero SENZA argomenti (senza openFile prima) conserva anch'esso Windows-1252 e CRLF!
+        const QString fileNoArgs = proj.path() + "/noargs.py";
+        writeBytes(fileNoArgs, QByteArray("k = \"perch\xe9\"\r\n"));
+        QString deadInst2;
+        {
+            MainWindow wA;
+            deadInst2 = wA.instanceId();
+            wA.openFile(fileNoArgs, true, false);
+            QVERIFY(spinUntil([&] { return wA.activeTab() && wA.activeTab()->loadState == LoadState::Ready; }, 5000));
+            QVERIFY(wA.reopenTabWithEncoding(wA.activeTabIndex(), TextEncoding::Windows1252));
+            wA.editor()->setText(QString::fromUtf8("k = \"perché\"\n# NOARGS_OK\n"));
+            QVERIFY(wA.documentController()->flushDrafts());
+        }
+        writeBytes(SessionManager::instancesDir() + '/' + deadInst2 + ".pid", "999993");
+
+        MainWindow win3;
+        win3.resize(1000, 700);
+        win3.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win3));
+        bool load3Done = false;
+        QObject::connect(win3.documentController(), &DocumentController::documentLoadCompleted, &win3,
+                         [&](DocumentId) { load3Done = true; });
+        win3.recoverDraftsIfAny();
+        QVERIFY(spinUntil([&] { return load3Done; }, 5000));
+        QCOMPARE(win3.activeTab()->encoding, TextEncoding::Windows1252);
+        QCOMPARE(win3.activeTab()->eol, EolStyle::CRLF);
+        QVERIFY(win3.saveTab(win3.activeTabIndex(), false));
+        QCOMPARE(readBytes(fileNoArgs), QByteArray("k = \"perch\xe9\"\r\n# NOARGS_OK\r\n"));
+        SessionManager::clearAllDrafts();
+    }
+
+    // N7: Fallimento di autosalvataggio bozza deve segnalare errore all'utente e ritentare automaticamente
+    // senza nuove battute finché la scrittura non riesce!
+    void new7_draftAutosaveFailureReportedAndRetried()
+    {
+        SessionManager::clearAllDrafts();
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.documentController()->setDraftAutosaveIntervalsForTest(40, 120, 150);
+
+        const QString instDir = SessionManager::recoveryDir() + '/' + win.instanceId();
+        QDir().mkpath(instDir);
+        QCOMPARE(::chmod(instDir.toLocal8Bit().constData(), 0500), 0);
+
+        bool sawFail = false;
+        bool sawRecovered = false;
+        QObject::connect(win.documentController(), &DocumentController::draftPersistenceFailed, &win,
+                         [&](DocumentId, const QString &) { sawFail = true; });
+        QObject::connect(win.documentController(), &DocumentController::draftPersistenceRecovered, &win,
+                         [&](DocumentId) { sawRecovered = true; });
+
+        win.editor()->setText("testo con autosalvataggio bloccato N7\n");
+        QVERIFY2(spinUntil([&] { return sawFail && win.activeTab()->draftPersistFailed; }, 3000),
+                 "Il fallimento dell'autosalvataggio bozza è stato ignorato silenziosamente!");
+
+        // Ripristina i permessi SENZA digitare alcun tasto: il timer di retry deve persistere automaticamente!
+        QCOMPARE(::chmod(instDir.toLocal8Bit().constData(), 0700), 0);
+        QVERIFY2(spinUntil([&] { return sawRecovered && !win.activeTab()->draftPersistFailed; }, 3000),
+                 "Il retry automatico dell'autosalvataggio bozza non ha recuperato dopo il ripristino permessi!");
+
+        writeBytes(SessionManager::instancesDir() + '/' + win.instanceId() + ".pid", "999994");
+        const auto drafts = SessionManager::loadRecoverableDrafts(QStringLiteral("verifier-n7"));
+        bool found = false;
+        for (const auto &d : drafts)
+            if (d.content.contains("autosalvataggio bloccato N7"))
+                found = true;
+        SessionManager::clearAllDrafts();
+        QVERIFY2(found, "Dopo il retry riuscito la bozza non risulta leggibile su disco!");
+    }
+
+    // N9: Rinominare un file mentre la sua scheda è ancora in LoadState::Loading deve riavviare la lettura
+    // sul nuovo percorso invece di lasciare la scheda bloccata in sola lettura!
+    void new9_renameWhileLoadingRestartsRead()
+    {
+        QTemporaryDir proj;
+        const QString oldFile = proj.path() + "/prima_n9.py";
+        const QString newFile = proj.path() + "/dopo_n9.py";
+        writeBytes(oldFile, "valore = 'contenuto_n9'\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+        bool loadDone = false;
+        QObject::connect(win.documentController(), &DocumentController::documentLoadCompleted, &win,
+                         [&](DocumentId) { loadDone = true; });
+
+        win.openFile(oldFile, true, false);
+        QCOMPARE(win.activeTab()->loadState, LoadState::Loading);
+        QVERIFY(win.editor()->isReadOnly());
+
+        // Rinomina IMMEDIATAMENTE mentre è ancora in stato Loading!
+        QVERIFY(QFile::rename(oldFile, newFile));
+        QVERIFY(win.documentController()->onPathRenamed(oldFile, newFile));
+
+        QVERIFY2(spinUntil([&] { return loadDone && win.activeTab()->loadState == LoadState::Ready; }, 5000),
+                 "La scheda rinominata durante Loading è rimasta bloccata invece di completare la lettura!");
+        QVERIFY(!win.editor()->isReadOnly());
+        QCOMPARE(win.activeTab()->filePath, QFileInfo(newFile).canonicalFilePath());
+        QVERIFY(win.editor()->text().contains("contenuto_n9"));
+    }
+
+    // #10: Due istanze che adottano la stessa bozza orfana ricevono draftId locali distinti e freschi,
+    // preservando originInstanceId/originDraftId senza collisioni successive!
+    void draft10_doubleAdoptionGetsFreshLocalIds()
+    {
+        SessionManager::clearAllDrafts();
+        RecoveredDraft orig;
+        orig.instanceId = QStringLiteral("inst-99999996-orig10");
+        orig.draftId = QStringLiteral("shared-origin-id");
+        orig.filePath = QStringLiteral("/tmp/shared10.py");
+        orig.languageId = QStringLiteral("python");
+        orig.content = "base_10\n";
+        QVERIFY(SessionManager::saveDraft(orig));
+
+        QString localA, localB;
+        QVERIFY(SessionManager::adoptDraft(orig, QStringLiteral("inst-99999997-A"), &localA));
+        // Simula una seconda istanza che aveva già letto `orig` prima della rimozione
+        QVERIFY(SessionManager::saveDraft(orig));
+        QVERIFY(SessionManager::adoptDraft(orig, QStringLiteral("inst-99999998-B"), &localB));
+
+        QVERIFY(!localA.isEmpty() && !localB.isEmpty());
+        QVERIFY2(localA != orig.draftId && localB != orig.draftId,
+                 "adoptDraft ha riutilizzato il vecchio draftId invece di allocarne uno nuovo!");
+        QVERIFY2(localA != localB, "Due adozioni hanno prodotto lo stesso draftId locale!");
+
+        const auto all = SessionManager::loadRecoverableDrafts(QStringLiteral("inst-99999999-C"));
+        int matchedOrigin = 0;
+        for (const auto &r : all) {
+            if (r.originInstanceId == orig.instanceId && r.originDraftId == orig.draftId)
+                ++matchedOrigin;
+        }
+        SessionManager::clearAllDrafts();
+        QCOMPARE(matchedOrigin, 2);
+    }
+
+    // #11: Se il file esiste sul disco ma non è rileggibile (chmod 200), save() NON deve mai scavalcare
+    // il controllo e sovrascrivere con QSaveFile: deve fallire con needsSaveAs=true!
+    void doc11_unreadableExistingFileBlocksOverwriteOffersSaveAs()
+    {
+        QTemporaryDir proj;
+        const QString file = proj.path() + "/protetto.py";
+        writeBytes(file, "contenuto_originale_11\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFile(file, true, false);
+        QVERIFY(spinUntil([&] { return win.fileLoaded(); }, 3000));
+
+        win.editor()->setText("tentativo_sovrascrittura\n");
+        QCOMPARE(::chmod(file.toLocal8Bit().constData(), 0200), 0);
+
+        const auto res = win.saveTabDirect(win.activeTabIndex());
+        ::chmod(file.toLocal8Bit().constData(), 0600);
+
+        QVERIFY(!res.ok);
+        QVERIFY2(res.needsSaveAs, "save() su file esistente non rileggibile deve fallire con needsSaveAs=true!");
+        QCOMPARE(readBytes(file), QByteArray("contenuto_originale_11\n"));
+    }
+
+    // #13: Se saveDraft fallisce durante la rinomina di un file sporco, registra mappa fallback + stato errore!
+    void draft13_renameWithUnwritableStateRecordsFallbackAndError()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir proj;
+        const QString oldFile = proj.path() + "/sporco_a.py";
+        const QString newFile = proj.path() + "/sporco_b.py";
+        writeBytes(oldFile, "x = 1\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFile(oldFile, true, false);
+        QVERIFY(spinUntil([&] { return win.fileLoaded(); }, 3000));
+        win.editor()->setText("x = 2 # sporco\n");
+
+        const QString oldCanon = QFileInfo(oldFile).canonicalFilePath();
+        const QString instDir = SessionManager::recoveryDir() + '/' + win.instanceId();
+        QDir().mkpath(instDir);
+        QCOMPARE(::chmod(instDir.toLocal8Bit().constData(), 0500), 0);
+
+        QVERIFY(QFile::rename(oldFile, newFile));
+        const QString newCanon = QFileInfo(newFile).canonicalFilePath();
+        QVERIFY(win.documentController()->onPathRenamed(oldFile, newFile));
+
+        ::chmod(instDir.toLocal8Bit().constData(), 0700);
+        QVERIFY2(win.activeTab()->draftPersistFailed,
+                 "Il fallimento di saveDraft durante rename non è stato registrato su draftPersistFailed!");
+        QCOMPARE(SessionManager::resolveRenameFallback(oldCanon), newCanon);
+        SessionManager::clearAllDrafts();
     }
 };
 
