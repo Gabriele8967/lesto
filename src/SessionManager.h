@@ -35,6 +35,8 @@ struct RecoveredDraft {
     QString filePath;   // vuoto se foglio senza nome
     QString languageId;
     QByteArray content;
+    QByteArray contentSha256;
+    quint64 generation = 0;
     int cursorLine = 0;
     int cursorCol = 0;
 };
@@ -69,7 +71,8 @@ public:
     static bool isInstanceAlive(const QString &instanceId);
 
     // Recupero bozze: ogni istanza salva nella propria sottocartella recovery/<instanceId>/.
-    static void saveDraft(const RecoveredDraft &draft);
+    // Scrittura generazionale verificata (contenuto + sha256 + metadati): restituisce true solo se verificata.
+    static bool saveDraft(const RecoveredDraft &draft);
     static void removeDraft(const QString &instanceId, const QString &draftId);
     // Rimuove solo le bozze dell'istanza specificata (mai quelle non ancora recuperate di altre istanze).
     static void clearInstanceDrafts(const QString &instanceId);
@@ -79,8 +82,9 @@ public:
                                                          const QString &projectDir = {},
                                                          const QString &filePathFilter = {});
 
-    // Adotta una bozza recuperata sotto la nuova istanza in modo atomico (scrive prima di rimuovere la vecchia).
-    static void adoptDraft(const RecoveredDraft &oldDraft, const QString &newInstanceId);
+    // Adotta una bozza recuperata sotto la nuova istanza in modo atomico:
+    // scrive e verifica la nuova copia PRIMA di rimuovere l'originale; se fallisce lascia intatto l'originale (#9).
+    static bool adoptDraft(const RecoveredDraft &oldDraft, const QString &newInstanceId);
 
     // Helper di compatibilità per i test esistenti
     static void removeDraft(const QString &draftId);

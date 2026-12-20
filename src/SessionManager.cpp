@@ -287,34 +287,133 @@ bool SessionManager::isInstanceAlive(const QString &instanceId)
     return true;
 }
 
-void SessionManager::saveDraft(const RecoveredDraft &draft)
+static quint64 highestDraftGenInDir(const QString &dir, const QString &draftId)
+{
+    quint64 maxGen = 0;
+    const QString prefix = draftId + QStringLiteral(".g");
+    const QString suffix = QStringLiteral(".meta.json");
+    for (const QFileInfo &fi : QDir(dir).entryInfoList({prefix + QStringLiteral("*") + suffix}, QDir::Files)) {
+        const QString name = fi.fileName();
+        if (name.startsWith(prefix) && name.endsWith(suffix)) {
+            const QString num = name.mid(prefix.size(), name.size() - prefix.size() - suffix.size());
+            bool ok = false;
+            const quint64 g = num.toULongLong(&ok);
+            if (ok && g > maxGen)
+                maxGen = g;
+        }
+    }
+    return maxGen;
+}
+
+static bool loadDraftFromMeta(const QString &metaPath, const QString &fallbackInst, RecoveredDraft &out)
+{
+    QFile mf(metaPath);
+    if (!mf.open(QIODevice::ReadOnly))
+        return false;
+    const QJsonDocument doc = QJsonDocument::fromJson(mf.readAll());
+    if (!doc.isObject())
+        return false;
+    const QJsonObject meta = doc.object();
+    const QString id = meta.value(QStringLiteral("draftId")).toString();
+    if (id.isEmpty())
+        return false;
+
+    const QString dirPath = QFileInfo(metaPath).absolutePath();
+    const QString contentFileName = meta.value(QStringLiteral("contentFile")).toString();
+    const QString contentPath =
+        contentFileName.isEmpty() ? (dirPath + '/' + id + QStringLiteral(".content")) : (dirPath + '/' + contentFileName);
+    QFile cf(contentPath);
+    if (!cf.open(QIODevice::ReadOnly))
+        return false;
+    const QByteArray raw = cf.readAll();
+
+    // Verifica integrità se presenti size e sha256 (formato generazionale #9)
+    if (meta.contains(QStringLiteral("size"))) {
+        if (meta.value(QStringLiteral("size")).toVariant().toLongLong() != raw.size())
+            return false;
+    }
+    const QByteArray expectedSha = meta.value(QStringLiteral("sha256")).toString().toLatin1();
+    const QByteArray actualSha = QCryptographicHash::hash(raw, QCryptographicHash::Sha256).toHex();
+    if (!expectedSha.isEmpty() && expectedSha != actualSha)
+        return false;
+
+    out.instanceId = meta.value(QStringLiteral("instanceId")).toString(fallbackInst);
+    out.draftId = id;
+    out.projectDir = meta.value(QStringLiteral("projectDir")).toString();
+    out.filePath = meta.value(QStringLiteral("filePath")).toString();
+    out.languageId = meta.value(QStringLiteral("languageId")).toString();
+    out.cursorLine = meta.value(QStringLiteral("cursorLine")).toInt(0);
+    out.cursorCol = meta.value(QStringLiteral("cursorCol")).toInt(0);
+    out.generation = quint64(meta.value(QStringLiteral("generation")).toVariant().toULongLong());
+    out.content = raw;
+    out.contentSha256 = actualSha;
+    return true;
+}
+
+bool SessionManager::saveDraft(const RecoveredDraft &draft)
 {
     if (draft.draftId.isEmpty())
-        return;
+        return false;
     const QString inst = draft.instanceId.isEmpty() ? QStringLiteral("legacy") : draft.instanceId;
     const QString dir = recoveryDir() + '/' + inst;
-    QDir().mkpath(dir);
-    const QString base = dir + '/' + draft.draftId;
+    if (!QDir().mkpath(dir))
+        return false;
 
+    const quint64 nextGen = qMax(highestDraftGenInDir(dir, draft.draftId) + 1, draft.generation > 0 ? draft.generation : 1);
+    const QString genPrefix = QStringLiteral("%1.g%2").arg(draft.draftId).arg(nextGen);
+    const QString contentFileName = genPrefix + QStringLiteral(".content");
+    const QString contentPath = dir + '/' + contentFileName;
+    const QString metaPath = dir + '/' + genPrefix + QStringLiteral(".meta.json");
+
+    // 1) Scrive prima il contenuto atomicamente e verifica commit
+    {
+        QSaveFile cf(contentPath);
+        if (!cf.open(QIODevice::WriteOnly) || cf.write(draft.content) != draft.content.size() || !cf.commit())
+            return false;
+    }
+
+    const QByteArray shaHex = QCryptographicHash::hash(draft.content, QCryptographicHash::Sha256).toHex();
     QJsonObject meta;
     meta.insert(QStringLiteral("instanceId"), inst);
     meta.insert(QStringLiteral("draftId"), draft.draftId);
+    meta.insert(QStringLiteral("generation"), qint64(nextGen));
+    meta.insert(QStringLiteral("contentFile"), contentFileName);
+    meta.insert(QStringLiteral("size"), qint64(draft.content.size()));
+    meta.insert(QStringLiteral("sha256"), QString::fromLatin1(shaHex));
     meta.insert(QStringLiteral("projectDir"), draft.projectDir);
     meta.insert(QStringLiteral("filePath"), draft.filePath);
     meta.insert(QStringLiteral("languageId"), draft.languageId);
     meta.insert(QStringLiteral("cursorLine"), draft.cursorLine);
     meta.insert(QStringLiteral("cursorCol"), draft.cursorCol);
 
-    QSaveFile mf(base + QStringLiteral(".meta.json"));
-    if (mf.open(QIODevice::WriteOnly)) {
-        mf.write(QJsonDocument(meta).toJson(QJsonDocument::Compact));
-        mf.commit();
+    // 2) Scrive i metadati atomicamente solo dopo che il contenuto è stato committato
+    {
+        QSaveFile mf(metaPath);
+        const QByteArray metaBytes = QJsonDocument(meta).toJson(QJsonDocument::Compact);
+        if (!mf.open(QIODevice::WriteOnly) || mf.write(metaBytes) != metaBytes.size() || !mf.commit()) {
+            QFile::remove(contentPath);
+            return false;
+        }
     }
-    QSaveFile cf(base + QStringLiteral(".content"));
-    if (cf.open(QIODevice::WriteOnly)) {
-        cf.write(draft.content);
-        cf.commit();
+
+    // 3) Verifica rileggendo la generazione appena scritta prima di ripulire quelle precedenti
+    RecoveredDraft verify;
+    if (!loadDraftFromMeta(metaPath, inst, verify) || verify.contentSha256 != shaHex ||
+        verify.content.size() != draft.content.size()) {
+        return false;
     }
+
+    // 4) Rimuove generazioni precedenti ed eventuali file legacy piatti nella stessa directory
+    const QString oldLegacyMeta = dir + '/' + draft.draftId + QStringLiteral(".meta.json");
+    const QString oldLegacyContent = dir + '/' + draft.draftId + QStringLiteral(".content");
+    QFile::remove(oldLegacyMeta);
+    QFile::remove(oldLegacyContent);
+    const QString gPrefix = draft.draftId + QStringLiteral(".g");
+    for (const QFileInfo &fi : QDir(dir).entryInfoList({gPrefix + QStringLiteral("*")}, QDir::Files)) {
+        if (fi.fileName() != contentFileName && fi.fileName() != (genPrefix + QStringLiteral(".meta.json")))
+            QFile::remove(fi.absoluteFilePath());
+    }
+    return true;
 }
 
 void SessionManager::removeDraft(const QString &instanceId, const QString &draftId)
@@ -325,6 +424,8 @@ void SessionManager::removeDraft(const QString &instanceId, const QString &draft
     const QString dir = recoveryDir() + '/' + inst;
     QFile::remove(dir + '/' + draftId + QStringLiteral(".meta.json"));
     QFile::remove(dir + '/' + draftId + QStringLiteral(".content"));
+    for (const QFileInfo &fi : QDir(dir).entryInfoList({draftId + QStringLiteral(".g*")}, QDir::Files))
+        QFile::remove(fi.absoluteFilePath());
     // Rimuove la cartella istanza se ora è vuota
     QDir d(dir);
     if (d.exists() && d.entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot).isEmpty())
@@ -339,6 +440,8 @@ void SessionManager::removeDraft(const QString &draftId)
     const QString root = recoveryDir();
     QFile::remove(root + '/' + draftId + QStringLiteral(".meta.json"));
     QFile::remove(root + '/' + draftId + QStringLiteral(".content"));
+    for (const QFileInfo &fi : QDir(root).entryInfoList({draftId + QStringLiteral(".g*")}, QDir::Files))
+        QFile::remove(fi.absoluteFilePath());
     removeDraft(QStringLiteral("legacy"), draftId);
 }
 
@@ -351,35 +454,24 @@ void SessionManager::clearInstanceDrafts(const QString &instanceId)
         d.removeRecursively();
 }
 
-static bool loadDraftFromMeta(const QString &metaPath, const QString &fallbackInst, RecoveredDraft &out)
-{
-    QFile mf(metaPath);
-    if (!mf.open(QIODevice::ReadOnly))
-        return false;
-    const QJsonObject meta = QJsonDocument::fromJson(mf.readAll()).object();
-    const QString id = meta.value(QStringLiteral("draftId")).toString();
-    if (id.isEmpty())
-        return false;
-    const QString contentPath = QFileInfo(metaPath).absolutePath() + '/' + id + QStringLiteral(".content");
-    QFile cf(contentPath);
-    if (!cf.open(QIODevice::ReadOnly))
-        return false;
-    out.instanceId = meta.value(QStringLiteral("instanceId")).toString(fallbackInst);
-    out.draftId = id;
-    out.projectDir = meta.value(QStringLiteral("projectDir")).toString();
-    out.filePath = meta.value(QStringLiteral("filePath")).toString();
-    out.languageId = meta.value(QStringLiteral("languageId")).toString();
-    out.cursorLine = meta.value(QStringLiteral("cursorLine")).toInt(0);
-    out.cursorCol = meta.value(QStringLiteral("cursorCol")).toInt(0);
-    out.content = cf.readAll();
-    return true;
-}
-
 QVector<RecoveredDraft> SessionManager::loadRecoverableDrafts(const QString &currentInstanceId,
                                                               const QString &projectDir,
                                                               const QString &filePathFilter)
 {
     QVector<RecoveredDraft> out;
+    // Per ogni (instanceId, draftId) conserva SOLO la generazione valida più alta (se crash durante GC)
+    QHash<QString, int> bestIndexByKey;
+    auto pushDedup = [&](const RecoveredDraft &d) {
+        const QString key = d.instanceId + QLatin1Char('/') + d.draftId;
+        const auto it = bestIndexByKey.find(key);
+        if (it == bestIndexByKey.end()) {
+            bestIndexByKey.insert(key, out.size());
+            out.push_back(d);
+        } else if (d.generation >= out[it.value()].generation) {
+            out[it.value()] = d;
+        }
+    };
+
     const QString rootPath = recoveryDir();
     const QDir root(rootPath);
     const QString normProj = projectDir.isEmpty() ? QString() : QDir(projectDir).absolutePath();
@@ -405,7 +497,7 @@ QVector<RecoveredDraft> SessionManager::loadRecoverableDrafts(const QString &cur
     for (const QFileInfo &fi : root.entryInfoList({QStringLiteral("*.meta.json")}, QDir::Files, QDir::Time)) {
         RecoveredDraft d;
         if (loadDraftFromMeta(fi.absoluteFilePath(), QStringLiteral("legacy"), d) && matches(d))
-            out.push_back(d);
+            pushDedup(d);
     }
 
     // 2) Sottocartelle per istanza recovery/<instId>/ (solo istanze morte o "legacy", mai un'altra istanza viva!)
@@ -419,27 +511,33 @@ QVector<RecoveredDraft> SessionManager::loadRecoverableDrafts(const QString &cur
         for (const QFileInfo &fi : sd.entryInfoList({QStringLiteral("*.meta.json")}, QDir::Files, QDir::Time)) {
             RecoveredDraft d;
             if (loadDraftFromMeta(fi.absoluteFilePath(), inst, d) && matches(d))
-                out.push_back(d);
+                pushDedup(d);
         }
     }
     return out;
 }
 
-void SessionManager::adoptDraft(const RecoveredDraft &oldDraft, const QString &newInstanceId)
+bool SessionManager::adoptDraft(const RecoveredDraft &oldDraft, const QString &newInstanceId)
 {
     if (oldDraft.draftId.isEmpty() || newInstanceId.isEmpty())
-        return;
+        return false;
     RecoveredDraft adopted = oldDraft;
     adopted.instanceId = newInstanceId;
-    // Scrive atomicamente sotto la nuova istanza PRIMA di rimuovere la vecchia copia!
-    saveDraft(adopted);
+    adopted.generation = 0; // assegna generazione valida nella nuova cartella
+    // I7 (#9): scrive e verifica la nuova copia PRIMA di toccare l'originale!
+    // Se il salvataggio fallisce, l'originale rimane INTATTO su disco.
+    if (!saveDraft(adopted))
+        return false;
     if (oldDraft.instanceId != newInstanceId) {
         removeDraft(oldDraft.instanceId, oldDraft.draftId);
         // Rimuove anche eventuale file piatto legacy nella radice
         const QString root = recoveryDir();
         QFile::remove(root + '/' + oldDraft.draftId + QStringLiteral(".meta.json"));
         QFile::remove(root + '/' + oldDraft.draftId + QStringLiteral(".content"));
+        for (const QFileInfo &fi : QDir(root).entryInfoList({oldDraft.draftId + QStringLiteral(".g*")}, QDir::Files))
+            QFile::remove(fi.absoluteFilePath());
     }
+    return true;
 }
 
 QVector<RecoveredDraft> SessionManager::loadAllDrafts()

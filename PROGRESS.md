@@ -79,19 +79,19 @@ Le voci vengono spuntate `[x]` solo dopo esecuzione e verifica reale.
 | # | Problema | Stato | Commit | Test |
 |---:|---|---|---|---|
 | L2 | Doppio rientro `else:` dopo `return`/`break`/`pass` in Python (e Ruby/shell/Lua) | Chiuso | `7529c3b` | `language_indent_tests::noDoubleDedentSequencesTable` |
-| 1 | Caricamento disco cancella bozza appena recuperata | Chiuso (ctest; live in passo 7) | Passo 1 | `arch_migration_tests::doc1_namedFileRecoverySurvivesAsyncLoad` |
-| 2 | «Salva con nome» sovrascrive file con estensione aggiunta senza conferma | Chiuso | Passo 1 | `arch_migration_tests::doc2_saveAsAppendedExtensionConfirmsOverwrite` |
-| 3 | Lettura fallita diventa documento vuoto salvabile | Chiuso (ctest; live in passo 7) | Passo 1 | `arch_migration_tests::doc3_unreadableFileStaysReadOnlyUnsavable` |
+| 1 | Caricamento disco cancella bozza appena recuperata | Chiuso (ctest; live in passo 7) | `4d7a298` | `arch_migration_tests::doc1_namedFileRecoverySurvivesAsyncLoad` |
+| 2 | «Salva con nome» sovrascrive file con estensione aggiunta senza conferma | Chiuso | `4d7a298` | `arch_migration_tests::doc2_saveAsAppendedExtensionConfirmsOverwrite` |
+| 3 | Lettura fallita diventa documento vuoto salvabile | Chiuso (ctest; live in passo 7) | `4d7a298` | `arch_migration_tests::doc3_unreadableFileStaysReadOnlyUnsavable` |
 | 4 | Cartella in sola modifica avvia `git` (`core.fsmonitor`) prima del consenso | Aperto | — | — |
 | 5 | Esempio LaTeX / profilo JSON concede fiducia permanente al progetto corrente | Aperto | — | — |
 | 6 | F5 su prova Python senza nome usa `.venv` del progetto non attendibile | Aperto | — | — |
-| 7 | Dopo trascinamento scheda, Salva/Chiudi agiscono su un altro documento | Chiuso (ctest; live in passo 7) | Passo 1 | `arch_migration_tests::doc7_dragReorderTabsSavesAndClosesDisplayedDoc` |
-| 8 | Salvataggio altera codifica (Windows-1252/BOM) e fine riga (CRLF/CR) | Chiuso (ctest; live in passo 7) | Passo 1 | `arch_migration_tests::doc8_preservesEncodingBomAndCrlf` |
-| 9 | Recupero elimina bozza originale anche se adozione fallisce | Aperto | — | — |
-| 10 | Due bozze dello stesso file collassano in una sola scheda | Aperto | — | — |
-| 11 | Confronto esterno autorizza sovrascrittura di versione C mai mostrata | Chiuso | Passo 1 | `arch_migration_tests::doc11_externalConflictRejectsStaleOverwrite` |
-| 12 | Autosalvataggio bozza rinviato indefinitamente durante digitazione continua | Aperto | — | — |
-| 13 | Rinomina file modificato lascia bozza/sessione/LSP al vecchio percorso | Aperto | — | — |
+| 7 | Dopo trascinamento scheda, Salva/Chiudi agiscono su un altro documento | Chiuso (ctest; live in passo 7) | `4d7a298` | `arch_migration_tests::doc7_dragReorderTabsSavesAndClosesDisplayedDoc` |
+| 8 | Salvataggio altera codifica (Windows-1252/BOM) e fine riga (CRLF/CR) | Chiuso (ctest; live in passo 7) | `4d7a298` | `arch_migration_tests::doc8_preservesEncodingBomAndCrlf` |
+| 9 | Recupero elimina bozza originale anche se adozione fallisce | Chiuso | Passo 2 | `arch_migration_tests::draft9_failedAdoptionKeepsOriginal` |
+| 10 | Due bozze dello stesso file collassano in una sola scheda | Chiuso | Passo 2 | `arch_migration_tests::draft10_twoDraftsSameFileOpenDistinctTabs` |
+| 11 | Confronto esterno autorizza sovrascrittura di versione C mai mostrata | Chiuso | `4d7a298` | `arch_migration_tests::doc11_externalConflictRejectsStaleOverwrite` |
+| 12 | Autosalvataggio bozza rinviato indefinitamente durante digitazione continua | Chiuso (ctest; live in passo 7) | Passo 2 | `arch_migration_tests::draft12_continuousTypingPersistsWithinMaxWait` |
+| 13 | Rinomina file modificato lascia bozza/sessione/LSP al vecchio percorso | Chiuso | Passo 2 | `arch_migration_tests::draft13_renameUpdatesDraftMetadataAndSession` |
 | 14 | Commit pendente richiesto in A eseguito in B al cambio progetto | Aperto | — | — |
 | 15 | «Pubblica» ignora `pushRemote`/`remote.pushDefault` rispetto al dialogo | Aperto | — | — |
 | 16 | Sottocartella di repo prepara file sbagliato (cwd != workTreeRoot) | Aperto | — | — |

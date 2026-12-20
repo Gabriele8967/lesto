@@ -215,6 +215,7 @@ private:
     SyncTexRunner *m_syncTex = nullptr;
     QFileSystemWatcher m_fileWatcher;
     QTimer m_draftTimer;
+    QTimer m_draftMaxWaitTimer;
     QTimer m_sessionTimer;
     QTimer m_lspChangeTimer;
     QString m_instanceId;

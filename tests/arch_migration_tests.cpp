@@ -1,6 +1,7 @@
 // Suite di regressione per i 25 problemi di revisione-codex.md e il piano docs/ARCHITETTURA.md.
 // Ogni passo aggiunge prima test che falliscono, poi la correzione architetturale.
 
+#include "FileExplorer.h"
 #include "LatexEditor.h"
 #include "MainWindow.h"
 #include "SessionManager.h"
@@ -277,6 +278,155 @@ private slots:
         const auto resFresh = win.saveTabDirect(win.activeTabIndex(), {}, diskC, false);
         QVERIFY(resFresh.ok);
         QCOMPARE(readBytes(file), QByteArray("bozza locale\n"));
+    }
+
+    // #9: Se l'adozione della bozza fallisce (cartella destinazione non scrivibile),
+    // la bozza originale NON deve mai essere eliminata!
+    void draft9_failedAdoptionKeepsOriginal()
+    {
+        SessionManager::clearAllDrafts();
+        const QString deadInst = QStringLiteral("inst-99999992-dead9");
+        const QString targetInst = QStringLiteral("inst-99999993-ro9");
+
+        RecoveredDraft d;
+        d.instanceId = deadInst;
+        d.draftId = QStringLiteral("draft-keep-9");
+        d.filePath = QStringLiteral("/tmp/fake9.py");
+        d.languageId = QStringLiteral("python");
+        d.content = "lavoro prezioso #9\n";
+        SessionManager::saveDraft(d);
+
+        // Rende la cartella destinazione sola lettura così saveDraft(adopted) fallisce
+        const QString roDir = SessionManager::recoveryDir() + '/' + targetInst;
+        QDir().mkpath(roDir);
+        QCOMPARE(::chmod(roDir.toLocal8Bit().constData(), 0500), 0);
+
+        SessionManager::adoptDraft(d, targetInst);
+
+        ::chmod(roDir.toLocal8Bit().constData(), 0700);
+        const auto rem = SessionManager::loadRecoverableDrafts(targetInst);
+        bool foundOriginal = false;
+        for (const auto &r : rem) {
+            if (r.draftId == d.draftId && r.content == d.content)
+                foundOriginal = true;
+        }
+        SessionManager::clearAllDrafts();
+        QVERIFY2(foundOriginal, "La bozza originale è stata eliminata nonostante il fallimento dell'adozione!");
+    }
+
+    // #10: Due bozze diverse per lo stesso file (da due istanze morte) devono aprire
+    // due schede distinte senza che la seconda sovrascriva la prima!
+    void draft10_twoDraftsSameFileOpenDistinctTabs()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir proj;
+        const QString file = proj.path() + "/condiviso.py";
+        writeBytes(file, "base = 0\n");
+        const QString canonFile = QFileInfo(file).canonicalFilePath();
+        const QString canonProj = QFileInfo(proj.path()).canonicalFilePath();
+
+        RecoveredDraft d1;
+        d1.instanceId = QStringLiteral("inst-99999994-deadA");
+        d1.draftId = QStringLiteral("draft-10-A");
+        d1.projectDir = canonProj;
+        d1.filePath = canonFile;
+        d1.languageId = QStringLiteral("python");
+        d1.content = "VERSIONE_BOZZA_A\n";
+        SessionManager::saveDraft(d1);
+
+        RecoveredDraft d2;
+        d2.instanceId = QStringLiteral("inst-99999995-deadB");
+        d2.draftId = QStringLiteral("draft-10-B");
+        d2.projectDir = canonProj;
+        d2.filePath = canonFile;
+        d2.languageId = QStringLiteral("python");
+        d2.content = "VERSIONE_BOZZA_B\n";
+        SessionManager::saveDraft(d2);
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), true);
+        QTest::qWait(300);
+
+        bool sawA = false, sawB = false;
+        for (int i = 0; i < win.tabCount(); ++i) {
+            if (EditorTab *t = win.tabAt(i); t && t->editor) {
+                if (t->editor->text().contains("VERSIONE_BOZZA_A"))
+                    sawA = true;
+                if (t->editor->text().contains("VERSIONE_BOZZA_B"))
+                    sawB = true;
+            }
+        }
+        SessionManager::clearAllDrafts();
+        QVERIFY2(sawA && sawB, "Una delle due bozze dello stesso file è andata persa nel recupero!");
+    }
+
+    // #12: Digitazione continua senza mai una pausa di 800 ms deve comunque persistere la bozza entro max-wait (5 s)!
+    void draft12_continuousTypingPersistsWithinMaxWait()
+    {
+        SessionManager::clearAllDrafts();
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.editor()->setFocus();
+
+        // Digita un carattere ogni 250 ms per 5,75 s (23 battute: mai una pausa >= 800 ms)
+        for (int i = 0; i < 23; ++i) {
+            QTest::keyClick(win.editor(), Qt::Key_A);
+            QTest::qWait(250);
+        }
+
+        const QDir instRec(SessionManager::recoveryDir() + '/' + win.instanceId());
+        const QStringList files = instRec.entryList(QDir::Files);
+        QVERIFY2(!files.isEmpty(),
+                 "Nessuna bozza salvata su disco durante 5,75 s di digitazione continua (manca max-wait timer)!");
+    }
+
+    // #13: Rinominare un file con modifiche non salvate deve aggiornare subito i metadati della bozza e la sessione!
+    void draft13_renameUpdatesDraftMetadataAndSession()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir proj;
+        const QString oldFile = proj.path() + "/vecchio.py";
+        const QString newFile = proj.path() + "/nuovo.py";
+        writeBytes(oldFile, "x = 1\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), true);
+        win.openFile(oldFile, true, false);
+        QVERIFY(spinUntil([&] { return win.editor()->text().contains("x = 1"); }, 3000));
+
+        // Modifica senza salvare e attende il salvataggio automatico della bozza
+        win.editor()->setText("x = 999 # sporco\n");
+        QTest::qWait(1100);
+
+        // Rinomina sul disco e notifica MainWindow come fa FileExplorer
+        QVERIFY(QFile::rename(oldFile, newFile));
+        emit win.fileExplorer()->pathRenamed(oldFile, newFile);
+        QCoreApplication::processEvents();
+
+        // Verifica IMMEDIATA (senza attendere altri timer!) che bozza su disco e sessione puntino a nuovo.py
+        const QString instDir = SessionManager::recoveryDir() + '/' + win.instanceId();
+        bool draftPointsToNew = false;
+        for (const QFileInfo &fi : QDir(instDir).entryInfoList({QStringLiteral("*.meta.json")}, QDir::Files)) {
+            const QByteArray meta = readBytes(fi.absoluteFilePath());
+            if (meta.contains("nuovo.py") && !meta.contains("vecchio.py"))
+                draftPointsToNew = true;
+        }
+        const ProjectSessionState sess = SessionManager::loadProjectSession(proj.path());
+        bool sessionPointsToNew = false;
+        for (const auto &ts : sess.tabs) {
+            if (ts.filePath == QFileInfo(newFile).absoluteFilePath())
+                sessionPointsToNew = true;
+        }
+        QVERIFY2(draftPointsToNew, "I metadati della bozza su disco puntano ancora al vecchio percorso!");
+        QVERIFY2(sessionPointsToNew, "La sessione su disco punta ancora al vecchio percorso!");
     }
 };
 

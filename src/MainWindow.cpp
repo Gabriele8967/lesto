@@ -156,6 +156,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_draftTimer.setInterval(800);
     connect(&m_draftTimer, &QTimer::timeout, this, &MainWindow::flushDraftAutosave);
 
+    // I8 (#12): max-wait 5 s mai azzerato dalla digitazione continua
+    m_draftMaxWaitTimer.setSingleShot(true);
+    m_draftMaxWaitTimer.setInterval(5000);
+    connect(&m_draftMaxWaitTimer, &QTimer::timeout, this, &MainWindow::flushDraftAutosave);
+
     m_sessionTimer.setSingleShot(true);
     m_sessionTimer.setInterval(800);
     connect(&m_sessionTimer, &QTimer::timeout, this, &MainWindow::persistSession);
@@ -178,6 +183,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 MainWindow::~MainWindow()
 {
     m_draftTimer.stop();
+    m_draftMaxWaitTimer.stop();
     m_sessionTimer.stop();
 }
 
@@ -1915,22 +1921,49 @@ void MainWindow::onPathRenamed(const QString &oldPath, const QString &newPath)
 {
     const QString oldNorm = QFileInfo(oldPath).absoluteFilePath();
     const QString newNorm = QFileInfo(newPath).absoluteFilePath();
+    bool anyRenamed = false;
     for (int i = 0; i < m_tabs->count(); ++i) {
         EditorTab *t = tabAt(i);
         if (!t || t->filePath.isEmpty())
             continue;
-        if (t->filePath == oldNorm) {
-            unwatchFile(t->filePath);
-            t->filePath = newNorm;
-            watchFile(t->filePath);
-            updateTabTitle(i);
-        } else if (t->filePath.startsWith(oldNorm + '/')) {
-            unwatchFile(t->filePath);
-            t->filePath = newNorm + t->filePath.mid(oldNorm.size());
-            watchFile(t->filePath);
-            updateTabTitle(i);
+        QString updated;
+        if (t->filePath == oldNorm)
+            updated = newNorm;
+        else if (t->filePath.startsWith(oldNorm + '/'))
+            updated = newNorm + t->filePath.mid(oldNorm.size());
+        if (updated.isEmpty())
+            continue;
+
+        const QString prevPath = t->filePath;
+        const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(prevPath).absolutePath() : m_projectDir;
+        if (LspClient *c = m_lsp->existingClientFor(t->languageId, rootDir))
+            c->didClose(prevPath);
+
+        unwatchFile(prevPath);
+        t->filePath = updated;
+        watchFile(t->filePath);
+        updateTabTitle(i);
+        ensureLspForTab(t);
+
+        // #13: aggiorna immediatamente metadati della bozza su disco se la scheda è sporca
+        if (t->editor && t->editor->isModified()) {
+            int line = 0, col = 0;
+            t->editor->getCursorPosition(&line, &col);
+            RecoveredDraft d;
+            d.instanceId = m_instanceId;
+            d.draftId = t->draftId;
+            d.projectDir = m_projectDir;
+            d.filePath = t->filePath;
+            d.languageId = t->languageId;
+            d.content = t->editor->utf8Text();
+            d.cursorLine = line;
+            d.cursorCol = col;
+            SessionManager::saveDraft(d);
         }
+        anyRenamed = true;
     }
+    if (anyRenamed)
+        persistSession();
 }
 
 void MainWindow::onPathDeleted(const QString &absPath)
@@ -2323,6 +2356,9 @@ void MainWindow::setSavedRunTargetFor(const QString &langId, const QString &targ
 void MainWindow::scheduleDraftAutosave()
 {
     m_draftTimer.start();
+    // I8 (#12): avvia il limite massimo di 5 s una sola volta finché non viene eseguito il flush
+    if (!m_draftMaxWaitTimer.isActive())
+        m_draftMaxWaitTimer.start();
     m_sessionTimer.start();
 }
 
@@ -2334,8 +2370,11 @@ void MainWindow::scheduleSessionPersist()
 
 void MainWindow::flushDraftAutosave()
 {
-    for (EditorTab *t : m_tabList) {
-        if (!t->editor)
+    m_draftTimer.stop();
+    m_draftMaxWaitTimer.stop();
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        EditorTab *t = tabAt(i);
+        if (!t || !t->editor)
             continue;
         if (t->editor->isModified() || (t->filePath.isEmpty() && t->editor->length() > 0)) {
             int line = 0, col = 0;
@@ -2364,29 +2403,37 @@ void MainWindow::recoverDraftsIfAny(const QString &projectFilter, const QString 
         return;
     int recoveredCount = 0;
     for (const RecoveredDraft &d : drafts) {
-        // Adotta subito atomicamente sotto questa istanza: un eventuale secondo crash non perde nulla!
+        // I7 (#9): adotta atomicamente; se l'adozione fallisce l'originale resta intatto su disco
         SessionManager::adoptDraft(d, m_instanceId);
 
         EditorTab *tab = nullptr;
-        if (!d.filePath.isEmpty()) {
-            const int idx = findTabByPath(d.filePath);
-            if (idx >= 0)
-                tab = tabAt(idx);
-        }
+        bool isConflictCopy = false;
         // Evita duplicati se la stessa draftId è già aperta
-        if (!tab) {
-            for (int i = 0; i < m_tabs->count(); ++i) {
-                EditorTab *cand = tabAt(i);
-                if (cand && cand->draftId == d.draftId) {
-                    tab = cand;
-                    break;
-                }
+        for (int i = 0; i < m_tabs->count(); ++i) {
+            EditorTab *cand = tabAt(i);
+            if (cand && cand->draftId == d.draftId) {
+                tab = cand;
+                break;
+            }
+        }
+        if (!tab && !d.filePath.isEmpty()) {
+            const int idx = findTabByPath(d.filePath);
+            if (idx >= 0) {
+                EditorTab *existing = tabAt(idx);
+                // #10: se questo percorso ha GIA' una bozza recuperata diversa, apri una scheda
+                // di recupero separata così nessuna delle due bozze va persa!
+                if (existing && !existing->hasRecoveredDraft)
+                    tab = existing;
+                else
+                    isConflictCopy = true;
             }
         }
         if (!tab) {
-            if (m_tabs->count() == 1) {
-                if (EditorTab *only = tabAt(0); only && only->filePath.isEmpty() && only->editor->length() == 0 && !only->hasRecoveredDraft)
+            if (!isConflictCopy && m_tabs->count() == 1) {
+                if (EditorTab *only = tabAt(0);
+                    only && only->filePath.isEmpty() && only->editor->length() == 0 && !only->hasRecoveredDraft) {
                     tab = only;
+                }
             }
             if (!tab) {
                 newUntitledTab(d.languageId);
@@ -2396,7 +2443,7 @@ void MainWindow::recoverDraftsIfAny(const QString &projectFilter, const QString 
         // I3 (#1): marca hasRecoveredDraft prima del setText così il caricamento asincrono dal disco
         // non potrà mai sovrascrivere la bozza recuperata!
         tab->draftId = d.draftId;
-        tab->filePath = d.filePath;
+        tab->filePath = isConflictCopy ? QString() : d.filePath;
         tab->languageId = d.languageId.isEmpty() ? QStringLiteral("text") : d.languageId;
         tab->hasRecoveredDraft = true;
         tab->loadState = LoadState::Ready;
@@ -2407,7 +2454,10 @@ void MainWindow::recoverDraftsIfAny(const QString &projectFilter, const QString 
         tab->editor->setText(QString::fromUtf8(d.content));
         tab->editor->setModified(true);
         tab->editor->setCursorPosition(d.cursorLine, d.cursorCol);
-        updateTabTitle(visualIndexOfTab(tab));
+        const int vis = visualIndexOfTab(tab);
+        if (isConflictCopy && vis >= 0)
+            m_tabs->setTabText(vis, tr("%1 (recupero)").arg(QFileInfo(d.filePath).fileName()));
+        updateTabTitle(vis);
         if (tab == activeTab())
             updateEncodingBarForTab(tab);
         ++recoveredCount;
