@@ -16,7 +16,9 @@
 #include <QFile>
 #include <QLabel>
 #include <QTemporaryDir>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QTest>
+#include <atomic>
 #include <Qsci/qscilexerpython.h>
 
 namespace {
@@ -321,7 +323,14 @@ private slots:
                                     .arg(c.langId, c.openerLine, c.expectedIndent, line1)));
 
             if (qstrlen(c.closerTyping) > 0) {
-                QTest::keyClicks(&ed, QString::fromUtf8(c.closerTyping));
+                const QString ct = QString::fromUtf8(c.closerTyping);
+                QTest::keyClicks(&ed, ct);
+                // N11: parole chiave identificatore (fi, done, end) si confermano a parola completa con Esc + Invio
+                const QChar lastCh = ct.at(ct.size() - 1);
+                if (lastCh.isLetterOrNumber() || lastCh == '_') {
+                    QTest::keyClick(&ed, Qt::Key_Escape); // chiude eventuale popup suggerimenti (es. "find")
+                    QTest::keyClick(&ed, Qt::Key_Return);
+                }
                 QString afterClose = ed.text(1);
                 while (afterClose.endsWith('\n') || afterClose.endsWith('\r')) afterClose.chop(1);
                 QVERIFY2(afterClose == QString::fromUtf8(c.expectedCloserLine),
@@ -527,16 +536,162 @@ private slots:
         for (const SeqCase &c : cases) {
             ed.setLanguage(QString::fromUtf8(c.langId));
             ed.setText("");
+            const LanguageProfile *prof = LanguageRegistry::instance().findById(QString::fromUtf8(c.langId));
             for (int i = 0; i < c.typedLines.size(); ++i) {
-                QTest::keyClicks(&ed, c.typedLines.at(i));
+                const QString &ln = c.typedLines.at(i);
+                QTest::keyClicks(&ed, ln);
                 QTest::keyClick(&ed, Qt::Key_Escape); // chiude eventuale popup
-                if (i + 1 < c.typedLines.size())
+                if (i + 1 < c.typedLines.size()) {
                     QTest::keyClick(&ed, Qt::Key_Return);
+                } else if (prof && prof->indent.decreaseOnKeywords.contains(ln.trimmed())) {
+                    // N11: conferma la parola chiave di chiusura finale con Invio
+                    QTest::keyClick(&ed, Qt::Key_Return);
+                }
             }
-            QVERIFY2(ed.text() == c.expectedText,
+            QString actual = ed.text();
+            while ((actual.endsWith('\n') || actual.endsWith(' ') || actual.endsWith('\t')) &&
+                   !c.expectedText.endsWith(actual.back()))
+                actual.chop(1);
+            QVERIFY2(actual == c.expectedText,
                      qPrintable(QString("Caso %1 (%2):\nATTESO:\n%3\nOTTENUTO:\n%4")
-                                    .arg(c.name, c.langId, c.expectedText, ed.text())));
+                                    .arg(c.name, c.langId, c.expectedText, actual)));
         }
+    }
+
+    // N11 (c4.sh): Parole che iniziano con una keyword di rientro (find, done_x, endpoint, elsewhere,
+    // rescue_me, when_ready, until_done) NON devono MAI dedentare né durante la digitazione né dopo Invio!
+    void n11_c4_wholeWordKeywordDedentOnly()
+    {
+        struct PrefixCase {
+            const char *name;
+            const char *langId;
+            QStringList typedLines;
+            QString expectedText;
+        };
+        const QVector<PrefixCase> cases{
+            {"sh_find_and_done_x", "bash",
+             {"if true; then", "find .", "done_x=1", "fi"},
+             "if true; then\n    find .\n    done_x=1\nfi"},
+            {"sh_elsewhere_in_if", "bash",
+             {"if true; then", "elsewhere=1", "elif_var=2", "fi"},
+             "if true; then\n    elsewhere=1\n    elif_var=2\nfi"},
+            {"py_elsewhere_and_exceptional", "python",
+             {"def f():", "if True:", "elsewhere = 1", "exceptional = 2", "else:", "pass"},
+             "def f():\n    if True:\n        elsewhere = 1\n        exceptional = 2\n    else:\n        pass"},
+            {"rb_endpoint_rescue_when", "ruby",
+             {"def f", "endpoint = 1", "rescue_me = 2", "when_ready = 3", "end"},
+             "def f\n  endpoint = 1\n  rescue_me = 2\n  when_ready = 3\nend"},
+            {"lua_endpoint_until_done", "lua",
+             {"if x then", "endpoint = 1", "until_done = 2", "end"},
+             "if x then\n    endpoint = 1\n    until_done = 2\nend"},
+        };
+
+        LatexEditor ed;
+        ed.resize(600, 300);
+        ed.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&ed));
+        ed.setAutoCloseEnabled(false);
+
+        for (const PrefixCase &c : cases) {
+            ed.setLanguage(QString::fromUtf8(c.langId));
+            ed.setText("");
+            for (int i = 0; i < c.typedLines.size(); ++i) {
+                const QString &ln = c.typedLines.at(i);
+                for (int k = 0; k < ln.size(); ++k) {
+                    QTest::keyClicks(&ed, ln.mid(k, 1));
+                    // Verifica durante la digitazione stessa: su "find ." dopo "fi" non deve saltare a colonna 0!
+                    if (ln.startsWith(QLatin1String("find ")) && k == 1) {
+                        QVERIFY2(ed.text(i).startsWith(QLatin1String("    fi")),
+                                 qPrintable("Salto prematuro a colonna 0 scrivendo 'find': " + ed.text(i)));
+                    }
+                }
+                QTest::keyClick(&ed, Qt::Key_Escape);
+                QTest::keyClick(&ed, Qt::Key_Return);
+            }
+            QString actual = ed.text();
+            while (actual.endsWith('\n') || actual.endsWith(' ') || actual.endsWith('\t'))
+                actual.chop(1);
+            QVERIFY2(actual == c.expectedText,
+                     qPrintable(QString("Caso N11 %1:\nATTESO:\n%2\nOTTENUTO:\n%3")
+                                    .arg(c.name, c.expectedText, actual)));
+        }
+    }
+
+    // N12: .editorconfig deve essere indipendente dall'ordine di indent_size=tab e tab_width=8!
+    void n12_editorConfigOrderIndependentTabWidth()
+    {
+        QTemporaryDir d1, d2;
+        auto writeF = [](const QString &p, const QByteArray &b) {
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(b);
+        };
+        writeF(d1.path() + "/.editorconfig", "root = true\n[*]\nindent_style = tab\nindent_size = tab\ntab_width = 8\n");
+        writeF(d1.path() + "/a.c", "int x;\n");
+
+        writeF(d2.path() + "/.editorconfig", "root = true\n[*]\nindent_style = tab\ntab_width = 8\nindent_size = tab\n");
+        writeF(d2.path() + "/a.c", "int x;\n");
+
+        IndentStyle s1, s2;
+        QVERIFY(LanguageDetector::parseEditorConfigForFile(d1.path() + "/a.c", s1));
+        QVERIFY(LanguageDetector::parseEditorConfigForFile(d2.path() + "/a.c", s2));
+        QVERIFY(s1.useTabs && s2.useTabs);
+        QCOMPARE(s1.tabWidth, 8);
+        QCOMPARE(s2.tabWidth, 8);
+    }
+
+    // N13: Rust char literal Unicode ('è', '€', '\u{00E8}') deve essere stile String, lifetime 'a stile Attribute!
+    void n13_rustUnicodeCharLiteralVsLifetime()
+    {
+        LatexEditor ed;
+        ed.resize(600, 200);
+        ed.setLanguage(QStringLiteral("rust"));
+        const QString code = QString::fromUtf8("fn f<'a>(s: &'a str) { let c = 'è'; let e = '€'; let u = '\\u{00E8}'; }\n");
+        ed.setText(code);
+        const QByteArray raw = code.toUtf8();
+        ed.SendScintilla(QsciScintillaBase::SCI_COLOURISE, 0, raw.size());
+
+        const int posLifetime = raw.indexOf("'a");
+        const int posEgrave = raw.indexOf("'è'");
+        const int posEuro = raw.indexOf("'€'");
+        const int posUnicodeEsc = raw.indexOf("'\\u{00E8}'");
+        QVERIFY(posLifetime >= 0 && posEgrave >= 0 && posEuro >= 0 && posUnicodeEsc >= 0);
+
+        auto styleAt = [&](int bytePos) {
+            return int(ed.SendScintilla(QsciScintillaBase::SCI_GETSTYLEAT, bytePos));
+        };
+        QCOMPARE(styleAt(posLifetime), int(GenericCodeLexer::Attribute));
+        QCOMPARE(styleAt(posEgrave), int(GenericCodeLexer::String));
+        QCOMPARE(styleAt(posEgrave + 3), int(GenericCodeLexer::String)); // apostrofo di chiusura dopo 2 byte di 'è'
+        QCOMPARE(styleAt(posEuro), int(GenericCodeLexer::String));
+        QCOMPARE(styleAt(posUnicodeEsc), int(GenericCodeLexer::String));
+    }
+
+    // N6: Il worker di rilevamento usa un'istantanea immutabile O(1) dei profili mentre la GUI ricarica i profili!
+    void n6_concurrentProfileSnapshotRaceFree()
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<int> detections{0};
+        QVector<QFuture<void>> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.push_back(QtConcurrent::run([&] {
+                while (!stop.load(std::memory_order_relaxed)) {
+                    const auto snap = LanguageRegistry::instance().snapshotProfiles();
+                    if (snap) {
+                        const QString id = LanguageDetector::detectForFile(
+                            QStringLiteral("/tmp/test.rs"), QByteArray("fn main() {}\n"), {}, *snap);
+                        if (id == QLatin1String("rust"))
+                            detections.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }));
+        }
+        for (int i = 0; i < 40; ++i)
+            LanguageRegistry::instance().reloadUserProfiles();
+        stop.store(true, std::memory_order_relaxed);
+        for (auto &f : workers)
+            f.waitForFinished();
+        QVERIFY(detections.load() > 0);
     }
 };
 

@@ -54,8 +54,8 @@ NewlineEdit computeNewline(const QString &currentLine,
                            const LanguageProfile &profile,
                            const IndentStyle &style);
 
-// Calcola il rientro automatico alla digitazione di }, ), ], else/elif/except/fi/done/end, \end{}, </tag>.
-// prevLines contiene le righe precedenti del documento per allineare la chiusura al blocco di apertura corrispondente.
+// Calcola il rientro automatico alla digitazione di }, ), ], \end{}, </tag>, o di un delimitatore
+// (spazio, ':', ';', '(', ')', '#') che conferma una parola chiave completa di rientro (N11 / c4.sh).
 DedentEdit computeElectricDedent(const QString &currentLine,
                                  int cursorCol,
                                  const QString &nextLine,
@@ -64,6 +64,12 @@ DedentEdit computeElectricDedent(const QString &currentLine,
                                  const IndentStyle &style,
                                  bool balancedBraceAhead = false,
                                  const QStringList &prevLines = {});
+
+// Allinea una parola chiave completa di rientro (es. "fi", "done", "end", "else") alla pressione di Invio (N11).
+DedentEdit computeNewlineKeywordDedent(const QString &currentLine,
+                                       const QStringList &prevLines,
+                                       const LanguageProfile &profile,
+                                       const IndentStyle &style);
 
 // Calcola chiusura automatica parentesi/virgolette, scavalcamento chiusura già presente e avvolgimento selezione.
 AutoCloseEdit computeAutoClose(const QString &currentLine,

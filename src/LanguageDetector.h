@@ -30,6 +30,11 @@ namespace LanguageDetector {
 QString detectForFile(const QString &filePath,
                       const QByteArray &content = {},
                       const QString &projectDir = {});
+// Overload thread-safe su istantanea immutabile dei profili (N6).
+QString detectForFile(const QString &filePath,
+                      const QByteArray &content,
+                      const QString &projectDir,
+                      const QVector<LanguageProfile> &profiles);
 
 // Estrae il linguaggio dalla riga shebang (#!...) se presente.
 QString detectFromShebang(const QByteArray &content);

@@ -2,10 +2,13 @@
 
 #include <QHash>
 #include <QJsonObject>
+#include <QMutex>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QVector>
+
+#include <memory>
 
 struct RunStepSpec {
     QString program;
@@ -76,6 +79,9 @@ public:
     static LanguageRegistry &instance();
 
     const QVector<LanguageProfile> &profiles() const { return m_profiles; }
+    // Istantanea immutabile O(1) thread-safe per i worker di lettura/rilevamento asincrono (N6).
+    std::shared_ptr<const QVector<LanguageProfile>> snapshotProfiles() const;
+    static const LanguageProfile *findInSnapshot(const QVector<LanguageProfile> &profiles, const QString &id);
     const LanguageProfile *findById(const QString &id) const;
     const LanguageProfile *detectForFile(const QString &filePath) const;
 
@@ -109,8 +115,10 @@ private:
     void initBuiltins();
     void loadJsonDir(const QString &dirPath);
 
+    mutable QMutex m_profilesMutex;
     QVector<LanguageProfile> m_builtins;
     QVector<LanguageProfile> m_profiles;
+    std::shared_ptr<const QVector<LanguageProfile>> m_profilesSnapshot;
     QStringList m_recent;
     mutable QHash<QString, QString> m_exeCache;
 };

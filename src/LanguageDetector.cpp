@@ -12,15 +12,14 @@ namespace LanguageDetector {
 
 namespace {
 
-QString resolveAlias(const QString &rawName)
+QString resolveAlias(const QString &rawName, const QVector<LanguageProfile> &profiles)
 {
     const QString key = rawName.trimmed().toLower();
     if (key.isEmpty())
         return {};
-    const auto &reg = LanguageRegistry::instance();
-    if (const LanguageProfile *p = reg.findById(key))
+    if (const LanguageProfile *p = LanguageRegistry::findInSnapshot(profiles, key))
         return p->id;
-    for (const LanguageProfile &p : reg.profiles()) {
+    for (const LanguageProfile &p : profiles) {
         if (p.aliases.contains(key))
             return p.id;
         if (p.label.toLower() == key)
@@ -66,20 +65,19 @@ bool matchSimpleGlob(const QString &pattern, const QString &text, Qt::CaseSensit
     return re.match(text).hasMatch();
 }
 
-QString matchFilenamePatterns(const QString &fileName)
+QString matchFilenamePatterns(const QString &fileName, const QVector<LanguageProfile> &profiles)
 {
     if (fileName.isEmpty())
         return {};
-    const auto &reg = LanguageRegistry::instance();
     // 1) Corrispondenza esatta prioritaria (es. Makefile, CMakeLists.txt, Dockerfile, .bashrc)
-    for (const LanguageProfile &p : reg.profiles()) {
+    for (const LanguageProfile &p : profiles) {
         for (const QString &pat : p.filenamePatterns) {
             if (!pat.contains('*') && !pat.contains('?') && pat == fileName)
                 return p.id;
         }
     }
     // 2) Pattern glob (es. Dockerfile.*, *.mk)
-    for (const LanguageProfile &p : reg.profiles()) {
+    for (const LanguageProfile &p : profiles) {
         for (const QString &pat : p.filenamePatterns) {
             if ((pat.contains('*') || pat.contains('?')) && matchSimpleGlob(pat, fileName))
                 return p.id;
@@ -126,9 +124,7 @@ bool dirHasCppFiles(const QString &dirPath)
     return false;
 }
 
-} // namespace
-
-QString detectFromShebang(const QByteArray &content)
+QString detectFromShebangInSnapshot(const QByteArray &content, const QVector<LanguageProfile> &profiles)
 {
     if (!content.startsWith("#!"))
         return {};
@@ -163,18 +159,17 @@ QString detectFromShebang(const QByteArray &content)
     const QRegularExpressionMatch vm = verRe.match(base);
     const QString stripped = vm.hasMatch() ? vm.captured(1) : base;
 
-    const auto &reg = LanguageRegistry::instance();
-    for (const LanguageProfile &p : reg.profiles()) {
+    for (const LanguageProfile &p : profiles) {
         for (const QString &sb : p.shebangNames) {
             const QString sbl = sb.toLower();
             if (sbl == base || sbl == stripped)
                 return p.id;
         }
     }
-    return resolveAlias(stripped);
+    return resolveAlias(stripped, profiles);
 }
 
-QString detectFromModeline(const QByteArray &content)
+QString detectFromModelineInSnapshot(const QByteArray &content, const QVector<LanguageProfile> &profiles)
 {
     if (content.isEmpty())
         return {};
@@ -198,18 +193,32 @@ QString detectFromModeline(const QByteArray &content)
         const QString line = QString::fromUtf8(raw);
         auto m = vimRe.match(line);
         if (m.hasMatch()) {
-            const QString resolved = resolveAlias(m.captured(1));
+            const QString resolved = resolveAlias(m.captured(1), profiles);
             if (!resolved.isEmpty())
                 return resolved;
         }
         auto em = emacsModeRe.match(line);
         if (em.hasMatch()) {
-            const QString resolved = resolveAlias(em.captured(1));
+            const QString resolved = resolveAlias(em.captured(1), profiles);
             if (!resolved.isEmpty())
                 return resolved;
         }
     }
     return {};
+}
+
+} // namespace
+
+QString detectFromShebang(const QByteArray &content)
+{
+    const auto snap = LanguageRegistry::instance().snapshotProfiles();
+    return snap ? detectFromShebangInSnapshot(content, *snap) : QString();
+}
+
+QString detectFromModeline(const QByteArray &content)
+{
+    const auto snap = LanguageRegistry::instance().snapshotProfiles();
+    return snap ? detectFromModelineInSnapshot(content, *snap) : QString();
 }
 
 bool isCppHeaderContext(const QString &filePath, const QByteArray &content, const QString &projectDir)
@@ -238,16 +247,25 @@ bool isCppHeaderContext(const QString &filePath, const QByteArray &content, cons
 
 QString detectForFile(const QString &filePath, const QByteArray &content, const QString &projectDir)
 {
+    const auto snap = LanguageRegistry::instance().snapshotProfiles();
+    return snap ? detectForFile(filePath, content, projectDir, *snap) : QStringLiteral("text");
+}
+
+QString detectForFile(const QString &filePath,
+                      const QByteArray &content,
+                      const QString &projectDir,
+                      const QVector<LanguageProfile> &profiles)
+{
     const QFileInfo fi(filePath);
     const QString fileName = fi.fileName();
 
     // 1. Nome file esatto o pattern (Makefile, Dockerfile, CMakeLists.txt, .bashrc, ...)
-    const QString byName = matchFilenamePatterns(fileName);
+    const QString byName = matchFilenamePatterns(fileName, profiles);
     if (!byName.isEmpty())
         return byName;
 
     // 2. Modeline (Vim / Emacs) ha priorità esplicita
-    const QString byModeline = detectFromModeline(content);
+    const QString byModeline = detectFromModelineInSnapshot(content, profiles);
     if (!byModeline.isEmpty())
         return byModeline;
 
@@ -262,12 +280,11 @@ QString detectForFile(const QString &filePath, const QByteArray &content, const 
         }
         // Controllo case-sensitive prima (es. .R / .S) poi case-insensitive
         const QString exactExt = '.' + suffix;
-        const auto &reg = LanguageRegistry::instance();
-        for (const LanguageProfile &p : reg.profiles()) {
+        for (const LanguageProfile &p : profiles) {
             if (p.extensions.contains(exactExt))
                 return p.id;
         }
-        for (const LanguageProfile &p : reg.profiles()) {
+        for (const LanguageProfile &p : profiles) {
             for (const QString &e : p.extensions) {
                 if (e.compare(dotExt, Qt::CaseInsensitive) == 0)
                     return p.id;
@@ -276,7 +293,7 @@ QString detectForFile(const QString &filePath, const QByteArray &content, const 
     }
 
     // 4. Shebang (#!) — fondamentale per script senza estensione!
-    const QString byShebang = detectFromShebang(content);
+    const QString byShebang = detectFromShebangInSnapshot(content, profiles);
     if (!byShebang.isEmpty())
         return byShebang;
 
@@ -380,6 +397,7 @@ bool parseEditorConfigForFile(const QString &filePath, IndentStyle &out)
 
     bool hasStyle = false;
     bool hasSize = false;
+    bool indentSizeIsTab = false;
     bool useTabs = out.useTabs;
     int indentSize = out.tabWidth;
     int tabWidth = -1;
@@ -422,13 +440,15 @@ bool parseEditorConfigForFile(const QString &filePath, IndentStyle &out)
                 }
             } else if (k == QLatin1String("indent_size")) {
                 if (v == QLatin1String("tab")) {
+                    // N12: mantieni 'tab' simbolico finché non sono state lette tutte le proprietà (tab_width incluso)!
                     hasSize = true;
-                    indentSize = (tabWidth > 0) ? tabWidth : out.tabWidth;
+                    indentSizeIsTab = true;
                 } else {
                     bool ok = false;
                     const int n = v.toInt(&ok);
                     if (ok && n >= 1 && n <= 16) {
                         indentSize = n;
+                        indentSizeIsTab = false;
                         hasSize = true;
                     }
                 }
@@ -444,7 +464,12 @@ bool parseEditorConfigForFile(const QString &filePath, IndentStyle &out)
     if (!hasStyle && !hasSize && tabWidth < 0)
         return false;
     out.useTabs = useTabs;
-    out.tabWidth = hasSize ? indentSize : (tabWidth > 0 ? tabWidth : out.tabWidth);
+    if (indentSizeIsTab)
+        out.tabWidth = (tabWidth > 0) ? tabWidth : out.tabWidth;
+    else if (hasSize)
+        out.tabWidth = indentSize;
+    else if (tabWidth > 0)
+        out.tabWidth = tabWidth;
     out.fromEditorConfig = true;
     return true;
 }

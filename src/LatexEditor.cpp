@@ -594,11 +594,31 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
         beginUndoAction();
         if (hasSelectedText())
             removeSelectedText();
-        const int pos = cursorPosition();
+        int pos = cursorPosition();
         const int line0 = int(sci(SCI_LINEFROMPOSITION, pos));
         const int lineStart = int(sci(SCI_POSITIONFROMLINE, line0));
-        const QString lineStr = readLineClean(line0);
-        const int charCol = range(lineStart, pos).size();
+        QString lineStr = readLineClean(line0);
+        int charCol = range(lineStart, pos).size();
+
+        // N11 (c4.sh): se la riga corrente è una parola chiave di rientro completa (es. "fi", "done", "end", "else"),
+        // allineala al blocco di apertura prima di calcolare il ritorno a capo (tutto in 1 solo annullamento).
+        if (!prof->indent.decreaseOnKeywords.isEmpty()) {
+            QStringList prevLines;
+            const int prevStart = qMax(0, line0 - 200);
+            prevLines.reserve(line0 - prevStart);
+            for (int ln = prevStart; ln < line0; ++ln)
+                prevLines.push_back(readLineClean(ln));
+            const AutoIndent::DedentEdit kd =
+                AutoIndent::computeNewlineKeywordDedent(lineStr, prevLines, *prof, m_indentStyle);
+            if (kd.kind == AutoIndent::DedentEdit::ReplaceLinePrefix) {
+                const int oldPrefixBytes = lineStr.left(kd.replaceEndCol).toUtf8().size();
+                replaceRange(lineStart, lineStart + oldPrefixBytes, kd.replacement);
+                const int deltaBytes = kd.replacement.toUtf8().size() - oldPrefixBytes;
+                pos = qMax(lineStart, pos + deltaBytes);
+                lineStr = readLineClean(line0);
+                charCol = range(lineStart, pos).size();
+            }
+        }
 
         const AutoIndent::NewlineEdit ne = AutoIndent::computeNewline(lineStr, charCol, *prof, m_indentStyle);
         const int rightConsumeBytes =

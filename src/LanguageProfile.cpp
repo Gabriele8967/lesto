@@ -1295,11 +1295,29 @@ void LanguageRegistry::loadJsonDir(const QString &dirPath)
 
 void LanguageRegistry::reloadUserProfiles(const QString &extraDir)
 {
-    m_profiles = m_builtins;
-    loadJsonDir(userProfilesDir());
-    if (!extraDir.isEmpty())
-        loadJsonDir(extraDir);
+    {
+        QMutexLocker lk(&m_profilesMutex);
+        m_profiles = m_builtins;
+        loadJsonDir(userProfilesDir());
+        if (!extraDir.isEmpty())
+            loadJsonDir(extraDir);
+        m_profilesSnapshot = std::make_shared<const QVector<LanguageProfile>>(m_profiles);
+    }
     emit profilesChanged();
+}
+
+std::shared_ptr<const QVector<LanguageProfile>> LanguageRegistry::snapshotProfiles() const
+{
+    QMutexLocker lk(&m_profilesMutex);
+    return m_profilesSnapshot;
+}
+
+const LanguageProfile *LanguageRegistry::findInSnapshot(const QVector<LanguageProfile> &profiles, const QString &id)
+{
+    for (const LanguageProfile &p : profiles)
+        if (p.id == id)
+            return &p;
+    return nullptr;
 }
 
 const LanguageProfile *LanguageRegistry::findById(const QString &id) const

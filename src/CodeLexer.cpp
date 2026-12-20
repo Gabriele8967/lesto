@@ -511,14 +511,54 @@ void GenericCodeLexer::styleText(int start, int end)
                 continue;
             }
 
-            // Rust char 'a' vs lifetime 'a
+            // Rust char 'a' / 'è' / '\u{00E8}' vs lifetime 'a (N13: consuma uno scalare UTF-8 completo o escape Rust)
             if (m_isRust && c == '\'') {
                 int j = i + 1;
-                if (j < len && data.at(j) == '\\')
-                    j += 2;
-                else if (j < len)
+                bool validCharBody = false;
+                if (j < len && data.at(j) == '\\') {
                     ++j;
-                if (j < len && data.at(j) == '\'') {
+                    if (j < len && data.at(j) != '\n') {
+                        const char esc = data.at(j);
+                        if (esc == 'x' && j + 2 < len) {
+                            j += 3;
+                            validCharBody = true;
+                        } else if (esc == 'u' && j + 1 < len && data.at(j + 1) == '{') {
+                            int k = j + 2;
+                            while (k < len && k - j <= 10 && data.at(k) != '}' && data.at(k) != '\n')
+                                ++k;
+                            if (k < len && data.at(k) == '}') {
+                                j = k + 1;
+                                validCharBody = true;
+                            }
+                        } else {
+                            ++j;
+                            validCharBody = true;
+                        }
+                    }
+                } else if (j < len && data.at(j) != '\'' && data.at(j) != '\n') {
+                    const unsigned char lead = static_cast<unsigned char>(data.at(j));
+                    int seqLen = 1;
+                    if ((lead & 0xE0) == 0xC0)
+                        seqLen = 2;
+                    else if ((lead & 0xF0) == 0xE0)
+                        seqLen = 3;
+                    else if ((lead & 0xF8) == 0xF0)
+                        seqLen = 4;
+                    if (j + seqLen <= len) {
+                        bool okUtf8 = true;
+                        for (int k = 1; k < seqLen; ++k) {
+                            if ((static_cast<unsigned char>(data.at(j + k)) & 0xC0) != 0x80) {
+                                okUtf8 = false;
+                                break;
+                            }
+                        }
+                        if (okUtf8) {
+                            j += seqLen;
+                            validCharBody = true;
+                        }
+                    }
+                }
+                if (validCharBody && j < len && data.at(j) == '\'') {
                     ++j;
                     setStyling(j - i, String);
                     i = j;

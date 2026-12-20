@@ -508,36 +508,71 @@ DedentEdit computeElectricDedent(const QString &currentLine,
     }
 
     // 4. Parole chiave di rientro (else, elif, except, finally, fi, done, esac, end, elsif, when, rescue, ensure, endif...)
-    // Allinea sempre al blocco di apertura corrispondente (mai "un livello in meno" cieco!)
-    if (!profile.indent.decreaseOnKeywords.isEmpty() && after.trimmed().isEmpty()) {
-        QString matchedKw;
-        // Caso 4a: attivato da ':' o spazio (es. Python "else:", "elif ", "except ", "finally:")
-        if (typedChar == QLatin1String(":") || typedChar == QLatin1String(" ")) {
+    // N11 (c4.sh): dedenta SOLO quando un delimitatore di confine parola conferma la parola completa
+    // (mai a metà parola: "find ." o "done_x=1" NON devono mai saltare a colonna 0!).
+    if (!profile.indent.decreaseOnKeywords.isEmpty() && after.trimmed().isEmpty() && typedChar.size() == 1) {
+        const QChar tc = typedChar.at(0);
+        const bool isWordBoundaryDelim =
+            (tc == ' ' || tc == ':' || tc == ';' || tc == '(' || tc == ')' || tc == '#' || tc == '\t');
+        if (isWordBoundaryDelim) {
             const QString wordBefore = before.mid(baseIndent.size());
-            if (profile.indent.decreaseOnKeywords.contains(wordBefore) &&
-                profile.indent.increaseAfterChars.contains(QStringLiteral(":"))) {
-                matchedKw = wordBefore;
-            }
-        }
-        // Caso 4b: attivato sull'ultima lettera della parola chiave in linguaggi non-colons (shell, ruby, lua, cmake, makefile)
-        if (matchedKw.isEmpty() &&
-            !profile.indent.increaseAfterChars.contains(QStringLiteral(":")) &&
-            profile.indent.decreaseOnKeywords.contains(trimmedAfterIndent)) {
-            matchedKw = trimmedAfterIndent;
-        }
-        if (!matchedKw.isEmpty()) {
-            const auto matched = findMatchingOpenerIndent(prevLines, baseIndent, matchedKw, profile, style);
-            const QString targetIndent = matched.has_value() ? *matched : dedentOneLevel(baseIndent, style);
-            if (targetIndent != baseIndent) {
-                out.kind = DedentEdit::ReplaceLinePrefix;
-                out.replaceStartCol = 0;
-                out.replaceEndCol = cursorCol;
-                out.replacement = targetIndent + trimmedAfterIndent;
-                return out;
+            if (profile.indent.decreaseOnKeywords.contains(wordBefore)) {
+                const auto matched = findMatchingOpenerIndent(prevLines, baseIndent, wordBefore, profile, style);
+                const QString targetIndent = matched.has_value() ? *matched : dedentOneLevel(baseIndent, style);
+                if (targetIndent != baseIndent) {
+                    out.kind = DedentEdit::ReplaceLinePrefix;
+                    out.replaceStartCol = 0;
+                    out.replaceEndCol = cursorCol;
+                    out.replacement = targetIndent + trimmedAfterIndent;
+                    return out;
+                }
             }
         }
     }
 
+    return out;
+}
+
+DedentEdit computeNewlineKeywordDedent(const QString &currentLine,
+                                       const QStringList &prevLines,
+                                       const LanguageProfile &profile,
+                                       const IndentStyle &style)
+{
+    DedentEdit out;
+    if (profile.indent.decreaseOnKeywords.isEmpty())
+        return out;
+
+    const QString baseIndent = leadingWhitespace(currentLine);
+    const QString rest = currentLine.mid(baseIndent.size());
+    if (rest.isEmpty())
+        return out;
+
+    // Estrae il primo token identificatore a inizio riga (confine parola rigoroso: non '_' né alfanumerico dopo!)
+    int endWord = 0;
+    while (endWord < rest.size() && (rest.at(endWord).isLetterOrNumber() || rest.at(endWord) == '_'))
+        ++endWord;
+    if (endWord == 0)
+        return out;
+    const QString firstWord = rest.left(endWord);
+    if (!profile.indent.decreaseOnKeywords.contains(firstWord))
+        return out;
+
+    // Verifica che il token sia a parola completa (fine riga o delimitatore non identificatore)
+    if (endWord < rest.size()) {
+        const QChar next = rest.at(endWord);
+        if (next.isLetterOrNumber() || next == '_' || next == '-')
+            return out;
+    }
+
+    const auto matched = findMatchingOpenerIndent(prevLines, baseIndent, firstWord, profile, style);
+    const QString targetIndent = matched.has_value() ? *matched : dedentOneLevel(baseIndent, style);
+    if (targetIndent == baseIndent)
+        return out;
+
+    out.kind = DedentEdit::ReplaceLinePrefix;
+    out.replaceStartCol = 0;
+    out.replaceEndCol = baseIndent.size();
+    out.replacement = targetIndent;
     return out;
 }
 

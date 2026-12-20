@@ -724,15 +724,22 @@ void DocumentController::startAsyncRead(DocumentId id,
         emit documentReady(id, targetLine, targetCol);
     });
 
-    watcher->setFuture(QtConcurrent::run(&m_ioPool, [expectedPath, projectDirForDetect, hintEnc]() -> AsyncReadOut {
+    // N6: cattura un'istantanea immutabile O(1) dei profili nel thread grafico prima di lanciare il worker!
+    const auto profilesSnapshot = LanguageRegistry::instance().snapshotProfiles();
+
+    watcher->setFuture(QtConcurrent::run(&m_ioPool, [expectedPath, projectDirForDetect, hintEnc, profilesSnapshot]() -> AsyncReadOut {
         AsyncReadOut out;
         out.readOk = DiskVersion::readFromFile(expectedPath, out.disk, &out.readError);
         if (!out.readOk)
             return out;
         out.decoded = decodeBytes(out.disk.rawBytes, hintEnc);
-        out.detectedLangId = LanguageDetector::detectForFile(expectedPath, out.disk.rawBytes, projectDirForDetect);
-        const LanguageProfile *p = LanguageRegistry::instance().findById(out.detectedLangId);
-        out.indentStyle = LanguageDetector::detectIndentStyle(expectedPath, out.disk.rawBytes, p);
+        if (profilesSnapshot) {
+            out.detectedLangId = LanguageDetector::detectForFile(expectedPath, out.disk.rawBytes, projectDirForDetect, *profilesSnapshot);
+            const LanguageProfile *p = LanguageRegistry::findInSnapshot(*profilesSnapshot, out.detectedLangId);
+            out.indentStyle = LanguageDetector::detectIndentStyle(expectedPath, out.disk.rawBytes, p);
+        } else {
+            out.detectedLangId = QStringLiteral("text");
+        }
         return out;
     }));
 }
