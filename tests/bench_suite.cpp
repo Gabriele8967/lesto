@@ -6,6 +6,7 @@
 #include "BottomPanel.h"
 #include "Clock.h"
 #include "FileExplorer.h"
+#include "FindReplaceBar.h"
 #include "GitClient.h"
 #include "LatexEditor.h"
 #include "LspClient.h"
@@ -20,7 +21,9 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QLineEdit>
 #include <QProcess>
+#include <QSignalSpy>
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QTemporaryDir>
@@ -509,6 +512,87 @@ int main(int argc, char **argv)
         snapshotTimes.push_back(Clock::nowMs() - t0);
     }
 
+    // -----------------------------------------------------------------
+    // 10. Nuove funzioni Incarico C:
+    //     - Apertura barra Trova (<= 50 ms p95)
+    //     - Primo risultato in un file da 10 MB (<= 100 ms p95)
+    //     - Digitazione con tutte le occorrenze evidenziate (<= 16 ms p95)
+    // -----------------------------------------------------------------
+    std::vector<double> findBarOpenTimes;
+    std::vector<double> find10MbFirstTimes;
+    std::vector<double> typingWithFindHighlightsTimes;
+    {
+        MainWindow win;
+        win.resize(1280, 800);
+        win.show();
+        (void)QTest::qWaitForWindowExposed(&win);
+        LatexEditor *ed = win.editor();
+
+        // 10a) Apertura barra Trova (include prima creazione lazy + 29 riaperture)
+        QStringList docLines;
+        for (int i = 0; i < 500; ++i)
+            docLines << QStringLiteral("int tok_%1 = tok + %2; // riga di prova tok").arg(i).arg(i * 3);
+        ed->setLanguage(QStringLiteral("cpp"));
+        ed->setText(docLines.join('\n'));
+        QCoreApplication::processEvents();
+
+        for (int i = 0; i < 30; ++i) {
+            if (FindReplaceBar *fb = win.findReplaceBar(); fb && fb->isVisible()) {
+                fb->closeBar();
+                QCoreApplication::processEvents();
+            }
+            const double t0 = Clock::nowMs();
+            win.openFindBar(false);
+            QCoreApplication::processEvents();
+            if (FindReplaceBar *fb = win.findReplaceBar())
+                fb->repaint();
+            findBarOpenTimes.push_back(Clock::nowMs() - t0);
+        }
+
+        // 10b) Digitazione con tutte le occorrenze evidenziate (500+ occorrenze nel file)
+        FindReplaceBar *bar = win.findReplaceBar();
+        bar->findInput()->setText(QStringLiteral("tok"));
+        spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() >= 500; }, 3000);
+        ed->setCursorPosition(0, 0);
+        ed->setFocus();
+        QCoreApplication::processEvents();
+        ed->resetLatencies();
+        for (int i = 0; i < 100; ++i) {
+            QTest::keyClick(ed, Qt::Key_A);
+            QCoreApplication::processEvents();
+            ed->viewport()->repaint();
+            QCoreApplication::processEvents();
+        }
+        typingWithFindHighlightsTimes = ed->keyLatencies();
+
+        // 10c) Primo risultato in un file di 10 MB (occorrenza in fondo al file = caso peggiore)
+        QByteArray chunk("linea di codice benchmark 0123456789 abcdefghijklmnopqrstuvwxyz lorem ipsum\n");
+        QByteArray big10mb;
+        big10mb.reserve(10 * 1024 * 1024 + 256);
+        while (big10mb.size() < 10 * 1024 * 1024)
+            big10mb.append(chunk);
+        big10mb.append("MARCATORE_FINALE_10MB_ALFA\nMARCATORE_FINALE_10MB_BETA\n");
+        bar->findInput()->clear();
+        QCoreApplication::processEvents();
+        ed->setLanguage(QStringLiteral("text"));
+        ed->setText(QString::fromUtf8(big10mb));
+        ed->setCursorPosition(0, 0);
+        QCoreApplication::processEvents();
+
+        QSignalSpy firstSpy(bar, &FindReplaceBar::firstMatchLocated);
+        for (int i = 0; i < 20; ++i) {
+            const QString q = (i % 2 == 0) ? QStringLiteral("MARCATORE_FINALE_10MB_ALFA")
+                                           : QStringLiteral("MARCATORE_FINALE_10MB_BETA");
+            ed->setCursorPosition(0, 0);
+            firstSpy.clear();
+            const double t0 = Clock::nowMs();
+            bar->findInput()->setText(q);
+            spinUntil([&] { return firstSpy.count() >= 1; }, 3000);
+            find10MbFirstTimes.push_back(Clock::nowMs() - t0);
+            spinUntil([&] { return !bar->isSearchRunning(); }, 3000);
+        }
+    }
+
     report << fmtRow(QStringLiteral("Digitazione durante build"), computeStats(keystrokeDuringBuild), 33)
            << fmtRow(QStringLiteral("Suggerimenti locali LaTeX"), computeStats(completionTimes), 50)
            << fmtRow(QStringLiteral("Cambio linguaggio (500 righe)"), computeStats(langSwitchTimes), 50)
@@ -518,13 +602,17 @@ int main(int argc, char **argv)
            << fmtRow(QStringLiteral("Avvio a caldo (finestra + primo carattere)"), computeStats(warmStartupTimes), 500)
            << fmtRow(QStringLiteral("Anteprima LaTeX breve (2 pagine)"), computeStats(preview2PagesTimes), 400)
            << ""
-           << "## Nuove funzioni (Incarico B)"
+           << "## Nuove funzioni (Incarico B e C)"
            << ""
            << "| Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |"
            << "|---|---:|---:|---:|---:|---:|---|"
            << fmtRow(QStringLiteral("Albero file 2.500 voci (pausa max GUI)"), computeStats(explorerMaxGapTimes), 33)
            << fmtRow(QStringLiteral("AutoIndent parola completa (Invio)"), computeStats(autoIndentNewlineTimes), 5)
            << fmtRow(QStringLiteral("Snapshot profili O(1) (N6)"), computeStats(snapshotTimes), 1)
+           << fmtRow(QStringLiteral("Apertura barra Trova"), computeStats(findBarOpenTimes), 50)
+           << fmtRow(QStringLiteral("Primo risultato file 10 MB"), computeStats(find10MbFirstTimes), 100)
+           << fmtRow(QStringLiteral("Digitazione con tutte le occorrenze evidenziate"),
+                     computeStats(typingWithFindHighlightsTimes), 16)
            << ""
            << QStringLiteral("- Dettaglio anteprima LaTeX (mediana / p95): pausa `%1 / %2 ms`, pdfLaTeX `%3 / %4 ms`.")
                   .arg(computeStats(previewDebounceOnly).median, 0, 'f', 1)
