@@ -1966,7 +1966,10 @@ private slots:
         for (int i = 0; i < 10; ++i)
             QTest::keyClicks(win.editor(), "x");
         QVERIFY(win.editor()->revision() >= 10);
-        QVERIFY(spinUntil([&] { return win.pdfView()->hasDocument() && win.preview()->state() == PreviewController::State::Idle; }, 15000));
+        QVERIFY(spinUntil([&] {
+            return win.pdfView()->hasDocument() && win.pdfView()->displayedRevision() >= 10 &&
+                   win.preview()->state() == PreviewController::State::Idle;
+        }, 15000));
         const quint64 revAfterA = win.pdfView()->displayedRevision();
         QVERIFY(revAfterA >= 10);
 

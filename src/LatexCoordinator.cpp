@@ -246,10 +246,13 @@ void LatexCoordinator::configureProjectForDoc(DocumentRecord *doc, bool interact
         }
     }
 
+    const bool allowed = doc->isBuiltinSample || !m_project || m_project->isScratch() || m_project->isTrusted();
     const bool targetChanged = (m_preview->projectDir() != projDir || m_preview->mainRelPath() != chosenMain);
     if (targetChanged)
         onTargetSwitched(projDir, chosenMain);
-    m_preview->setEnabled(true);
+    m_preview->setEnabled(allowed);
+    if (!allowed)
+        return;
     loadBibKeysForDoc(doc);
     const quint64 edRev = doc->editor->revision();
     if (targetChanged)

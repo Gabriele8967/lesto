@@ -810,9 +810,13 @@ void MainWindow::activateReadyDocument(DocumentRecord *d, bool interactiveAmbigu
     if (d->loadState != LoadState::Ready || !d->editor)
         return;
     if (d->editor->isLatex()) {
-        if (d->filePath.isEmpty() || isProjectTrusted() || d->isBuiltinSample || m_project->isScratch())
+        const bool allowed = d->filePath.isEmpty() || isProjectTrusted() || d->isBuiltinSample || m_project->isScratch();
+        m_latex->preview()->setEnabled(allowed);
+        if (allowed)
             m_latex->configureProjectForDoc(d, interactiveAmbiguity);
     } else {
+        if (!isProjectTrusted() && !m_project->isScratch())
+            m_latex->preview()->setEnabled(false);
         m_runCoord->ensureLspForDoc(d);
     }
 }
@@ -1146,17 +1150,19 @@ void MainWindow::setTrusted(bool trusted)
     if (trusted && !m_project->isScratch())
         m_project->grantTrust(true);
     const bool isTrusted = isProjectTrusted();
-    const bool sampleOrScratch =
-        activeTab() && (activeTab()->isBuiltinSample || activeTab()->filePath.isEmpty() || m_project->isScratch());
-    m_latex->preview()->setEnabled(isTrusted || sampleOrScratch);
-    m_banners->setTrustBannerVisible(!m_project->isScratch() && !isTrusted && !sampleOrScratch);
+    const DocumentRecord *cur = activeTab();
+    const bool sampleOrScratchLatex =
+        cur && cur->editor && cur->editor->isLatex() &&
+        (cur->isBuiltinSample || cur->filePath.isEmpty() || m_project->isScratch());
+    m_latex->preview()->setEnabled(isTrusted || sampleOrScratchLatex);
+    m_banners->setTrustBannerVisible(!m_project->isScratch() && !isTrusted && !(cur && cur->isBuiltinSample));
     if (isTrusted && !m_project->isScratch()) {
         const QString dir = m_project->canonicalRoot();
         m_sidebar->gitPanel()->setProjectContext(m_project->id(), dir, true);
         LanguageRegistry::instance().reloadUserProfiles(dir + QStringLiteral("/.lesto/languages"));
         m_runCoord->refreshCMakeTargetsAsync();
         if (DocumentRecord *d = activeTab(); d && d->loadState == LoadState::Ready && d->editor && d->editor->isLatex())
-            m_latex->preview()->requestDraftNow();
+            m_latex->configureProjectForDoc(d, false);
     }
     refreshStatus();
 }
