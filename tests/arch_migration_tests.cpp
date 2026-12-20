@@ -1,17 +1,22 @@
 // Suite di regressione per i 25 problemi di revisione-codex.md e il piano docs/ARCHITETTURA.md.
 // Ogni passo aggiunge prima test che falliscono, poi la correzione architetturale.
 
+#include "BottomPanel.h"
 #include "FileExplorer.h"
 #include "GitClient.h"
 #include "GitPanel.h"
+#include "LanguageSelector.h"
 #include "LatexEditor.h"
 #include "LspClient.h"
 #include "MainWindow.h"
 #include "PdfView.h"
 #include "PreviewController.h"
 #include "PtyProcess.h"
+#include "QuickOpenDialog.h"
 #include "RunController.h"
+#include "SearchPanel.h"
 #include "SessionManager.h"
+#include "TerminalWidget.h"
 
 #include <QApplication>
 #include <QDir>
@@ -1018,6 +1023,121 @@ private slots:
         QVERIFY2(spinUntil([&] { return explorer.tree()->topLevelItemCount() == 2500; }, 5000),
                  qPrintable(QStringLiteral("Popolamento asincrono incompleto: %1/2500")
                                 .arg(explorer.tree()->topLevelItemCount())));
+    }
+
+    // d1.sh: Ctrl+L e tutte le scorciatoie di Lesto devono funzionare da ogni contesto
+    // (foglio vuoto, file, LaTeX, terminale, albero, ricerca, con e senza progetto) senza conflitti QScintilla!
+    void d1_shortcutsWorkAcrossAllContextsWithoutScintillaConflicts()
+    {
+        MainWindow win;
+        win.resize(1280, 800);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+        auto sendShortcut = [&](QWidget *target, Qt::Key key, Qt::KeyboardModifiers mods) {
+            target->setFocus();
+            QCoreApplication::processEvents();
+            QTest::keyClick(target, key, mods);
+            QCoreApplication::processEvents();
+        };
+
+        // 1) Foglio senza nome (senza progetto): Ctrl+L NON deve tagliare la riga e DEVE aprire il selettore linguaggi!
+        LatexEditor *ed = win.editor();
+        QVERIFY(ed != nullptr);
+        ed->setFocus();
+        QTest::keyClicks(ed, "riga da non tagliare");
+        QCOMPARE(ed->text(), QStringLiteral("riga da non tagliare"));
+
+        sendShortcut(ed, Qt::Key_L, Qt::ControlModifier);
+        auto *langPopup = win.findChild<LanguageSelectorPopup *>();
+        QVERIFY2(langPopup && langPopup->isVisible(),
+                 "Ctrl+L su foglio senza nome non ha aperto il selettore linguaggi (conflitto QScintilla SCI_LINECUT)!");
+        QCOMPARE(ed->text(), QStringLiteral("riga da non tagliare"));
+        langPopup->hide();
+
+        // Verifica che anche Ctrl+Shift+L, Ctrl+D, Ctrl+T, Ctrl+U non distruggano testo
+        for (auto [k, m] : QVector<QPair<Qt::Key, Qt::KeyboardModifiers>>{
+                 {Qt::Key_L, Qt::ControlModifier | Qt::ShiftModifier},
+                 {Qt::Key_D, Qt::ControlModifier},
+                 {Qt::Key_T, Qt::ControlModifier},
+                 {Qt::Key_U, Qt::ControlModifier},
+                 {Qt::Key_U, Qt::ControlModifier | Qt::ShiftModifier},
+             }) {
+            sendShortcut(ed, k, m);
+            QCOMPARE(ed->text(), QStringLiteral("riga da non tagliare"));
+        }
+
+        // Ctrl+J apre e chiude il pannello inferiore dal foglio vuoto
+        QVERIFY(!win.bottomPanelVisible());
+        sendShortcut(ed, Qt::Key_J, Qt::ControlModifier);
+        QVERIFY2(win.bottomPanelVisible(), "Ctrl+J non ha aperto il pannello inferiore dal foglio vuoto!");
+
+        // Dal terminale focalizzato: Ctrl+L apre il selettore linguaggi, Ctrl+B apre la barra laterale, Ctrl+J chiude il pannello
+        win.bottomPanel()->shellTerminal()->focusTerminal();
+        QWidget *termFocus = QApplication::focusWidget();
+        QVERIFY(termFocus != nullptr);
+        sendShortcut(termFocus, Qt::Key_L, Qt::ControlModifier);
+        QVERIFY2(langPopup->isVisible(), "Ctrl+L dal terminale non ha aperto il selettore linguaggi!");
+        langPopup->hide();
+
+        sendShortcut(termFocus, Qt::Key_B, Qt::ControlModifier);
+        QVERIFY2(win.sidebarVisible(), "Ctrl+B dal terminale non ha aperto la barra laterale!");
+        sendShortcut(termFocus, Qt::Key_J, Qt::ControlModifier);
+        QVERIFY2(!win.bottomPanelVisible(), "Ctrl+J dal terminale non ha chiuso il pannello inferiore!");
+
+        // 2) Con progetto aperto: file Python, albero file, pannello ricerca, file LaTeX
+        QTemporaryDir proj;
+        const QString pyFile = proj.path() + "/app.py";
+        const QString texFile = proj.path() + "/doc.tex";
+        writeBytes(pyFile, "x = 1\n");
+        writeBytes(texFile, "\\documentclass{article}\n\\begin{document}\nCiao\n\\end{document}\n");
+
+        win.openFolder(proj.path(), true);
+        win.openFile(pyFile, true, false);
+        QVERIFY(spinUntil([&] { return win.editor()->text().contains("x = 1"); }, 3000));
+
+        // Dal file Python: Ctrl+/ commenta la riga, Ctrl+P apre QuickOpen, Ctrl+L apre selettore
+        sendShortcut(win.editor(), Qt::Key_Slash, Qt::ControlModifier);
+        QVERIFY2(win.editor()->text().startsWith("# "), qPrintable("Ctrl+/ non ha commentato la riga Python: " + win.editor()->text()));
+        sendShortcut(win.editor(), Qt::Key_Slash, Qt::ControlModifier);
+        QVERIFY2(win.editor()->text().startsWith("x = 1"), qPrintable("Ctrl+/ non ha scommentato: " + win.editor()->text()));
+
+        sendShortcut(win.editor(), Qt::Key_L, Qt::ControlModifier);
+        QVERIFY2(langPopup->isVisible(), "Ctrl+L da file Python non ha aperto il selettore linguaggi!");
+        langPopup->hide();
+
+        sendShortcut(win.editor(), Qt::Key_P, Qt::ControlModifier);
+        auto *qo = win.findChild<QuickOpenDialog *>();
+        QVERIFY2(qo && qo->isVisible(), "Ctrl+P da file Python non ha aperto QuickOpen!");
+        qo->hide();
+
+        // Dall'albero dei file: Ctrl+L e Ctrl+Shift+F
+        win.showSidebarView(MainWindow::SidebarView::Files);
+        sendShortcut(win.fileExplorer()->tree(), Qt::Key_L, Qt::ControlModifier);
+        QVERIFY2(langPopup->isVisible(), "Ctrl+L dall'albero file non ha aperto il selettore linguaggi!");
+        langPopup->hide();
+
+        sendShortcut(win.fileExplorer()->tree(), Qt::Key_F, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY(win.sidebarVisible());
+        QWidget *searchFocus = QApplication::focusWidget();
+        QVERIFY(searchFocus != nullptr);
+        sendShortcut(searchFocus, Qt::Key_L, Qt::ControlModifier);
+        QVERIFY2(langPopup->isVisible(), "Ctrl+L dal pannello ricerca non ha aperto il selettore linguaggi!");
+        langPopup->hide();
+
+        // Da file LaTeX: Ctrl+L, F6 e Ctrl+\ (senza corrompere il sorgente)
+        win.openFile(texFile, true, false);
+        QVERIFY(spinUntil([&] { return win.editor()->text().contains("\\documentclass"); }, 3000));
+        const QString texBefore = win.editor()->text();
+        sendShortcut(win.editor(), Qt::Key_L, Qt::ControlModifier);
+        QVERIFY2(langPopup->isVisible(), "Ctrl+L da file LaTeX non ha aperto il selettore linguaggi!");
+        QCOMPARE(win.editor()->text(), texBefore);
+        langPopup->hide();
+
+        sendShortcut(win.editor(), Qt::Key_F6, Qt::NoModifier);
+        QCOMPARE(win.viewMode(), MainWindow::ViewMode::SourceOnly);
+        sendShortcut(win.editor(), Qt::Key_Backslash, Qt::ControlModifier);
+        QCOMPARE(win.viewMode(), MainWindow::ViewMode::Split);
     }
 };
 

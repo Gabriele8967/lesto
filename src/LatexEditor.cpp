@@ -6,6 +6,9 @@
 #include "ThemeManager.h"
 #include "TimingLog.h"
 
+#include <Qsci/qscicommand.h>
+#include <Qsci/qscicommandset.h>
+
 #include <QFontDatabase>
 #include <QJsonObject>
 #include <QKeyEvent>
@@ -112,6 +115,60 @@ LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
     setAutoCompletionSource(QsciScintilla::AcsNone);
     setEolMode(QsciScintilla::EolUnix);
     setScrollWidthTracking(true);
+
+    // d1.sh: rimuove TUTTE le scorciatoie predefinite di QScintilla in conflitto con Lesto
+    // (es. Ctrl+L = LineCut, Ctrl+Shift+L = LineDelete, Ctrl+D, Ctrl+T, Ctrl+U, Ctrl+/, Ctrl+\,
+    // Ctrl+P, Ctrl+B, Ctrl+J, Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+W, Ctrl+Q, Ctrl+E, Ctrl+Tab, F5/F6).
+    if (QsciCommandSet *cmds = standardCommands()) {
+        static const QSet<int> blockedKeys{
+            QKeyCombination(Qt::ControlModifier, Qt::Key_L).toCombined(),
+            QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_L).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_D).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_T).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_U).toCombined(),
+            QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_U).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_Slash).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_Backslash).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_P).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_B).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_J).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_N).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_O).toCombined(),
+            QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_O).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_S).toCombined(),
+            QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_S).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_W).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_Q).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_E).toCombined(),
+            QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_E).toCombined(),
+            QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_F).toCombined(),
+            QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_G).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_Tab).toCombined(),
+            QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_Tab).toCombined(),
+            QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_Backtab).toCombined(),
+            int(Qt::Key_F5),
+            QKeyCombination(Qt::ShiftModifier, Qt::Key_F5).toCombined(),
+            int(Qt::Key_F6),
+        };
+        for (QsciCommand *cmd : cmds->commands()) {
+            if (!cmd)
+                continue;
+            const auto cid = cmd->command();
+            const bool destructiveScintillaDefault =
+                (cid == QsciCommand::LineCut || cid == QsciCommand::LineDelete ||
+                 cid == QsciCommand::LineTranspose || cid == QsciCommand::SelectionDuplicate ||
+                 cid == QsciCommand::SelectionLowerCase || cid == QsciCommand::SelectionUpperCase);
+            if (destructiveScintillaDefault || blockedKeys.contains(cmd->key()))
+                cmd->setKey(0);
+            if (destructiveScintillaDefault || blockedKeys.contains(cmd->alternateKey()))
+                cmd->setAlternateKey(0);
+        }
+    }
+    // Pulisce anche la tabella interna Scintilla per i tasti Ctrl+lettera/simbolo di Lesto
+    for (int ch : {'L', 'D', 'T', 'U', 'P', 'B', 'J', 'N', 'O', 'S', 'W', 'Q', 'E', '/', '\\'}) {
+        sci(SCI_CLEARCMDKEY, (SCMOD_CTRL << 16) | ch);
+        sci(SCI_CLEARCMDKEY, ((SCMOD_CTRL | SCMOD_SHIFT) << 16) | ch);
+    }
 
     m_autoCloseEnabled = QSettings().value(QStringLiteral("editor/autoClose"), true).toBool();
 
