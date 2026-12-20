@@ -5,6 +5,7 @@
 #include "ProjectMirror.h"
 #include "TimingLog.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDate>
 #include <QDir>
@@ -16,6 +17,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
+#include <QUuid>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
@@ -281,6 +283,9 @@ struct PreviewController::Active {
 
 PreviewController::PreviewController(QObject *parent) : QObject(parent)
 {
+    m_instanceId = QStringLiteral("pc-%1-%2")
+                       .arg(QCoreApplication::applicationPid())
+                       .arg(QUuid::createUuid().toString(QUuid::WithoutBraces).left(8));
     m_pool.setMaxThreadCount(1);
     m_debounce.setSingleShot(true);
     m_debounce.setTimerType(Qt::PreciseTimer);
@@ -300,6 +305,21 @@ PreviewController::~PreviewController()
         m_active->process->waitForFinished(1000);
     }
     m_pool.waitForDone();
+    // Ripulisce la workDir privata di questa istanza (mai quella di altre istanze vive)
+    if (!m_instanceId.isEmpty()) {
+        const QString instWork = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) +
+                                 QStringLiteral("/lesto/work/") + m_instanceId;
+        QDir(instWork).removeRecursively();
+    }
+}
+
+void PreviewController::setInstanceId(const QString &instanceId)
+{
+    if (instanceId.trimmed().isEmpty() || instanceId == m_instanceId)
+        return;
+    m_instanceId = instanceId.trimmed();
+    if (!m_projectDir.isEmpty() && !m_mainRel.isEmpty())
+        setProject(m_projectDir, m_mainRel);
 }
 
 PreviewController::PreambleSplit PreviewController::splitPreamble(const QByteArray &text)
@@ -508,8 +528,11 @@ void PreviewController::schedulePreambleFormatBuild(const QString &hash, const Q
                 flsFile, mirrorSrc, mainRel, hash, preTex, logFile, gzFmt, pdflatex, preShadowFp);
             bo.hardReject = flsRes.hardReject;
 
-            const QString tmpRaw = rawFmt + QStringLiteral(".tmp");
-            const QString tmpMan = manifestFile + QStringLiteral(".tmp");
+            const QString uniq = QStringLiteral(".%1.%2.tmp")
+                                     .arg(QCoreApplication::applicationPid())
+                                     .arg(QUuid::createUuid().toString(QUuid::WithoutBraces).left(8));
+            const QString tmpRaw = rawFmt + uniq;
+            const QString tmpMan = manifestFile + uniq;
             QFile::remove(tmpRaw);
             QFile::remove(tmpMan);
 
@@ -594,15 +617,51 @@ void PreviewController::schedulePreambleFormatBuild(const QString &hash, const Q
 
 void PreviewController::setProject(const QString &projectDir, const QString &mainRelPath)
 {
-    m_projectDir = QDir(projectDir).absolutePath();
+    if (projectDir.isEmpty() || mainRelPath.isEmpty()) {
+        ++m_targetGen;
+        m_debounce.stop();
+        abortActive();
+        m_pendingDraft.reset();
+        m_pendingFull.reset();
+        m_projectDir.clear();
+        m_mainRel.clear();
+        m_cacheDir.clear();
+        m_mirror.reset();
+        m_latestRev = 0;
+        m_lastQueuedRev = 0;
+        m_newestDelivered = 0;
+        emit stateChanged();
+        return;
+    }
+
+    const QString absProj = QDir(projectDir).absolutePath();
+    const QByteArray key = QCryptographicHash::hash(absProj.toUtf8(), QCryptographicHash::Sha1).toHex().left(16);
+    // #18: workDir isolata per istanza (`work/<instanceId>/<projHash>`)
+    const QString newCacheDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) +
+                                QStringLiteral("/lesto/work/") + m_instanceId + QLatin1Char('/') +
+                                QString::fromLatin1(key);
+    const bool targetChanged = (absProj != m_projectDir || mainRelPath != m_mainRel || newCacheDir != m_cacheDir);
+
+    m_projectDir = absProj;
     m_mainRel = mainRelPath;
-    m_failedPreambleHashes.clear();
-    m_buildingPreambleHashes.clear();
-    const QByteArray key = QCryptographicHash::hash(m_projectDir.toUtf8(), QCryptographicHash::Sha1).toHex().left(16);
-    m_cacheDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/lesto/projects/" +
-                 QString::fromLatin1(key);
+    m_cacheDir = newCacheDir;
     QDir().mkpath(m_cacheDir);
     m_mirror = std::make_shared<ProjectMirror>(m_projectDir, m_cacheDir + "/src");
+
+    if (targetChanged) {
+        // #19: cambio documento/target LaTeX -> nuova generazione e azzeramento revisioni del target precedente!
+        ++m_targetGen;
+        m_debounce.stop();
+        abortActive();
+        m_pendingDraft.reset();
+        m_pendingFull.reset();
+        m_failedPreambleHashes.clear();
+        m_buildingPreambleHashes.clear();
+        m_latestRev = 0;
+        m_lastQueuedRev = 0;
+        m_newestDelivered = 0;
+        emit stateChanged();
+    }
 }
 
 void PreviewController::setEnabled(bool on)
@@ -680,6 +739,9 @@ void PreviewController::onDebounce()
         return; // nessuna modifica dall'ultima richiesta
     Job job;
     job.kind = CompileResult::Draft;
+    job.targetGen = m_targetGen;
+    job.projectDir = m_projectDir;
+    job.mainRelPath = m_mainRel;
     job.rev = m_latestRev;
     if (m_overlaysProvider) {
         job.overlays = m_overlaysProvider();
@@ -705,6 +767,9 @@ void PreviewController::requestFull()
         return;
     Job job;
     job.kind = CompileResult::Full;
+    job.targetGen = m_targetGen;
+    job.projectDir = m_projectDir;
+    job.mainRelPath = m_mainRel;
     job.rev = m_latestRev;
     if (m_overlaysProvider) {
         job.overlays = m_overlaysProvider();
@@ -759,6 +824,10 @@ void PreviewController::startNext()
     }
     if (!next)
         return;
+    if (next->targetGen != 0 && next->targetGen != m_targetGen) {
+        startNext();
+        return;
+    }
 
     m_active = std::make_unique<Active>();
     Active &a = *m_active;
@@ -766,6 +835,9 @@ void PreviewController::startNext()
     a.serial = ++m_jobSerial;
     a.phase = Active::Sync;
     a.result.kind = a.job.kind;
+    a.result.targetGen = a.job.targetGen;
+    a.result.projectDir = a.job.projectDir;
+    a.result.mainRelPath = a.job.mainRelPath;
     a.result.rev = a.job.rev;
     a.result.editedAt = a.job.editedAt;
     a.result.requestedAt = a.job.requestedAt;
@@ -1127,6 +1199,11 @@ bool PreviewController::deliver(const CompileResult &r)
                   {"compile_ms", r.compileMs},
                   {"post_ms", r.postMs},
                   {"ready_ms", r.finishedAt - r.editedAt}};
+    if (r.targetGen != 0 && r.targetGen != m_targetGen) {
+        ++m_discarded;
+        TimingLog::instance().record("discarded_target", f);
+        return false;
+    }
     if (r.rev < m_newestDelivered) {
         ++m_discarded;
         f.insert("newest", qint64(m_newestDelivered));

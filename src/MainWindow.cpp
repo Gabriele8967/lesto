@@ -70,6 +70,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     m_project = new ProjectContext(this);
     m_docs = new DocumentController(m_instanceId, this);
     m_preview = new PreviewController(this);
+    m_preview->setInstanceId(m_instanceId);
     m_lsp = new LspManager(this);
     m_syncTex = new SyncTexRunner(this);
     buildUi();
@@ -1473,14 +1474,8 @@ void MainWindow::setActiveTabLanguage(const QString &langId)
     updateTopBar();
     updateLatexVisibilityForCurrentTab();
     if (t->editor->isLatex()) {
-        if (!t->filePath.isEmpty()) {
-            const QFileInfo fi(t->filePath);
-            m_preview->setProject(fi.absolutePath(), fi.fileName());
-        } else {
-            const QString scratchDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/lesto/scratch");
-            QDir().mkpath(scratchDir);
-            m_preview->setProject(scratchDir, t->draftId + QStringLiteral(".tex"));
-        }
+        // #20: preserva la risoluzione del documento principale (non trasforma un capitolo nel main!)
+        configureLatexProjectForTab(t, false);
         m_preview->notifyEdit(t->editor->revision());
         m_preview->requestDraftNow();
     }
@@ -1702,8 +1697,8 @@ DocumentController::SaveResult MainWindow::saveTabDirect(int index,
     updateTabTitle(visualIndexOfTab(t));
 
     if (t == activeTab() && t->editor->isLatex()) {
-        const QFileInfo fi(t->filePath);
-        m_preview->setProject(fi.absolutePath(), fi.fileName());
+        // #20: NON sovrascrive mai mainRelPath con il capitolo salvato — preserva il documento principale!
+        configureLatexProjectForTab(t, false);
         loadBibKeysForTab(t);
         m_preview->notifySaved();
     }
@@ -2805,7 +2800,7 @@ void MainWindow::onResult(const CompileResult &r)
     if (r.ok) {
         m_lastFailed = false;
         m_displayedPdfPath = r.pdfPath;
-        m_pdf->showRevision(r.pdfPath, r.rev, r.editedAt);
+        m_pdf->showRevision(r.pdfPath, r.rev, r.editedAt, r.targetGen);
         if (ed)
             ed->clearErrors();
         m_errorLine = 0;

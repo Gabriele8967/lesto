@@ -21,6 +21,9 @@ class ProjectMirror;
 struct CompileResult {
     enum Kind { Draft, Full };
     Kind kind = Draft;
+    quint64 targetGen = 0;
+    QString projectDir;
+    QString mainRelPath;
     quint64 rev = 0;
     bool ok = false;
     QString pdfPath;     // copia del PDF dedicata a questa revisione
@@ -55,10 +58,15 @@ public:
     explicit PreviewController(QObject *parent = nullptr);
     ~PreviewController() override;
 
+    // Identificatore dell'istanza Lesto: isola la workDir tra più finestre sullo stesso progetto (#18).
+    void setInstanceId(const QString &instanceId);
+    QString instanceId() const { return m_instanceId; }
+
     // Cartella del progetto e documento principale (relativo alla cartella).
     void setProject(const QString &projectDir, const QString &mainRelPath);
     QString projectDir() const { return m_projectDir; }
     QString mainRelPath() const { return m_mainRel; }
+    quint64 targetGen() const { return m_targetGen; }
     QString cacheDir() const { return m_cacheDir; }
     QString mirrorSrcDir() const { return m_cacheDir.isEmpty() ? QString() : m_cacheDir + QStringLiteral("/src"); }
 
@@ -118,6 +126,9 @@ signals:
 private:
     struct Job {
         CompileResult::Kind kind = CompileResult::Draft;
+        quint64 targetGen = 0;
+        QString projectDir;
+        QString mainRelPath;
         quint64 rev = 0;
         QByteArray text;
         QHash<QString, QByteArray> overlays;
@@ -140,6 +151,8 @@ private:
     QString manifestPath(const QString &hash) const;
     void schedulePreambleFormatBuild(const QString &hash, const QByteArray &preamble);
 
+    QString m_instanceId;
+    quint64 m_targetGen = 0;
     QString m_projectDir, m_mainRel, m_cacheDir;
     std::function<QByteArray()> m_source;
     std::function<QHash<QString, QByteArray>()> m_overlaysProvider;

@@ -92,13 +92,13 @@ Le voci vengono spuntate `[x]` solo dopo esecuzione e verifica reale.
 | 11 | Confronto esterno autorizza sovrascrittura di versione C mai mostrata | Chiuso | `4d7a298` | `arch_migration_tests::doc11_externalConflictRejectsStaleOverwrite` |
 | 12 | Autosalvataggio bozza rinviato indefinitamente durante digitazione continua | Chiuso (ctest; live in passo 7) | `4072615` | `arch_migration_tests::draft12_continuousTypingPersistsWithinMaxWait` |
 | 13 | Rinomina file modificato lascia bozza/sessione/LSP al vecchio percorso | Chiuso | `4072615` | `arch_migration_tests::draft13_renameUpdatesDraftMetadataAndSession` |
-| 14 | Commit pendente richiesto in A eseguito in B al cambio progetto | Chiuso | Passo 4 | `arch_migration_tests::git14_commitPendingCancelledOnRepoSwitch` |
-| 15 | «Pubblica» ignora `pushRemote`/`remote.pushDefault` rispetto al dialogo | Chiuso | Passo 4 | `arch_migration_tests::git15_publishUsesResolvedPushRemoteAndRef` |
-| 16 | Sottocartella di repo prepara file sbagliato (cwd != workTreeRoot) | Chiuso | Passo 4 | `arch_migration_tests::git16_subdirProjectStagesCorrectRepoRootPath` |
-| 17 | Spunta su singolo file con glob (`foo[1].c`) altera più voci nell'indice | Chiuso | Passo 4 | `arch_migration_tests::git17_literalPathspecsSingleFileOnly` |
-| 18 | Due istanze condividono la stessa `workDir` LaTeX | Aperto | — | — |
-| 19 | Revisioni di documenti LaTeX diversi si sopprimono a vicenda | Aperto | — | — |
-| 20 | Salvare un capitolo LaTeX lo trasforma nel documento principale | Aperto | — | — |
+| 14 | Commit pendente richiesto in A eseguito in B al cambio progetto | Chiuso | `926a938` | `arch_migration_tests::git14_commitPendingCancelledOnRepoSwitch` |
+| 15 | «Pubblica» ignora `pushRemote`/`remote.pushDefault` rispetto al dialogo | Chiuso | `926a938` | `arch_migration_tests::git15_publishUsesResolvedPushRemoteAndRef` |
+| 16 | Sottocartella di repo prepara file sbagliato (cwd != workTreeRoot) | Chiuso | `926a938` | `arch_migration_tests::git16_subdirProjectStagesCorrectRepoRootPath` |
+| 17 | Spunta su singolo file con glob (`foo[1].c`) altera più voci nell'indice | Chiuso | `926a938` | `arch_migration_tests::git17_literalPathspecsSingleFileOnly` |
+| 18 | Due istanze condividono la stessa `workDir` LaTeX | Chiuso | Passo 5 | `arch_migration_tests::latex18_twoInstancesIsolatedWorkdirs` |
+| 19 | Revisioni di documenti LaTeX diversi si sopprimono a vicenda | Chiuso | Passo 5 | `arch_migration_tests::latex19_switchToLowerRevDocDoesNotSuppressPreview` |
+| 20 | Salvare un capitolo LaTeX lo trasforma nel documento principale | Chiuso (ctest; live in passo 7) | Passo 5 | `arch_migration_tests::latex20_saveChapterPreservesMainDocument` |
 | 21 | Distruzione immediata PTY può bloccare la GUI in `waitpid` | Aperto | — | — |
 | 22 | Nome file iniziante con `-` interpretato come opzione (`latexmk`/`git clone`) | Chiuso | `2670008` | `arch_migration_tests::sec22_leadingDashLatexAndGitCloneSafe` |
 | 23 | Server LSP prolisso accumula stderr/stdout senza limite | Aperto | — | — |

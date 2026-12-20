@@ -6,6 +6,7 @@
 #include "GitPanel.h"
 #include "LatexEditor.h"
 #include "MainWindow.h"
+#include "PdfView.h"
 #include "PreviewController.h"
 #include "RunController.h"
 #include "SessionManager.h"
@@ -813,6 +814,108 @@ private slots:
         const QStringList staged = gc.lastStatus().stagedFiles();
         QVERIFY2(staged.size() == 1 && staged.first() == QLatin1String("foo[1].c"),
                  qPrintable("git add ha espanso il glob foo[1].c su altri file! Staged: " + staged.join(", ")));
+    }
+
+    // #18: Due istanze sullo stesso progetto LaTeX devono avere workDir distinte e isolate!
+    void latex18_twoInstancesIsolatedWorkdirs()
+    {
+        QTemporaryDir proj;
+        writeBytes(proj.path() + "/doc.tex",
+                   "\\documentclass{article}\n\\begin{document}\nBase\n\\end{document}\n");
+
+        PreviewController pc1, pc2;
+        pc1.setProject(proj.path(), QStringLiteral("doc.tex"));
+        pc2.setProject(proj.path(), QStringLiteral("doc.tex"));
+
+        QVERIFY2(pc1.cacheDir() != pc2.cacheDir(),
+                 qPrintable("Due istanze PreviewController condividono la stessa workDir: " + pc1.cacheDir()));
+        QVERIFY2(pc1.mirrorSrcDir() != pc2.mirrorSrcDir(),
+                 qPrintable("Due istanze condividono lo stesso mirrorSrcDir: " + pc1.mirrorSrcDir()));
+    }
+
+    // #19: Passare da un documento LaTeX A (rev 10) a un documento B (rev 1) NON deve sopprimere l'anteprima di B!
+    void latex19_switchToLowerRevDocDoesNotSuppressPreview()
+    {
+        QTemporaryDir proj;
+        const QString docA = proj.path() + "/a.tex";
+        const QString docB = proj.path() + "/b.tex";
+        writeBytes(docA, "\\documentclass{article}\n\\begin{document}\nDocumento A\n\\end{document}\n");
+        writeBytes(docB, "\\documentclass{article}\n\\begin{document}\nDocumento B\n\\end{document}\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), true);
+
+        // Apre docA e lo modifica più volte per portare la sua revisione > 5
+        win.openFile(docA, true, false);
+        QVERIFY(spinUntil([&] { return win.editor()->text().contains("Documento A"); }, 3000));
+        for (int i = 0; i < 6; ++i)
+            win.editor()->setText(QStringLiteral("\\documentclass{article}\n\\begin{document}\nDoc A %1\n\\end{document}\n").arg(i));
+        QVERIFY2(spinUntil([&] { return win.pdfView()->hasDocument() && win.pdfView()->displayedRevision() >= 5; }, 8000),
+                 qPrintable(QStringLiteral("hasDoc=%1 dispRev=%2 edRev=%3 ok=%4 resRev=%5 fail=%6 enabled=%7 main=%8")
+                                .arg(win.pdfView()->hasDocument())
+                                .arg(win.pdfView()->displayedRevision())
+                                .arg(win.editor()->revision())
+                                .arg(win.lastResult().ok)
+                                .arg(win.lastResult().rev)
+                                .arg(win.lastResult().failure)
+                                .arg(win.preview()->isEnabled())
+                                .arg(win.preview()->mainRelPath())));
+
+        // Ora apre docB (la cui revisione è ~1, molto minore di docA!)
+        const QString pdfBefore = win.lastResult().pdfPath;
+        win.openFile(docB, true, false);
+        QVERIFY(spinUntil([&] { return win.editor()->text().contains("Documento B"); }, 3000));
+
+        // L'anteprima di docB DEVE essere consegnata e mostrata in PdfView (non scartata perché revB < revA)!
+        QVERIFY2(spinUntil([&] {
+                     return win.lastResult().ok && win.lastResult().pdfPath != pdfBefore &&
+                            win.preview()->mainRelPath() == QLatin1String("b.tex") &&
+                            win.pdfView()->displayedRevision() == win.editor()->revision();
+                 }, 15000),
+                 "L'anteprima del documento B (revisione più bassa) è stata soppressa dalla revisione alta di A!");
+    }
+
+    // #20: Salvare un capitolo `cap2.tex` incluso da `relazione.tex` NON deve trasformare `cap2.tex` nel documento principale!
+    void latex20_saveChapterPreservesMainDocument()
+    {
+        QTemporaryDir proj;
+        const QString mainTex = proj.path() + "/relazione.tex";
+        const QString chapTex = proj.path() + "/cap2.tex";
+        writeBytes(mainTex,
+                   "\\documentclass{article}\n\\begin{document}\n\\input{cap2}\n\\end{document}\n");
+        writeBytes(chapTex, "Testo iniziale del capitolo.\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), true);
+        win.openFile(chapTex, true, false);
+        QVERIFY(spinUntil([&] { return win.editor()->text().contains("Testo iniziale"); }, 3000));
+        QCOMPARE(win.currentLatexMainRelPath(), QStringLiteral("relazione.tex"));
+
+        // Modifica e salva cap2.tex
+        win.editor()->setText("Testo iniziale del capitolo.\nAggiunta nel capitolo.\n");
+        QVERIFY(win.saveTab(win.activeTabIndex(), false));
+
+        // Il documento principale DEVE restare relazione.tex (NON cap2.tex!)
+        QCOMPARE(win.currentLatexMainRelPath(), QStringLiteral("relazione.tex"));
+
+        // Una compilazione completa (F5) deve riuscire compilando relazione.tex!
+        bool fullDone = false;
+        CompileResult fullRes;
+        QObject::connect(win.preview(), &PreviewController::resultReady, [&](const CompileResult &r) {
+            if (r.kind == CompileResult::Full) {
+                fullRes = r;
+                fullDone = true;
+            }
+        });
+        win.preview()->requestFull();
+        QVERIFY(spinUntil([&] { return fullDone; }, 15000));
+        QVERIFY2(fullRes.ok, qPrintable("F5 dopo salvataggio capitolo fallito: " + fullRes.failure + "\n" + fullRes.log));
     }
 };
 

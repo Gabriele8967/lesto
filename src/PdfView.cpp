@@ -126,17 +126,19 @@ void PdfView::setPlaceholder(const QString &text)
     viewport()->update();
 }
 
-void PdfView::showRevision(const QString &pdfPath, quint64 rev, double editedAt)
+void PdfView::showRevision(const QString &pdfPath, quint64 rev, double editedAt, quint64 targetGen)
 {
-    if (m_cur.id && rev < m_cur.rev)
+    // #19: confronta rev SOLO all'interno dello stesso targetGen (al cambio documento accetta rev più basse!)
+    if (m_cur.id && m_cur.targetGen == targetGen && rev < m_cur.rev)
         return;
-    if (m_next && rev < m_next->rev)
+    if (m_next && m_next->targetGen == targetGen && rev < m_next->rev)
         return;
     if (m_next) {
         QMetaObject::invokeMethod(m_worker, "close", Qt::QueuedConnection, Q_ARG(int, m_next->id));
     }
     Doc d;
     d.id = ++m_nextId;
+    d.targetGen = targetGen;
     d.rev = rev;
     d.editedAt = editedAt;
     d.requestedAt = Clock::nowMs();
@@ -235,6 +237,8 @@ void PdfView::maybeSwap()
     m_justSwapped = m_cur.rev;
     m_swapEditedAt = m_cur.editedAt;
     requestPages(m_cur, true);
+    if (m_next)
+        requestPages(*m_next, false);
     viewport()->update();
 }
 
@@ -438,6 +442,8 @@ void PdfView::setFitWidth()
     verticalScrollBar()->setValue(scrollYFor(m_cur, page, frac));
     m_programmaticScroll = false;
     requestPages(m_cur, true);
+    if (m_next)
+        requestPages(*m_next, false);
     viewport()->update();
 }
 
@@ -481,6 +487,8 @@ void PdfView::resizeEvent(QResizeEvent *e)
         m_programmaticScroll = false;
     }
     requestPages(m_cur, true);
+    if (m_next)
+        requestPages(*m_next, false);
 }
 
 void PdfView::scrollContentsBy(int dx, int dy)
@@ -490,6 +498,8 @@ void PdfView::scrollContentsBy(int dx, int dy)
         m_manualScrollTimer.start(2500);
     }
     requestPages(m_cur, true);
+    if (m_next)
+        requestPages(*m_next, false);
     viewport()->update();
 }
 

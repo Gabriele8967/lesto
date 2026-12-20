@@ -47,7 +47,7 @@ public:
     ~PdfView() override;
 
     // Carica il PDF di una revisione. editedAt: istante dell'ultimo tasto (per le misure).
-    void showRevision(const QString &pdfPath, quint64 rev, double editedAt);
+    void showRevision(const QString &pdfPath, quint64 rev, double editedAt, quint64 targetGen = 0);
 
     // Messaggio al centro quando non c'è ancora alcun PDF (per esempio il primo errore).
     void setPlaceholder(const QString &text);
@@ -98,6 +98,7 @@ protected:
 private:
     struct Doc {
         int id = 0;
+        quint64 targetGen = 0;
         quint64 rev = 0;
         double editedAt = 0;
         double requestedAt = 0;
