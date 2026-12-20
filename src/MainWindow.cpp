@@ -11,6 +11,7 @@
 #include "LatexCoordinator.h"
 #include "LatexEditor.h"
 #include "LspClient.h"
+#include "MarkdownPreviewPane.h"
 #include "NotificationBanners.h"
 #include "PdfDocumentTab.h"
 #include "PdfPreviewPane.h"
@@ -37,6 +38,7 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QResizeEvent>
+#include <QScrollBar>
 #include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
@@ -140,6 +142,8 @@ void MainWindow::wireCoordinators()
         if (rec->editor->isLatex()) {
             m_latex->notifyActiveSourceEdited(rec);
             m_pdfPane->setSyncStaleVisible(m_latex->isSyncTexMapStale());
+        } else if (rec->languageId == QLatin1String("markdown")) {
+            syncMarkdownPreviewForDoc(rec, false);
         } else {
             m_runCoord->scheduleLspDidChange();
         }
@@ -597,11 +601,11 @@ void MainWindow::buildMenus()
     connect(m_bottomPanelAction, &QAction::toggled, this, &MainWindow::setBottomPanelVisible);
 
     view->addSeparator();
-    view->addAction(tr("Diviso (editor + PDF)"), this, [this] { setViewMode(ViewMode::Split); })
+    view->addAction(tr("Diviso (editor + anteprima)"), this, [this] { setViewMode(ViewMode::Split); })
         ->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Backslash));
     view->addAction(tr("Solo sorgente"), this, [this] { setViewMode(ViewMode::SourceOnly); });
-    view->addAction(tr("Solo PDF"), this, [this] { setViewMode(ViewMode::PdfOnly); });
-    view->addAction(tr("Alterna sorgente / PDF"), this, &MainWindow::toggleSingleView)->setShortcut(Qt::Key_F6);
+    view->addAction(tr("Solo anteprima"), this, [this] { setViewMode(ViewMode::PdfOnly); });
+    view->addAction(tr("Alterna sorgente / anteprima"), this, &MainWindow::toggleSingleView)->setShortcut(Qt::Key_F6);
     view->addSeparator();
     m_invertPdfAction = view->addAction(tr("Inverti pagina PDF"));
     m_invertPdfAction->setCheckable(true);
@@ -624,6 +628,8 @@ void MainWindow::applyTheme()
     m_bottomPanel->applyTheme();
     if (m_findBar)
         m_findBar->applyTheme();
+    if (m_mdPane)
+        m_mdPane->applyTheme();
     for (DocumentId id : m_docs->allDocumentIds())
         if (DocumentRecord *d = m_docs->record(id); d && d->editor)
             d->editor->applyTheme();
@@ -849,10 +855,54 @@ void MainWindow::onCurrentTabChanged(int index)
     m_session->schedulePersist();
 }
 
+bool MainWindow::activeTabIsMarkdown() const
+{
+    const DocumentRecord *d = activeTab();
+    return d && d->kind == DocumentKind::Text && d->editor && d->languageId == QLatin1String("markdown");
+}
+
+MarkdownPreviewPane *MainWindow::ensureMarkdownPane()
+{
+    if (!m_mdPane) {
+        m_mdPane = new MarkdownPreviewPane;
+        m_mdPane->hide();
+        connect(m_mdPane, &MarkdownPreviewPane::localFileLinkClicked, this,
+                [this](const QString &absPath) { openFile(absPath, isProjectTrusted(), false); });
+        connect(m_mdPane, &MarkdownPreviewPane::blockedLinkClicked, this, [this](const QString &u) {
+            statusBar()->showMessage(tr("Collegamento bloccato per sicurezza: %1").arg(u), 4000);
+        });
+        connect(m_mdPane, &MarkdownPreviewPane::scrolledToFraction, this, [this](double frac) {
+            if (m_syncingMdFromPreview)
+                return;
+            if (LatexEditor *ed = editor(); ed && activeTabIsMarkdown()) {
+                m_syncingMdFromPreview = true;
+                ed->scrollToDocLine(int(std::lround(frac * qMax(0, ed->lines() - 1))));
+                m_syncingMdFromPreview = false;
+            }
+        });
+        m_workSplit->addWidget(m_mdPane);
+        m_workSplit->setStretchFactor(m_workSplit->indexOf(m_mdPane), 1);
+    }
+    return m_mdPane;
+}
+
+void MainWindow::syncMarkdownPreviewForDoc(const DocumentRecord *d, bool immediate)
+{
+    if (!d || !d->editor || d->languageId != QLatin1String("markdown"))
+        return;
+    MarkdownPreviewPane *pane = ensureMarkdownPane();
+    const QString baseDir = !d->filePath.isEmpty() ? QFileInfo(d->filePath).absolutePath() : projectDir();
+    pane->setSource(d->editor->text(), baseDir, d->editor->revision(), immediate);
+}
+
 void MainWindow::updateLatexVisibilityForCurrentTab()
 {
     DocumentRecord *d = activeTab();
     const bool isLatex = d && d->editor && d->editor->isLatex();
+    const bool isMd = activeTabIsMarkdown();
+    if (m_mdScrollConn)
+        disconnect(m_mdScrollConn);
+
     m_onSaveButton->setVisible(isLatex);
     m_logButton->setVisible(isLatex);
     if (!isLatex) {
@@ -860,20 +910,40 @@ void MainWindow::updateLatexVisibilityForCurrentTab()
         m_logView->hide();
         m_errorLabel->clear();
         m_hintLabel->hide();
+    }
+    if (!isMd && m_mdPane)
+        m_mdPane->hide();
+
+    if (isLatex) {
+        m_editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
+        m_pdfPane->setVisible(m_viewMode != ViewMode::SourceOnly);
+        enforceSmallScreenRule();
+    } else if (isMd) {
+        MarkdownPreviewPane *pane = ensureMarkdownPane();
+        m_editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
+        pane->setVisible(m_viewMode != ViewMode::SourceOnly);
+        LatexEditor *ed = d->editor.data();
+        m_mdScrollConn = connect(ed->verticalScrollBar(), &QScrollBar::valueChanged, this, [this, ed](int) {
+            if (m_syncingMdFromPreview || !m_mdPane || !m_mdPane->isVisible() || ed != editor())
+                return;
+            m_mdPane->syncFromEditorScroll(ed->firstVisibleDocLine(), ed->lines());
+        });
+        syncMarkdownPreviewForDoc(d, true);
+        enforceSmallScreenRule();
+    } else {
+        m_editorArea->show();
         if (m_autoClosedSidebarForLatex && !m_project->isScratch()) {
             m_autoClosedSidebarForLatex = false;
             setSidebarVisible(true);
         }
-    } else {
-        m_pdfPane->setVisible(m_viewMode != ViewMode::SourceOnly);
-        enforceSmallScreenRule();
     }
 }
 
 void MainWindow::enforceSmallScreenRule()
 {
-    DocumentRecord *d = activeTab();
-    if (!d || !d->editor || !d->editor->isLatex() || !m_pdfPane->isVisible() || !sidebarVisible())
+    const bool previewVis =
+        (m_pdfPane && m_pdfPane->isVisible()) || (m_mdPane && m_mdPane->isVisible());
+    if (!previewVis || !m_editorArea->isVisible() || !sidebarVisible())
         return;
     if ((width() - m_sidebar->width()) / 2 < 440) {
         m_autoClosedSidebarForLatex = true;
@@ -1262,20 +1332,38 @@ void MainWindow::setViewMode(ViewMode mode)
     m_viewMode = mode;
     DocumentRecord *d = activeTab();
     const bool isLatex = d && d->editor && d->editor->isLatex();
+    const bool isMd = activeTabIsMarkdown();
+    const bool hasSidePreview = isLatex || isMd;
+    QWidget *previewWidget = isLatex ? static_cast<QWidget *>(m_pdfPane)
+                                     : (isMd ? static_cast<QWidget *>(ensureMarkdownPane()) : nullptr);
+    if (isLatex && m_mdPane)
+        m_mdPane->hide();
+    if (isMd)
+        m_pdfPane->hide();
+
     if (mode == ViewMode::Split) {
         m_editorArea->show();
-        m_pdfPane->setVisible(isLatex);
-        if (isLatex) {
+        if (previewWidget) {
+            previewWidget->show();
             const int half = qMax(width() / 2, 400);
-            m_workSplit->setSizes({half, m_diffPane->isVisible() ? 260 : 0, half});
+            QList<int> sizes(m_workSplit->count(), 0);
+            sizes[0] = half;
+            if (m_diffPane->isVisible() && m_workSplit->indexOf(m_diffPane) >= 0)
+                sizes[m_workSplit->indexOf(m_diffPane)] = 260;
+            const int pIdx = m_workSplit->indexOf(previewWidget);
+            if (pIdx >= 0)
+                sizes[pIdx] = half;
+            m_workSplit->setSizes(sizes);
         }
-    } else if (mode == ViewMode::SourceOnly || !isLatex) {
+    } else if (mode == ViewMode::SourceOnly || !hasSidePreview) {
         m_viewMode = ViewMode::SourceOnly;
         m_editorArea->show();
-        m_pdfPane->hide();
+        if (previewWidget)
+            previewWidget->hide();
     } else {
         m_editorArea->hide();
-        m_pdfPane->show();
+        if (previewWidget)
+            previewWidget->show();
     }
     enforceSmallScreenRule();
 }

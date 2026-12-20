@@ -22,6 +22,7 @@ class LanguageSelectorPopup;
 class LatexCoordinator;
 class LatexEditor;
 class LspManager;
+class MarkdownPreviewPane;
 class NotificationBanners;
 class PdfDocumentTab;
 class PdfPreviewPane;
@@ -103,6 +104,7 @@ public:
 
     LatexEditor *editor() const;
     PdfDocumentTab *activePdfTab() const;
+    MarkdownPreviewPane *markdownPreview() const { return m_mdPane; }
     FindReplaceBar *findReplaceBar() const { return m_findBar; }
     void openFindBar(bool replaceMode = false);
     void openGotoLineDialog();
@@ -158,6 +160,9 @@ private:
     void openQuickOpen();
     void openLanguageSelector();
     FindReplaceBar *ensureFindBar();
+    MarkdownPreviewPane *ensureMarkdownPane();
+    bool activeTabIsMarkdown() const;
+    void syncMarkdownPreviewForDoc(const DocumentRecord *d, bool immediate);
     void onRunOrCompile();
     void refreshStatus();
     void setTrusted(bool trusted);
@@ -186,6 +191,9 @@ private:
     EditorTabStrip *m_tabs = nullptr;
     GitDiffPane *m_diffPane = nullptr;
     PdfPreviewPane *m_pdfPane = nullptr;
+    MarkdownPreviewPane *m_mdPane = nullptr;
+    QMetaObject::Connection m_mdScrollConn;
+    bool m_syncingMdFromPreview = false;
     QPlainTextEdit *m_logView = nullptr;
 
     QToolButton *m_projectBtn = nullptr;

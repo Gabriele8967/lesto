@@ -859,4 +859,267 @@ void applyTheme(QsciLexer *lexer, const ThemePalette &p, const QFont &font)
     }
 }
 
+QString highlightToHtml(const QString &code,
+                        const QString &langHint,
+                        const ThemePalette &p,
+                        const QVector<LanguageProfile> &profiles)
+{
+    auto esc = [](const QString &s) {
+        QString out;
+        out.reserve(s.size() + 16);
+        for (QChar ch : s) {
+            if (ch == '&')
+                out += QLatin1String("&amp;");
+            else if (ch == '<')
+                out += QLatin1String("&lt;");
+            else if (ch == '>')
+                out += QLatin1String("&gt;");
+            else
+                out += ch;
+        }
+        return out;
+    };
+
+    const QString hint = langHint.trimmed().toLower();
+    if (hint.isEmpty() || hint == QLatin1String("text") || hint == QLatin1String("plain") ||
+        hint == QLatin1String("txt")) {
+        return esc(code);
+    }
+
+    static const QHash<QString, QString> aliases{
+        {QStringLiteral("py"), QStringLiteral("python")},
+        {QStringLiteral("python3"), QStringLiteral("python")},
+        {QStringLiteral("rs"), QStringLiteral("rust")},
+        {QStringLiteral("c++"), QStringLiteral("cpp")},
+        {QStringLiteral("cxx"), QStringLiteral("cpp")},
+        {QStringLiteral("cc"), QStringLiteral("cpp")},
+        {QStringLiteral("h"), QStringLiteral("c")},
+        {QStringLiteral("hpp"), QStringLiteral("cpp")},
+        {QStringLiteral("golang"), QStringLiteral("go")},
+        {QStringLiteral("js"), QStringLiteral("javascript")},
+        {QStringLiteral("jsx"), QStringLiteral("javascript")},
+        {QStringLiteral("ts"), QStringLiteral("typescript")},
+        {QStringLiteral("tsx"), QStringLiteral("typescript")},
+        {QStringLiteral("sh"), QStringLiteral("bash")},
+        {QStringLiteral("shell"), QStringLiteral("bash")},
+        {QStringLiteral("zsh"), QStringLiteral("bash")},
+        {QStringLiteral("cs"), QStringLiteral("csharp")},
+        {QStringLiteral("c#"), QStringLiteral("csharp")},
+        {QStringLiteral("rb"), QStringLiteral("ruby")},
+        {QStringLiteral("yml"), QStringLiteral("yaml")},
+        {QStringLiteral("tex"), QStringLiteral("latex")},
+        {QStringLiteral("md"), QStringLiteral("markdown")},
+        {QStringLiteral("kt"), QStringLiteral("kotlin")},
+        {QStringLiteral("hs"), QStringLiteral("haskell")},
+        {QStringLiteral("pl"), QStringLiteral("perl")},
+        {QStringLiteral("ps1"), QStringLiteral("powershell")},
+        {QStringLiteral("asm"), QStringLiteral("assembly")},
+        {QStringLiteral("make"), QStringLiteral("makefile")},
+        {QStringLiteral("docker"), QStringLiteral("dockerfile")},
+    };
+    const QString resolved = aliases.value(hint, hint);
+
+    const LanguageProfile *prof = nullptr;
+    for (const LanguageProfile &lp : profiles) {
+        if (lp.id.compare(resolved, Qt::CaseInsensitive) == 0 ||
+            lp.highlight.compare(resolved, Qt::CaseInsensitive) == 0 ||
+            lp.label.compare(resolved, Qt::CaseInsensitive) == 0) {
+            prof = &lp;
+            break;
+        }
+    }
+    if (!prof)
+        return esc(code);
+
+    QSet<QString> keywords;
+    QSet<QString> types;
+    const bool ci = prof->caseInsensitiveKeywords;
+    for (const QString &k : prof->keywords)
+        keywords.insert(ci ? k.toLower() : k);
+    for (const QString &t : prof->types)
+        types.insert(ci ? t.toLower() : t);
+    // Aggiunge parole chiave essenziali per linguaggi che usano lexer QScintilla nativi (senza prof->keywords popolati)
+    if (keywords.isEmpty()) {
+        if (prof->id == QLatin1String("c") || prof->id == QLatin1String("cpp")) {
+            for (const char *w : {"if", "else", "for", "while", "do", "switch", "case", "break", "continue", "return",
+                                  "struct", "class", "enum", "union", "const", "static", "extern", "inline", "virtual",
+                                  "override", "template", "typename", "namespace", "using", "auto", "public", "private",
+                                  "protected", "new", "delete", "try", "catch", "throw", "sizeof", "nullptr", "true",
+                                  "false", "include", "define"})
+                keywords.insert(QLatin1String(w));
+            for (const char *w : {"void", "int", "char", "short", "long", "float", "double", "bool", "size_t",
+                                  "uint8_t", "uint32_t", "uint64_t", "int32_t", "int64_t", "std", "string", "vector"})
+                types.insert(QLatin1String(w));
+        } else if (prof->id == QLatin1String("python")) {
+            for (const char *w : {"def", "class", "if", "elif", "else", "for", "while", "in", "not", "and", "or",
+                                  "return", "yield", "import", "from", "as", "try", "except", "finally", "with",
+                                  "pass", "break", "continue", "lambda", "async", "await", "True", "False", "None",
+                                  "raise", "assert", "del", "global", "nonlocal", "match", "case"})
+                keywords.insert(QLatin1String(w));
+            for (const char *w : {"int", "str", "float", "bool", "list", "dict", "set", "tuple", "bytes", "object"})
+                types.insert(QLatin1String(w));
+        } else if (prof->id == QLatin1String("javascript") || prof->id == QLatin1String("typescript")) {
+            for (const char *w : {"function", "const", "let", "var", "if", "else", "for", "while", "return", "class",
+                                  "extends", "new", "import", "export", "from", "default", "async", "await", "try",
+                                  "catch", "finally", "throw", "switch", "case", "break", "continue", "true", "false",
+                                  "null", "undefined", "interface", "type", "enum", "implements", "public", "private"})
+                keywords.insert(QLatin1String(w));
+        } else if (prof->id == QLatin1String("bash")) {
+            for (const char *w : {"if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case",
+                                  "esac", "in", "function", "local", "export", "return", "exit", "echo", "set"})
+                keywords.insert(QLatin1String(w));
+        }
+    }
+
+    const QString lineC = prof->lineComment.isEmpty() ? QStringLiteral("//") : prof->lineComment;
+    const QString blkS = prof->blockCommentStart;
+    const QString blkE = prof->blockCommentEnd;
+    const bool isLatex = prof->isLatex;
+
+    const QString colKw = p.synKeyword.name();
+    const QString colType = p.synType.name();
+    const QString colStr = p.synString.name();
+    const QString colCom = p.synComment.name();
+    const QString colNum = p.synNumber.name();
+    const QString colFn = p.synFunction.name();
+    const QString colPre = p.synPreproc.name();
+
+    auto wrap = [](const QString &text, const QString &color, bool bold = false, bool italic = false) {
+        QString s = QStringLiteral("<span style=\"color:%1").arg(color);
+        if (bold)
+            s += QLatin1String(";font-weight:600");
+        if (italic)
+            s += QLatin1String(";font-style:italic");
+        s += QLatin1String("\">") + text + QLatin1String("</span>");
+        return s;
+    };
+
+    QString out;
+    out.reserve(code.size() * 2);
+    const int n = code.size();
+    int i = 0;
+
+    while (i < n) {
+        // Commento a blocco
+        if (!blkS.isEmpty() && !blkE.isEmpty() && code.mid(i, blkS.size()) == blkS) {
+            int j = i + blkS.size();
+            int depth = 1;
+            while (j < n && depth > 0) {
+                if (prof->nestedBlockComments && code.mid(j, blkS.size()) == blkS) {
+                    ++depth;
+                    j += blkS.size();
+                } else if (code.mid(j, blkE.size()) == blkE) {
+                    --depth;
+                    j += blkE.size();
+                } else {
+                    ++j;
+                }
+            }
+            out += wrap(esc(code.mid(i, j - i)), colCom, false, true);
+            i = j;
+            continue;
+        }
+        // Commento di riga
+        if (!lineC.isEmpty() && code.mid(i, lineC.size()) == lineC) {
+            int j = code.indexOf('\n', i);
+            if (j < 0)
+                j = n;
+            out += wrap(esc(code.mid(i, j - i)), colCom, false, true);
+            i = j;
+            continue;
+        }
+        const QChar ch = code.at(i);
+        // Comandi LaTeX (\cmd)
+        if (isLatex && ch == '\\' && i + 1 < n && code.at(i + 1).isLetter()) {
+            int j = i + 1;
+            while (j < n && code.at(j).isLetter())
+                ++j;
+            out += wrap(esc(code.mid(i, j - i)), p.synLatexCmd.name(), true);
+            i = j;
+            continue;
+        }
+        // Preprocessor C/C++ (#include) o decoratore (@decorator)
+        if ((ch == '#' && (prof->id == QLatin1String("c") || prof->id == QLatin1String("cpp"))) ||
+            (ch == '@' && i + 1 < n && (code.at(i + 1).isLetter() || code.at(i + 1) == '_'))) {
+            int j = i + 1;
+            while (j < n && (code.at(j).isLetterOrNumber() || code.at(j) == '_'))
+                ++j;
+            out += wrap(esc(code.mid(i, j - i)), colPre);
+            i = j;
+            continue;
+        }
+        // Stringhe "..." / '...' / `...`
+        if (ch == '"' || ch == '\'' || (ch == '`' && prof->supportsBacktickStrings)) {
+            const bool triple = (ch != '`') && i + 2 < n && code.at(i + 1) == ch && code.at(i + 2) == ch;
+            int j = i + (triple ? 3 : 1);
+            while (j < n) {
+                if (triple) {
+                    if (j + 2 < n && code.at(j) == ch && code.at(j + 1) == ch && code.at(j + 2) == ch) {
+                        j += 3;
+                        break;
+                    }
+                    ++j;
+                } else {
+                    if (code.at(j) == '\\' && j + 1 < n) {
+                        j += 2;
+                        continue;
+                    }
+                    if (code.at(j) == ch || (ch != '`' && code.at(j) == '\n')) {
+                        if (code.at(j) == ch)
+                            ++j;
+                        break;
+                    }
+                    ++j;
+                }
+            }
+            out += wrap(esc(code.mid(i, j - i)), colStr);
+            i = j;
+            continue;
+        }
+        // Numeri
+        if (ch.isDigit() && (i == 0 || !(code.at(i - 1).isLetterOrNumber() || code.at(i - 1) == '_'))) {
+            int j = i + 1;
+            while (j < n && (code.at(j).isLetterOrNumber() || code.at(j) == '.' || code.at(j) == '_'))
+                ++j;
+            out += wrap(esc(code.mid(i, j - i)), colNum);
+            i = j;
+            continue;
+        }
+        // Identificatori -> keyword / type / function
+        if (ch.isLetter() || ch == '_') {
+            int j = i + 1;
+            while (j < n && (code.at(j).isLetterOrNumber() || code.at(j) == '_'))
+                ++j;
+            const QString word = code.mid(i, j - i);
+            const QString key = ci ? word.toLower() : word;
+            if (keywords.contains(key)) {
+                out += wrap(esc(word), colKw, true);
+            } else if (types.contains(key)) {
+                out += wrap(esc(word), colType);
+            } else {
+                int k = j;
+                while (k < n && code.at(k) == ' ')
+                    ++k;
+                if (k < n && code.at(k) == '(')
+                    out += wrap(esc(word), colFn);
+                else
+                    out += esc(word);
+            }
+            i = j;
+            continue;
+        }
+        // Altri caratteri
+        if (ch == '&')
+            out += QLatin1String("&amp;");
+        else if (ch == '<')
+            out += QLatin1String("&lt;");
+        else if (ch == '>')
+            out += QLatin1String("&gt;");
+        else
+            out += ch;
+        ++i;
+    }
+    return out;
+}
+
 } // namespace CodeLexer

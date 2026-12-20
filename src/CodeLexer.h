@@ -64,4 +64,10 @@ QsciLexer *createForProfile(const LanguageProfile &profile, QObject *parent);
 // Applica i colori della sintassi e il font al lexer (Chiaro o Scuro).
 void applyTheme(QsciLexer *lexer, const ThemePalette &palette, const QFont &font);
 
+// Evidenzia un blocco di codice in HTML usando i profili/lexer di Lesto (thread-safe, per anteprima Markdown).
+QString highlightToHtml(const QString &code,
+                        const QString &langHint,
+                        const ThemePalette &palette,
+                        const QVector<LanguageProfile> &profiles);
+
 } // namespace CodeLexer

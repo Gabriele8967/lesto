@@ -1450,6 +1450,19 @@ void LatexEditor::goToLine(int line, int col)
     setFocus();
 }
 
+int LatexEditor::firstVisibleDocLine() const
+{
+    const int firstVis = int(sci(SCI_GETFIRSTVISIBLELINE));
+    return qBound(0, int(sci(SCI_DOCLINEFROMVISIBLE, firstVis)), qMax(0, lines() - 1));
+}
+
+void LatexEditor::scrollToDocLine(int line0)
+{
+    const int l = qBound(0, line0, qMax(0, lines() - 1));
+    const int vis = int(sci(SCI_VISIBLEFROMDOCLINE, l));
+    sci(SCI_SETFIRSTVISIBLELINE, vis);
+}
+
 QPair<int, int> LatexEditor::visibleByteRange(int marginLines) const
 {
     const int docLen = int(sci(SCI_GETLENGTH));
