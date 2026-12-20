@@ -100,7 +100,7 @@ pannello** e **modalità scura completa**.
 
 ## Installazione e compilazione
 
-Servono un compilatore C++20, CMake ≥ 3.21, Qt ≥ 6.4 (Core, Gui, Widgets, Concurrent, Pdf),
+Servono un compilatore C++20, CMake ≥ 3.21, Qt ≥ 6.4 (Core, Gui, Widgets, Concurrent, Pdf, Svg),
 QScintilla per Qt 6 e, per le funzionalità di sistema, `git`, `ripgrep` (facoltativo ma consigliato),
 compilatori/interpreti dei linguaggi usati e TeX Live con `latexmk` e `synctex`.
 
@@ -111,7 +111,7 @@ compilatori/interpreti dei linguaggi usati e TeX Live con `latexmk` e `synctex`.
 ```sh
 sudo apt install cmake g++ git ripgrep clangd python3 \
      qt6-base-dev qt6-pdf-dev qt6-svg-dev qt6-translations-l10n libqscintilla2-qt6-dev libvterm-dev \
-     libgl-dev libxkbcommon-dev \
+     libpcre2-dev libgl-dev libxkbcommon-dev file dpkg-dev \
      texlive-latex-base texlive-latex-recommended texlive-fonts-recommended \
      texlive-lang-italian texlive-binaries latexmk
 ```
@@ -125,7 +125,7 @@ sudo apt install cmake g++ git ripgrep clangd python3 \
 
 ```sh
 sudo dnf install cmake gcc-c++ git ripgrep clang-tools-extra python3 \
-     qt6-qtbase-devel qt6-qtpdf-devel qscintilla-qt6-devel libvterm-devel \
+     qt6-qtbase-devel qt6-qtpdf-devel qt6-qtsvg-devel qscintilla-qt6-devel libvterm-devel pcre2-devel \
      texlive-scheme-basic texlive-collection-latexrecommended \
      texlive-collection-fontsrecommended texlive-babel-italian texlive-hyphen-italian latexmk
 ```

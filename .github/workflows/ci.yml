@@ -14,8 +14,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake g++ git ripgrep clangd python3 \
-            qt6-base-dev qt6-pdf-dev qt6-translations-l10n \
-            libqscintilla2-qt6-dev libvterm-dev \
+            qt6-base-dev qt6-pdf-dev qt6-svg-dev qt6-translations-l10n \
+            libqscintilla2-qt6-dev libvterm-dev libpcre2-dev file dpkg-dev \
             libgl-dev libxkbcommon-dev \
             texlive-latex-base texlive-latex-recommended \
             texlive-fonts-recommended texlive-lang-italian \
@@ -34,6 +34,13 @@ jobs:
         run: |
           cmake --install build --prefix "${{ github.workspace }}/install-test"
           (cd build && cpack -G TGZ)
+      - name: Pacchetto Debian (creazione, installazione, avvio, rimozione)
+        run: |
+          (cd build && cpack -G DEB)
+          sudo apt-get install -y ./build/lesto_*.deb
+          QT_QPA_PLATFORM=offscreen timeout 5 /usr/bin/lesto || test $? -eq 124
+          sudo apt-get remove -y lesto
+          test ! -e /usr/bin/lesto
       - name: Resoconto
         if: always()
         uses: actions/upload-artifact@v4

@@ -1,3 +1,4 @@
+#include <unistd.h>
 // Suite di regressione per i 25 problemi di revisione-codex.md e il piano docs/ARCHITETTURA.md.
 // Ogni passo aggiunge prima test che falliscono, poi la correzione architetturale.
 
@@ -124,6 +125,8 @@ private slots:
     // #3: File illeggibile (chmod 200) resta LoadFailed + readOnly e NON può essere sovrascritto con 0 byte!
     void doc3_unreadableFileStaysReadOnlyUnsavable()
     {
+        if (::geteuid() == 0)
+            QSKIP("Richiede permessi di file reali: l'amministratore legge e scrive anche i file protetti.");
         QTemporaryDir proj;
         const QString file = proj.path() + "/segreto.py";
         writeBytes(file, "contenuto importante\n");
@@ -330,6 +333,8 @@ private slots:
     // la bozza originale NON deve mai essere eliminata!
     void draft9_failedAdoptionKeepsOriginal()
     {
+        if (::geteuid() == 0)
+            QSKIP("Richiede permessi di file reali: l'amministratore legge e scrive anche i file protetti.");
         SessionManager::clearAllDrafts();
         const QString deadInst = QStringLiteral("inst-99999992-dead9");
         const QString targetInst = QStringLiteral("inst-99999993-ro9");
@@ -1492,6 +1497,8 @@ private slots:
     // senza nuove battute finché la scrittura non riesce!
     void new7_draftAutosaveFailureReportedAndRetried()
     {
+        if (::geteuid() == 0)
+            QSKIP("Richiede permessi di file reali: l'amministratore legge e scrive anche i file protetti.");
         SessionManager::clearAllDrafts();
         MainWindow win;
         win.resize(1000, 700);
@@ -1600,6 +1607,8 @@ private slots:
     // il controllo e sovrascrivere con QSaveFile: deve fallire con needsSaveAs=true!
     void doc11_unreadableExistingFileBlocksOverwriteOffersSaveAs()
     {
+        if (::geteuid() == 0)
+            QSKIP("Richiede permessi di file reali: l'amministratore legge e scrive anche i file protetti.");
         QTemporaryDir proj;
         const QString file = proj.path() + "/protetto.py";
         writeBytes(file, "contenuto_originale_11\n");
@@ -1625,6 +1634,8 @@ private slots:
     // #13: Se saveDraft fallisce durante la rinomina di un file sporco, registra mappa fallback + stato errore!
     void draft13_renameWithUnwritableStateRecordsFallbackAndError()
     {
+        if (::geteuid() == 0)
+            QSKIP("Richiede permessi di file reali: l'amministratore legge e scrive anche i file protetti.");
         SessionManager::clearAllDrafts();
         QTemporaryDir proj;
         const QString oldFile = proj.path() + "/sporco_a.py";

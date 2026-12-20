@@ -241,6 +241,18 @@ private slots:
     {
         QVERIFY(FileExplorer::naturalCompare("cap2.tex", "cap10.tex") < 0);
         QVERIFY(FileExplorer::naturalCompare("file1.c", "file2.c") < 0);
+        QVERIFY(FileExplorer::naturalCompare("Cap3.tex", "cap20.tex") < 0);
+        QVERIFY(FileExplorer::naturalCompare("img9.png", "img010.png") < 0);
+        QVERIFY(FileExplorer::naturalCompare("a.c", "a.c") == 0);
+        QVERIFY(FileExplorer::naturalCompare("b", "A") > 0);
+        QVERIFY(FileExplorer::naturalCompare("x", "x1") < 0);
+        {
+            // Deve valere anche con la lingua di sistema C/POSIX (installazioni minime, contenitori).
+            const QLocale prev;
+            QLocale::setDefault(QLocale::c());
+            QVERIFY(FileExplorer::naturalCompare("cap2.tex", "cap10.tex") < 0);
+            QLocale::setDefault(prev);
+        }
         QVERIFY(FileExplorer::isExcludedDirName("target"));
         QVERIFY(FileExplorer::isExcludedDirName(".venv"));
         QVERIFY(FileExplorer::isExcludedDirName("node_modules"));

@@ -234,13 +234,44 @@ bool FileExplorer::isExcludedDirName(const QString &name)
 
 int FileExplorer::naturalCompare(const QString &a, const QString &b)
 {
-    static thread_local QCollator coll = [] {
-        QCollator c;
-        c.setNumericMode(true);
-        c.setCaseSensitivity(Qt::CaseInsensitive);
-        return c;
-    }();
-    return coll.compare(a, b);
+    // Ordinamento naturale indipendente dalla lingua di sistema (QCollator non ordina i numeri con il locale C/POSIX):
+    // le sequenze di cifre si confrontano per valore, il resto senza distinzione di maiuscole.
+    const QChar *pa = a.constData(), *ea = pa + a.size();
+    const QChar *pb = b.constData(), *eb = pb + b.size();
+    while (pa < ea && pb < eb) {
+        if (pa->isDigit() && pb->isDigit()) {
+            const QChar *sa = pa, *sb = pb;
+            while (sa < ea && *sa == QLatin1Char('0'))
+                ++sa;
+            while (sb < eb && *sb == QLatin1Char('0'))
+                ++sb;
+            const QChar *na = sa, *nb = sb;
+            while (na < ea && na->isDigit())
+                ++na;
+            while (nb < eb && nb->isDigit())
+                ++nb;
+            if (const qsizetype la = na - sa, lb = nb - sb; la != lb)
+                return la < lb ? -1 : 1;
+            for (; sa < na; ++sa, ++sb)
+                if (*sa != *sb)
+                    return sa->unicode() < sb->unicode() ? -1 : 1;
+            // Stesso valore: meno zeri iniziali prima ("1" < "01").
+            if (const qsizetype za = na - pa, zb = nb - pb; za != zb)
+                return za < zb ? -1 : 1;
+            pa = na;
+            pb = nb;
+            continue;
+        }
+        const char16_t ca = pa->toCaseFolded().unicode(), cb = pb->toCaseFolded().unicode();
+        if (ca != cb)
+            return ca < cb ? -1 : 1;
+        ++pa;
+        ++pb;
+    }
+    if (pa != ea || pb != eb)
+        return pa == ea ? -1 : 1;
+    // Uguali a meno di maiuscole: ordine stabile e deterministico.
+    return QString::compare(a, b, Qt::CaseSensitive) < 0 ? -1 : (a == b ? 0 : 1);
 }
 
 void FileExplorer::setRootPath(const QString &dirPath)
