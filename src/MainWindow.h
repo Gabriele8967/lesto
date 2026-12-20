@@ -9,12 +9,16 @@
 #include <QTimer>
 #include <QVector>
 
+class BottomPanel;
 class DiffView;
 class FileExplorer;
 class LanguageSelectorPopup;
 class LatexEditor;
+class LspClient;
+class LspManager;
 class PdfView;
 class QuickOpenDialog;
+class RunController;
 class SearchPanel;
 
 class QActionGroup;
@@ -84,6 +88,11 @@ public:
     void setSidebarVisible(bool visible);
     bool sidebarVisible() const;
     void showSidebarView(SidebarView view);
+    void setBottomPanelVisible(bool visible);
+    bool bottomPanelVisible() const;
+    void toggleBottomPanel();
+    void stopExecution();
+    void setAutoSaveBeforeRunForTest(bool on) { m_autoSaveBeforeRun = on; }
     void applyTheme();
 
     // Accessori (compatibili con fase 0 e test).
@@ -92,6 +101,9 @@ public:
     PreviewController *preview() const { return m_preview; }
     FileExplorer *fileExplorer() const { return m_explorer; }
     SearchPanel *searchPanel() const { return m_searchPanel; }
+    BottomPanel *bottomPanel() const { return m_bottomPanel; }
+    RunController *runController() const { return m_runner; }
+    LspManager *lspManager() const { return m_lsp; }
     QString statusText() const;
     QString errorText() const;
     bool fileLoaded() const;
@@ -147,15 +159,27 @@ private:
     int findPreviewTab() const;
     void recordMruTab(EditorTab *tab);
     void updateLatexVisibilityForCurrentTab();
+    void ensureLspForTab(EditorTab *tab);
+    void wireEditorSignals(EditorTab *tab);
+    void notifyLspDidChange(EditorTab *tab);
+    QString customRunCommandFor(const QString &langId) const;
+    void setCustomRunCommandFor(const QString &langId, const QString &cmd);
+    QString savedRunTargetFor(const QString &langId) const;
+    void setSavedRunTargetFor(const QString &langId, const QString &target);
 
     // Controllori
     PreviewController *m_preview = nullptr;
+    RunController *m_runner = nullptr;
+    LspManager *m_lsp = nullptr;
     QFileSystemWatcher m_fileWatcher;
     QTimer m_draftTimer;
+    QTimer m_lspChangeTimer;
 
     // Layout principale
-    QSplitter *m_outerSplit = nullptr;  // [sidebar | workArea]
-    QSplitter *m_workSplit = nullptr;   // [tabs | pdfPane]
+    QSplitter *m_outerSplit = nullptr;    // [sidebar | rightArea]
+    QSplitter *m_verticalSplit = nullptr; // [workSplit | bottomPanel]
+    QSplitter *m_workSplit = nullptr;     // [tabs | pdfPane]
+    BottomPanel *m_bottomPanel = nullptr;
     QWidget *m_sidebarContainer = nullptr;
     QStackedWidget *m_sidebarStack = nullptr;
     FileExplorer *m_explorer = nullptr;
@@ -201,6 +225,8 @@ private:
     QAction *m_slowAction = nullptr;
     QAction *m_invertPdfAction = nullptr;
     QAction *m_sidebarAction = nullptr;
+    QAction *m_bottomPanelAction = nullptr;
+    QAction *m_stopAction = nullptr;
     QActionGroup *m_themeGroup = nullptr;
     QAction *m_themeLightAction = nullptr;
     QAction *m_themeDarkAction = nullptr;
@@ -226,5 +252,7 @@ private:
     ViewMode m_viewMode = ViewMode::Split;
     QList<int> m_splitSizes;
     int m_lastSidebarWidth = 250;
+    int m_lastBottomHeight = 230;
     int m_untitledCounter = 0;
+    bool m_autoSaveBeforeRun = false;
 };

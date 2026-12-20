@@ -4,8 +4,11 @@
 #include "LanguageProfile.h"
 #include "LatexContext.h"
 #include "LogParser.h"
+#include "LspClient.h"
 #include "ProjectMirror.h"
 #include "QuickOpenDialog.h"
+#include "RunController.h"
+#include "TerminalWidget.h"
 #include "ThemeManager.h"
 
 #include <QDir>
@@ -258,6 +261,63 @@ private slots:
             if (l.kind == DiffLine::Added && l.text == "+d") sawAddD = true;
         }
         QVERIFY(sawRemB && sawAddB && sawAddD);
+    }
+
+    // Conversione UTF-8 <-> UTF-16 / UTF-8 con caratteri accentati ed emoji (spec §7).
+    void lspUtf8Utf16Offsets()
+    {
+        // "città 🚀 x":
+        // 'c'(1) 'i'(1) 't'(1) 't'(1) 'à'(2 bytes, 1 UTF-16) ' '(1) '🚀'(4 bytes, 2 UTF-16) ' '(1) 'x'(1)
+        const QByteArray line = QStringLiteral("città 🚀 x").toUtf8();
+        const int byteBeforeSpaceAfterEmoji = int(QStringLiteral("città 🚀").toUtf8().size()); // 4+2+1+4 = 11
+        QCOMPARE(byteBeforeSpaceAfterEmoji, 11);
+
+        // UTF-16: "città 🚀" ha 5 + 1 + 2 = 8 code units
+        QCOMPARE(LspPositionCodec::utf8ByteToLspChar(line, byteBeforeSpaceAfterEmoji, LspPositionCodec::Encoding::Utf16), 8);
+        QCOMPARE(LspPositionCodec::lspCharToUtf8Byte(line, 8, LspPositionCodec::Encoding::Utf16), 11);
+
+        // UTF-8: identità
+        QCOMPARE(LspPositionCodec::utf8ByteToLspChar(line, 11, LspPositionCodec::Encoding::Utf8), 11);
+        QCOMPARE(LspPositionCodec::lspCharToUtf8Byte(line, 11, LspPositionCodec::Encoding::Utf8), 11);
+
+        // Posizione su 'x' (byte 12, UTF-16 9)
+        QCOMPARE(LspPositionCodec::utf8ByteToLspChar(line, 12, LspPositionCodec::Encoding::Utf16), 9);
+        QCOMPARE(LspPositionCodec::lspCharToUtf8Byte(line, 9, LspPositionCodec::Encoding::Utf16), 12);
+    }
+
+    void terminalErrorParsingAndRunPlans()
+    {
+        QString file;
+        int line = 0, col = 0;
+        QVERIFY(TerminalWidget::parseErrorLocation("src/dfa.c:14:9: error: expected ';'", "/proj", file, line, col));
+        QCOMPARE(file, QString("/proj/src/dfa.c"));
+        QCOMPARE(line, 14);
+        QCOMPARE(col, 8);
+
+        QVERIFY(TerminalWidget::parseErrorLocation("  File \"/proj/app.py\", line 27, in main", "/proj", file, line, col));
+        QCOMPARE(file, QString("/proj/app.py"));
+        QCOMPARE(line, 27);
+
+        // Verifica rilevamento target CMake, Cargo, Go, Python
+        QTemporaryDir dir;
+        QDir d(dir.path());
+        {
+            QFile f(d.filePath("CMakeLists.txt"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("add_executable(dfa main.c)\nadd_executable(tool tool.c)\n");
+        }
+        const QStringList cTargets = RunController::detectProjectTargets(dir.path(), "c");
+        QVERIFY(cTargets.contains("CMake: dfa"));
+        QVERIFY(cTargets.contains("CMake: tool"));
+
+        {
+            QFile f(d.filePath("Cargo.toml"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[package]\nname=\"demo\"\n[[bin]]\nname=\"primo\"\n[[bin]]\nname=\"secondo\"\n");
+        }
+        const QStringList rTargets = RunController::detectProjectTargets(dir.path(), "rust");
+        QVERIFY(rTargets.contains("Cargo --bin primo"));
+        QVERIFY(rTargets.contains("Cargo --bin secondo"));
     }
 };
 

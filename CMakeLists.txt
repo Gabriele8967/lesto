@@ -25,6 +25,7 @@ if(NOT QSCINTILLA_INCLUDE_DIR OR NOT QSCINTILLA_LIBRARY)
 endif()
 
 add_library(lesto_core STATIC
+  src/BottomPanel.cpp
   src/CodeLexer.cpp
   src/CompletionIndex.cpp
   src/DiffView.cpp
@@ -34,13 +35,17 @@ add_library(lesto_core STATIC
   src/LatexContext.cpp
   src/LatexEditor.cpp
   src/LogParser.cpp
+  src/LspClient.cpp
   src/MainWindow.cpp
   src/PdfView.cpp
   src/PreviewController.cpp
   src/ProjectMirror.cpp
+  src/PtyProcess.cpp
   src/QuickOpenDialog.cpp
+  src/RunController.cpp
   src/SearchPanel.cpp
   src/SessionManager.cpp
+  src/TerminalWidget.cpp
   src/ThemeManager.cpp
   src/TimingLog.cpp
 )
@@ -79,5 +84,9 @@ add_executable(phase1_tests tests/phase1_tests.cpp)
 target_link_libraries(phase1_tests PRIVATE lesto_core Qt6::Test)
 add_test(NAME phase1_tests COMMAND phase1_tests)
 
-set_tests_properties(unit_tests phase0_scenario phase1_tests PROPERTIES
+add_executable(phase2_tests tests/phase2_tests.cpp)
+target_link_libraries(phase2_tests PRIVATE lesto_core Qt6::Test)
+add_test(NAME phase2_tests COMMAND phase2_tests)
+
+set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

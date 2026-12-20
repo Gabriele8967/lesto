@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 
+#include "BottomPanel.h"
 #include "Clock.h"
 #include "DiffView.h"
 #include "FileExplorer.h"
@@ -7,10 +8,13 @@
 #include "LanguageSelector.h"
 #include "LatexContext.h"
 #include "LatexEditor.h"
+#include "LspClient.h"
 #include "PdfView.h"
 #include "QuickOpenDialog.h"
+#include "RunController.h"
 #include "SearchPanel.h"
 #include "SessionManager.h"
+#include "TerminalWidget.h"
 #include "TimingLog.h"
 
 #include <QAction>
@@ -57,8 +61,39 @@ constexpr int kMinSplitHalfPx = 440; // Regola schermi piccoli (spec §2)
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
     m_preview = new PreviewController(this);
+    m_lsp = new LspManager(this);
     buildUi();
     buildMenus();
+    m_runner = new RunController(m_bottomPanel, this);
+
+    connect(m_lsp, &LspManager::diagnosticsReady, this, [this](const QString &absPath, const QVector<EditorDiagnostic> &diags) {
+        const int idx = findTabByPath(absPath);
+        if (idx >= 0 && m_tabList[idx]->editor && !m_tabList[idx]->editor->isLatex())
+            m_tabList[idx]->editor->setDiagnostics(diags);
+    });
+    connect(m_lsp, &LspManager::completionReady, this,
+            [this](const QString &absPath, quint64 rev, int cursorPos, const QVector<LspCompletionItem> &items) {
+                const int idx = findTabByPath(absPath);
+                if (idx >= 0 && m_tabList[idx]->editor)
+                    m_tabList[idx]->editor->mergeLspCompletions(rev, cursorPos, items);
+            });
+    connect(m_lsp, &LspManager::hoverReady, this,
+            [this](const QString &absPath, quint64, const QString &text, const QPoint &globalPos) {
+                EditorTab *t = activeTab();
+                if (t && t->filePath == absPath)
+                    QToolTip::showText(globalPos, text, t->editor);
+            });
+    connect(m_lsp, &LspManager::definitionReady, this, [this](const QString &targetPath, int line1, int col0) {
+        if (QFileInfo::exists(targetPath))
+            openFile(targetPath, m_trusted, false, line1, col0);
+    });
+
+    m_lspChangeTimer.setSingleShot(true);
+    m_lspChangeTimer.setInterval(150);
+    connect(&m_lspChangeTimer, &QTimer::timeout, this, [this] {
+        if (EditorTab *t = activeTab())
+            notifyLspDidChange(t);
+    });
 
     m_preview->setSourceProvider([this] {
         EditorTab *t = activeTab();
@@ -296,6 +331,10 @@ void MainWindow::buildUi()
     });
     connect(m_explorer, &FileExplorer::pathRenamed, this, &MainWindow::onPathRenamed);
     connect(m_explorer, &FileExplorer::pathDeleted, this, &MainWindow::onPathDeleted);
+    connect(m_explorer, &FileExplorer::openTerminalRequested, this, [this](const QString &dirPath) {
+        setBottomPanelVisible(true);
+        m_bottomPanel->openTerminalInDir(dirPath);
+    });
 
     connect(m_searchPanel, &SearchPanel::matchActivated, this, [this](const QString &p, int line, int col) {
         openFile(p, m_trusted, false, line, col);
@@ -360,7 +399,23 @@ void MainWindow::buildUi()
     m_workSplit->setStretchFactor(1, 1);
     m_pdfPane->hide();
 
-    m_outerSplit->addWidget(m_workSplit);
+    m_verticalSplit = new QSplitter(Qt::Vertical);
+    m_verticalSplit->setChildrenCollapsible(false);
+    m_verticalSplit->addWidget(m_workSplit);
+
+    m_bottomPanel = new BottomPanel;
+    m_bottomPanel->setMinimumHeight(110);
+    m_bottomPanel->hide();
+    connect(m_bottomPanel, &BottomPanel::stopRunRequested, this, &MainWindow::stopExecution);
+    connect(m_bottomPanel, &BottomPanel::closeRequested, this, [this] { setBottomPanelVisible(false); });
+    connect(m_bottomPanel, &BottomPanel::errorLocationClicked, this, [this](const QString &file, int line, int col) {
+        openFile(file, m_trusted, false, line, col);
+    });
+    m_verticalSplit->addWidget(m_bottomPanel);
+    m_verticalSplit->setStretchFactor(0, 1);
+    m_verticalSplit->setStretchFactor(1, 0);
+
+    m_outerSplit->addWidget(m_verticalSplit);
     m_outerSplit->setStretchFactor(0, 0);
     m_outerSplit->setStretchFactor(1, 1);
 
@@ -487,6 +542,12 @@ void MainWindow::buildMenus()
         ->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_E));
     view->addAction(tr("Git"), this, [this] { showSidebarView(SidebarView::Git); })
         ->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_G));
+    m_bottomPanelAction = view->addAction(tr("Pannello inferiore (Terminale / Esecuzione)"));
+    m_bottomPanelAction->setCheckable(true);
+    m_bottomPanelAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_J));
+    connect(m_bottomPanelAction, &QAction::triggered, this, &MainWindow::setBottomPanelVisible);
+    m_stopAction = view->addAction(tr("Ferma esecuzione"), this, &MainWindow::stopExecution);
+    m_stopAction->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F5));
     view->addSeparator();
     view->addAction(tr("Alterna sorgente / PDF"), this, &MainWindow::toggleSingleView)->setShortcut(Qt::Key_F6);
     view->addAction(tr("Ripristina le due metà"), this, [this] { setViewMode(ViewMode::Split); })
@@ -553,6 +614,8 @@ void MainWindow::applyTheme()
     m_toolWarningBar->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
                                         .arg(p.surfaceBg.name(), p.fg.name(), p.border.name()));
     m_pdf->applyTheme();
+    if (m_bottomPanel)
+        m_bottomPanel->applyTheme();
     for (EditorTab *t : m_tabList)
         if (t->editor)
             t->editor->applyTheme();
@@ -589,7 +652,11 @@ void MainWindow::updateProjectMenu()
         if (includeProjectActions && !m_projectDir.isEmpty()) {
             menu->addSeparator();
             menu->addAction(tr("Chiudi cartella"), this, [this] {
-                persistSession();
+                if (m_runner && m_runner->isRunning())
+        m_runner->stop();
+    if (m_lsp)
+        m_lsp->shutdownAll();
+    persistSession();
                 m_projectDir.clear();
                 m_explorer->setRootPath({});
                 m_searchPanel->setRootPath({});
@@ -613,7 +680,11 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
         return;
 
     if (!m_projectDir.isEmpty() && m_projectDir != absDir)
-        persistSession();
+        if (m_runner && m_runner->isRunning())
+        m_runner->stop();
+    if (m_lsp)
+        m_lsp->shutdownAll();
+    persistSession();
 
     m_projectDir = absDir;
     m_autoClosedSidebarForLatex = false;
@@ -626,6 +697,7 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
 
     m_explorer->setRootPath(m_projectDir);
     m_searchPanel->setRootPath(m_projectDir);
+    m_bottomPanel->setProjectDir(m_projectDir);
     setSidebarVisible(true);
     showSidebarView(SidebarView::Files);
 
@@ -675,9 +747,7 @@ LatexEditor *MainWindow::newUntitledTab(const QString &langId, bool insertTempla
         }
     }
 
-    connect(tab->editor, &LatexEditor::revisionChanged, this, [this, tab](quint64 rev) {
-        onEditorRevisionChanged(tab, rev);
-    });
+    wireEditorSignals(tab);
 
     const int insertPos = m_tabs->currentIndex() >= 0 ? m_tabs->currentIndex() + 1 : m_tabs->count();
     m_tabList.insert(insertPos, tab);
@@ -729,6 +799,7 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         m_projectDir = fi.absolutePath();
         m_explorer->setRootPath(m_projectDir);
         m_searchPanel->setRootPath(m_projectDir);
+        m_bottomPanel->setProjectDir(m_projectDir);
         updateProjectMenu();
     }
 
@@ -760,9 +831,7 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         tab = new EditorTab;
         tab->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
         tab->editor = new LatexEditor;
-        connect(tab->editor, &LatexEditor::revisionChanged, this, [this, tab](quint64 rev) {
-            onEditorRevisionChanged(tab, rev);
-        });
+        wireEditorSignals(tab);
         idx = m_tabs->addTab(tab->editor, fi.fileName());
         m_tabList.push_back(tab);
     }
@@ -812,6 +881,7 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
             m_preview->notifyEdit(tab->editor->revision());
             m_preview->requestDraftNow();
         }
+        ensureLspForTab(tab);
         updateTabTitle(m_tabList.indexOf(tab));
         emit fileOpened();
     });
@@ -922,6 +992,8 @@ void MainWindow::onCurrentTabChanged(int index)
         m_preview->notifyEdit(tab->editor->revision());
         m_preview->requestDraftNow();
     }
+    if (tab->loaded)
+        ensureLspForTab(tab);
     refreshStatus();
 }
 
@@ -1025,9 +1097,13 @@ void MainWindow::onEditorRevisionChanged(EditorTab *tab, quint64 rev)
         updateTabTitle(idx);
     }
     scheduleDraftAutosave();
-    if (tab == activeTab() && tab->editor->isLatex()) {
-        m_preview->notifyEdit(rev);
-        refreshStatus();
+    if (tab == activeTab()) {
+        if (tab->editor->isLatex()) {
+            m_preview->notifyEdit(rev);
+            refreshStatus();
+        }
+        if (!tab->filePath.isEmpty())
+            m_lspChangeTimer.start();
     }
 }
 
@@ -1046,8 +1122,12 @@ void MainWindow::closeTab(int index)
         if (ans == QMessageBox::Save && !saveTab(index, false))
             return;
     }
-    if (!t->filePath.isEmpty())
+    if (!t->filePath.isEmpty()) {
         unwatchFile(t->filePath);
+        const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(t->filePath).absolutePath() : m_projectDir;
+        if (LspClient *c = m_lsp->existingClientFor(t->languageId, rootDir))
+            c->didClose(t->filePath);
+    }
     SessionManager::removeDraft(t->draftId);
     m_mruOrder.removeAll(t);
     m_tabList.removeAt(index);
@@ -1125,6 +1205,11 @@ bool MainWindow::saveTab(int index, bool saveAs)
         m_preview->setProject(fi.absolutePath(), fi.fileName());
         loadBibKeysForTab(t);
         m_preview->notifySaved();
+    }
+    if (!t->filePath.isEmpty()) {
+        const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(t->filePath).absolutePath() : m_projectDir;
+        if (LspClient *c = m_lsp->existingClientFor(t->languageId, rootDir))
+            c->didSave(t->filePath);
     }
     return true;
 }
@@ -1357,6 +1442,26 @@ void MainWindow::openLanguageSelector()
             if (EditorTab *t = activeTab(); t && t->editor->isLatex())
                 m_preview->requestDraftNow();
         });
+        connect(m_langPopup, &LanguageSelectorPopup::runTargetSelected, this, [this](const QString &target) {
+            if (EditorTab *t = activeTab()) {
+                t->runTarget = target;
+                setSavedRunTargetFor(t->languageId, target);
+                statusBar()->showMessage(tr("Bersaglio F5 impostato: %1").arg(target), 3000);
+            }
+        });
+        connect(m_langPopup, &LanguageSelectorPopup::customRunCommandRequested, this, [this] {
+            EditorTab *t = activeTab();
+            if (!t)
+                return;
+            bool ok = false;
+            const QString cur = customRunCommandFor(t->languageId);
+            const QString cmd = QInputDialog::getText(
+                this, tr("Comando F5 personalizzato"),
+                tr("Comando da eseguire (variabili: {file}, {fileDir}, {projectDir}, {outBinary}; lascia vuoto per ripristinare):"),
+                QLineEdit::Normal, cur, &ok);
+            if (ok)
+                setCustomRunCommandFor(t->languageId, cmd.trimmed());
+        });
         connect(m_langPopup, &LanguageSelectorPopup::toolConfigured, this, [this](const QString &) { updateTopBar(); });
         connect(m_langPopup, &LanguageSelectorPopup::newJsonProfileRequested, this, &MainWindow::openNewJsonProfileDialog);
     }
@@ -1367,6 +1472,12 @@ void MainWindow::openLanguageSelector()
     ctx.isEmptySheet = !t || !t->editor || t->editor->text().trimmed().isEmpty();
     ctx.isLatex = t && t->editor && t->editor->isLatex();
     ctx.latexMainFile = m_preview->mainRelPath();
+    if (t && !ctx.isLatex) {
+        ctx.runTargets = RunController::detectProjectTargets(m_projectDir, t->languageId);
+        ctx.selectedRunTarget = t->runTarget.isEmpty() ? savedRunTargetFor(t->languageId) : t->runTarget;
+        if (ctx.selectedRunTarget.isEmpty() && !ctx.runTargets.isEmpty())
+            ctx.selectedRunTarget = ctx.runTargets.first();
+    }
     const QPoint pos = m_langBtn->mapToGlobal(QPoint(0, m_langBtn->height() + 2));
     m_langPopup->openAt(pos, ctx);
 }
@@ -1413,9 +1524,194 @@ void MainWindow::onRunOrCompile()
         return;
     if (t->editor->isLatex()) {
         m_preview->requestFull();
-    } else {
-        statusBar()->showMessage(tr("Esecuzione %1 (in arrivo nella fase 2)").arg(t->languageId), 3000);
+        return;
     }
+
+    // Sicurezza §7: se si esegue in un progetto non attendibile, chiedi conferma
+    const bool inProject = !t->filePath.isEmpty() && !m_projectDir.isEmpty();
+    if (inProject && !m_trusted) {
+        const auto ans = QMessageBox::question(
+            this, tr("Abilita strumenti del progetto"),
+            tr("Questo progetto è aperto in sola modifica.\nAbilitare compilazione, esecuzione e server LSP per «%1»?")
+                .arg(QDir(m_projectDir).dirName()),
+            QMessageBox::Yes | QMessageBox::Cancel);
+        if (ans != QMessageBox::Yes)
+            return;
+        setTrusted(true);
+    }
+
+    // Segnala le modifiche da salvare prima di eseguire un comando che legge dal disco (spec §3)
+    if (!t->filePath.isEmpty() && t->editor->isModified()) {
+        if (m_autoSaveBeforeRun) {
+            saveTab(activeTabIndex(), false);
+        } else {
+            const auto ans = QMessageBox::question(
+                this, tr("Modifiche non salvate"),
+                tr("Il file «%1» ha modifiche non salvate. Salvarlo prima di eseguire?")
+                    .arg(QFileInfo(t->filePath).fileName()),
+                QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+            if (ans == QMessageBox::Cancel)
+                return;
+            if (ans == QMessageBox::Save && !saveTab(activeTabIndex(), false))
+                return;
+        }
+    }
+
+    RunRequest req;
+    req.languageId = t->languageId;
+    req.filePath = t->filePath;
+    req.draftId = t->draftId;
+    req.bufferText = t->editor->utf8Text();
+    req.projectDir = m_projectDir;
+    req.selectedTarget = t->runTarget.isEmpty() ? savedRunTargetFor(t->languageId) : t->runTarget;
+    req.customCommand = customRunCommandFor(t->languageId);
+
+    setBottomPanelVisible(true);
+    m_runner->run(req);
+}
+
+void MainWindow::stopExecution()
+{
+    if (m_runner && m_runner->isRunning())
+        m_runner->stop();
+}
+
+void MainWindow::setBottomPanelVisible(bool visible)
+{
+    if (!m_bottomPanel)
+        return;
+    if (visible == m_bottomPanel->isVisible()) {
+        if (visible && m_bottomPanel->currentView() == BottomPanel::View::Terminal)
+            m_bottomPanel->shellTerminal()->focusTerminal();
+        return;
+    }
+    if (!visible && m_bottomPanel->height() > 0)
+        m_lastBottomHeight = m_bottomPanel->height();
+    m_bottomPanel->setVisible(visible);
+    if (visible) {
+        const int total = qMax(height(), 600);
+        const int bh = qBound(140, m_lastBottomHeight, total / 2);
+        m_verticalSplit->setSizes({total - bh, bh});
+        if (m_bottomPanel->currentView() == BottomPanel::View::Terminal) {
+            m_bottomPanel->ensureShellStarted();
+            m_bottomPanel->shellTerminal()->focusTerminal();
+        }
+    } else if (LatexEditor *ed = editor()) {
+        ed->setFocus();
+    }
+    if (m_bottomPanelAction) {
+        QSignalBlocker b(m_bottomPanelAction);
+        m_bottomPanelAction->setChecked(visible);
+    }
+}
+
+bool MainWindow::bottomPanelVisible() const
+{
+    return m_bottomPanel && m_bottomPanel->isVisible();
+}
+
+void MainWindow::toggleBottomPanel()
+{
+    setBottomPanelVisible(!bottomPanelVisible());
+}
+
+void MainWindow::wireEditorSignals(EditorTab *tab)
+{
+    connect(tab->editor, &LatexEditor::revisionChanged, this, [this, tab](quint64 rev) {
+        onEditorRevisionChanged(tab, rev);
+    });
+    connect(tab->editor, &LatexEditor::lspCompletionRequested, this,
+            [this, tab](quint64 rev, int cursorPos, int line0, int byteCol) {
+                if (tab->filePath.isEmpty() || !m_trusted)
+                    return;
+                const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_projectDir;
+                LspClient *c = m_lsp->existingClientFor(tab->languageId, rootDir);
+                if (!c || !c->isInitialized())
+                    return;
+                const QByteArray lineBytes = tab->editor->text(line0).toUtf8();
+                c->requestCompletion(tab->filePath, rev, cursorPos, line0, byteCol, lineBytes);
+            });
+    connect(tab->editor, &LatexEditor::hoverRequested, this,
+            [this, tab](int line0, int byteCol, const QPoint &globalPos) {
+                if (tab->filePath.isEmpty() || !m_trusted)
+                    return;
+                const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_projectDir;
+                LspClient *c = m_lsp->existingClientFor(tab->languageId, rootDir);
+                if (!c || !c->isInitialized())
+                    return;
+                c->requestHover(tab->filePath, tab->editor->revision(), line0, byteCol, tab->editor->text(line0).toUtf8(), globalPos);
+            });
+    connect(tab->editor, &LatexEditor::ctrlClicked, this, [this, tab](int line1, int byteCol) {
+        if (tab->editor->isLatex()) {
+            // Fase 3: SyncTeX forward sarà collegato qui
+            return;
+        }
+        if (tab->filePath.isEmpty() || !m_trusted)
+            return;
+        const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_projectDir;
+        LspClient *c = m_lsp->existingClientFor(tab->languageId, rootDir);
+        if (!c || !c->isInitialized())
+            return;
+        c->requestDefinition(tab->filePath, tab->editor->revision(), line1 - 1, byteCol,
+                             tab->editor->text(line1 - 1).toUtf8());
+    });
+}
+
+void MainWindow::ensureLspForTab(EditorTab *tab)
+{
+    if (!tab || tab->filePath.isEmpty() || !m_trusted)
+        return;
+    const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_projectDir;
+    LspClient *c = m_lsp->clientFor(tab->languageId, rootDir);
+    if (!c)
+        return;
+    const LanguageProfile *p = LanguageRegistry::instance().findById(tab->languageId);
+    const QString lspLang = (p && !p->languageServer.languageId.isEmpty()) ? p->languageServer.languageId : tab->languageId;
+    c->didOpen(tab->filePath, lspLang, tab->editor->revision(), tab->editor->utf8Text());
+}
+
+void MainWindow::notifyLspDidChange(EditorTab *tab)
+{
+    if (!tab || tab->filePath.isEmpty() || !m_trusted)
+        return;
+    const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_projectDir;
+    if (LspClient *c = m_lsp->existingClientFor(tab->languageId, rootDir))
+        c->didChange(tab->filePath, tab->editor->revision(), tab->editor->utf8Text());
+}
+
+QString MainWindow::customRunCommandFor(const QString &langId) const
+{
+    QSettings s;
+    const QString key = QStringLiteral("runCmd/%1/%2")
+                            .arg(QString::fromUtf8(m_projectDir.toUtf8().toBase64()), langId);
+    return s.value(key).toString();
+}
+
+void MainWindow::setCustomRunCommandFor(const QString &langId, const QString &cmd)
+{
+    QSettings s;
+    const QString key = QStringLiteral("runCmd/%1/%2")
+                            .arg(QString::fromUtf8(m_projectDir.toUtf8().toBase64()), langId);
+    if (cmd.isEmpty())
+        s.remove(key);
+    else
+        s.setValue(key, cmd);
+}
+
+QString MainWindow::savedRunTargetFor(const QString &langId) const
+{
+    QSettings s;
+    const QString key = QStringLiteral("runTarget/%1/%2")
+                            .arg(QString::fromUtf8(m_projectDir.toUtf8().toBase64()), langId);
+    return s.value(key).toString();
+}
+
+void MainWindow::setSavedRunTargetFor(const QString &langId, const QString &target)
+{
+    QSettings s;
+    const QString key = QStringLiteral("runTarget/%1/%2")
+                            .arg(QString::fromUtf8(m_projectDir.toUtf8().toBase64()), langId);
+    s.setValue(key, target);
 }
 
 void MainWindow::scheduleDraftAutosave()
@@ -1820,6 +2116,10 @@ void MainWindow::closeEvent(QCloseEvent *e)
             }
         }
     }
+    if (m_runner && m_runner->isRunning())
+        m_runner->stop();
+    if (m_lsp)
+        m_lsp->shutdownAll();
     persistSession();
     SessionManager::clearAllDrafts();
     SessionManager::markSessionRunning(false);
