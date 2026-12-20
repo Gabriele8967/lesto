@@ -1119,7 +1119,10 @@ void MainWindow::enforceSmallScreenRule()
     if (!m_pdfPane->isVisible() || !m_tabs->isVisible())
         return;
     const int availWorkWidth = m_workSplit->width();
-    if (sidebarVisible() && availWorkWidth < 2 * kMinSplitHalfPx) {
+    const bool halfTooNarrow = (availWorkWidth < 2 * kMinSplitHalfPx) ||
+                               (m_tabs->width() > 0 && m_tabs->width() < kMinSplitHalfPx) ||
+                               (m_pdfPane->width() > 0 && m_pdfPane->width() < kMinSplitHalfPx);
+    if (sidebarVisible() && halfTooNarrow) {
         setSidebarVisible(false);
     }
 }

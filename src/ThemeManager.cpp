@@ -420,6 +420,24 @@ void ThemeManager::applyToApplication()
             background-color: %6;
             color: %7;
         }
+        QCheckBox::indicator, QListWidget::indicator {
+            width: 14px;
+            height: 14px;
+            border: 1px solid %10;
+            border-radius: 3px;
+            background-color: %12;
+        }
+        QCheckBox::indicator:hover, QListWidget::indicator:hover {
+            border-color: %8;
+        }
+        QCheckBox::indicator:checked, QListWidget::indicator:checked {
+            background-color: %8;
+            border-color: %8;
+        }
+        QCheckBox::indicator:indeterminate, QListWidget::indicator:indeterminate {
+            background-color: %6;
+            border-color: %8;
+        }
         QSplitter::handle {
             background-color: %4;
         }

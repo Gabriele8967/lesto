@@ -127,11 +127,15 @@ add_executable(phase2_all_languages_live tests/phase2_all_languages_live.cpp)
 target_link_libraries(phase2_all_languages_live PRIVATE lesto_core Qt6::Test)
 add_test(NAME phase2_all_languages_live COMMAND phase2_all_languages_live)
 
+add_executable(item10_edgecases_tests tests/item10_edgecases_tests.cpp)
+target_link_libraries(item10_edgecases_tests PRIVATE lesto_core Qt6::Test)
+add_test(NAME item10_edgecases_tests COMMAND item10_edgecases_tests)
+
 add_executable(bench_suite tests/bench_suite.cpp)
 target_link_libraries(bench_suite PRIVATE lesto_core Qt6::Test)
 
 add_executable(gui_visual_check tests/gui_visual_check.cpp)
 target_link_libraries(gui_visual_check PRIVATE lesto_core Qt6::Test)
 
-set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests regression_tests phase2_all_languages_live PROPERTIES
+set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests regression_tests phase2_all_languages_live item10_edgecases_tests PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

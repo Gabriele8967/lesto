@@ -34,6 +34,8 @@ BottomPanel::BottomPanel(QWidget *parent) : QWidget(parent)
 
     m_cmdLabel = new QLabel;
     m_cmdLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_cmdLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_cmdLabel->setMinimumWidth(0);
     hl->addWidget(m_cmdLabel, 1);
 
     m_statusBadge = new QLabel;
