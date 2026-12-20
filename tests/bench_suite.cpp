@@ -2,8 +2,10 @@
 // Misura separatamente ogni metrica della tabella di accettazione §8 e la memoria PSS
 // reale letta da /proc/<pid>/smaps_rollup, riportando piattaforma, CPU, mediana, p95 e massimo.
 
+#include "AutoIndent.h"
 #include "BottomPanel.h"
 #include "Clock.h"
+#include "FileExplorer.h"
 #include "GitClient.h"
 #include "LatexEditor.h"
 #include "LspClient.h"
@@ -443,6 +445,70 @@ int main(int argc, char **argv)
         }
     }
 
+    // -------------------------------------------------------- 9. Nuove funzioni: FileExplorer 2500 file (stall max GUI), AutoIndent parola completa, snapshotProfiles O(1)
+    std::vector<double> explorerMaxGapTimes;
+    {
+        QTemporaryDir bigDir;
+        for (int i = 0; i < 2500; ++i) {
+            QFile f(bigDir.path() + QStringLiteral("/f_%1.c").arg(i, 4, 10, QChar('0')));
+            if (f.open(QIODevice::WriteOnly))
+                f.close();
+        }
+        FileExplorer exp;
+        exp.resize(280, 600);
+        exp.show();
+        (void)QTest::qWaitForWindowExposed(&exp);
+        for (int run = 0; run < 5; ++run) {
+            bool done = false;
+            auto c = QObject::connect(&exp, &FileExplorer::refreshFinished, [&] { done = true; });
+            double lastTick = Clock::nowMs();
+            double maxGap = 0.0;
+            QTimer wd;
+            wd.setInterval(4);
+            QObject::connect(&wd, &QTimer::timeout, [&] {
+                const double now = Clock::nowMs();
+                const double gap = now - lastTick;
+                lastTick = now;
+                if (gap > maxGap)
+                    maxGap = gap;
+            });
+            wd.start();
+            if (run == 0)
+                exp.setRootPath(bigDir.path());
+            else
+                exp.refresh();
+            spinUntil([&] { return done && exp.tree()->topLevelItemCount() == 2500; }, 8000);
+            wd.stop();
+            QObject::disconnect(c);
+            explorerMaxGapTimes.push_back(maxGap);
+        }
+    }
+
+    std::vector<double> autoIndentNewlineTimes;
+    {
+        const LanguageProfile *bashProf = LanguageRegistry::instance().findById(QStringLiteral("bash"));
+        IndentStyle st;
+        st.useTabs = false;
+        st.tabWidth = 4;
+        const QStringList prev{QStringLiteral("if true; then"), QStringLiteral("    find ."), QStringLiteral("    done_x=1")};
+        if (bashProf) {
+            for (int i = 0; i < 100; ++i) {
+                const double t0 = Clock::nowMs();
+                (void)AutoIndent::computeNewlineKeywordDedent(QStringLiteral("    fi"), prev, *bashProf, st);
+                (void)AutoIndent::computeNewline(QStringLiteral("fi"), 2, *bashProf, st);
+                autoIndentNewlineTimes.push_back(Clock::nowMs() - t0);
+            }
+        }
+    }
+
+    std::vector<double> snapshotTimes;
+    for (int i = 0; i < 200; ++i) {
+        const double t0 = Clock::nowMs();
+        auto s = LanguageRegistry::instance().snapshotProfiles();
+        Q_UNUSED(s);
+        snapshotTimes.push_back(Clock::nowMs() - t0);
+    }
+
     report << fmtRow(QStringLiteral("Digitazione durante build"), computeStats(keystrokeDuringBuild), 33)
            << fmtRow(QStringLiteral("Suggerimenti locali LaTeX"), computeStats(completionTimes), 50)
            << fmtRow(QStringLiteral("Cambio linguaggio (500 righe)"), computeStats(langSwitchTimes), 50)
@@ -451,6 +517,14 @@ int main(int argc, char **argv)
            << fmtRow(QStringLiteral("Stato Git locale (5.000 file, 10 mod.)"), computeStats(gitStatus5000Times), 300)
            << fmtRow(QStringLiteral("Avvio a caldo (finestra + primo carattere)"), computeStats(warmStartupTimes), 500)
            << fmtRow(QStringLiteral("Anteprima LaTeX breve (2 pagine)"), computeStats(preview2PagesTimes), 400)
+           << ""
+           << "## Nuove funzioni (Incarico B)"
+           << ""
+           << "| Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |"
+           << "|---|---:|---:|---:|---:|---:|---|"
+           << fmtRow(QStringLiteral("Albero file 2.500 voci (pausa max GUI)"), computeStats(explorerMaxGapTimes), 33)
+           << fmtRow(QStringLiteral("AutoIndent parola completa (Invio)"), computeStats(autoIndentNewlineTimes), 5)
+           << fmtRow(QStringLiteral("Snapshot profili O(1) (N6)"), computeStats(snapshotTimes), 1)
            << ""
            << QStringLiteral("- Dettaglio anteprima LaTeX (mediana / p95): pausa `%1 / %2 ms`, pdfLaTeX `%3 / %4 ms`.")
                   .arg(computeStats(previewDebounceOnly).median, 0, 'f', 1)
