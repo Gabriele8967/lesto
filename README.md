@@ -148,6 +148,8 @@ cmake --install build --prefix ~/.local    # installazione utente (bin, .desktop
 | Scorciatoia | Azione |
 |---|---|
 | `Ctrl+N` | Nuova scheda vuota |
+| `Ctrl+F` / `Ctrl+H` | Barra Trova / Sostituisci non modale nel file (con `F3`/`Shift+F3`, `Esc`, regex sicure) |
+| `Ctrl+G` | Vai alla riga (`riga` o `riga:colonna`) |
 | `Ctrl+P` | Ricerca rapida file per nome o frammenti di percorso |
 | `Ctrl+Shift+F` | Ricerca nel contenuto del progetto (`ripgrep`) |
 | `Ctrl+L` | Selettore unificato linguaggi, nuova prova, bersaglio F5 e configurazione strumenti |
@@ -212,29 +214,32 @@ e garantisce piena fedeltà tipografica.
 
 | Operazione | Prove | `offscreen` med / p95 | `xcb` (Xvfb) med / p95 | Obiettivo p95 | Esito |
 |---|---:|---:|---:|---:|---|
-| Digitazione durante build | 100 | 3,6 / 5,1 ms | 4,1 / 5,2 ms | ≤ 33 ms | OK |
-| Suggerimenti locali LaTeX | 200 | 1,0 / 1,8 ms | 1,2 / 2,1 ms | ≤ 50 ms | OK |
-| Cambio linguaggio (500 righe) | 100 | 17,8 / 27,4 ms | 21,2 / 42,0 ms | ≤ 50 ms | OK |
-| Riapertura del terminale | 100 | 2,8 / 2,9 ms | 4,9 / 5,3 ms | ≤ 50 ms | OK |
-| Apertura file 100 KB | 100 | 17,8 / 25,4 ms | 25,7 / 57,6 ms | ≤ 100 ms | OK |
-| Stato Git locale (5.000 file, 10 mod.) | 20 | 34,2 / 37,8 ms | 32,3 / 38,0 ms | ≤ 300 ms | OK |
-| Avvio a caldo (finestra + primo carattere) | 20 | 88,2 / 99,7 ms | 102,6 / 117,5 ms | ≤ 500 ms | OK |
-| Anteprima LaTeX breve (2 pagine) | 20 | 292,8 / 296,5 ms | 295,3 / 307,4 ms | ≤ 400 ms | OK |
-| Albero file 2.500 voci (pausa max GUI) | 5 | 5,8 / 6,4 ms | 5,7 / 5,9 ms | ≤ 33 ms | OK |
-| AutoIndent parola completa (Invio) | 100 | 0,3 / 0,3 ms | 0,3 / 0,4 ms | ≤ 5 ms | OK |
+| Digitazione durante build | 100 | 1,1 / 3,6 ms | 3,8 / 5,4 ms | ≤ 33 ms | OK |
+| Suggerimenti locali LaTeX | 200 | 0,8 / 1,5 ms | 1,1 / 2,3 ms | ≤ 50 ms | OK |
+| Cambio linguaggio (500 righe) | 100 | 14,2 / 25,5 ms | 16,2 / 28,8 ms | ≤ 50 ms | OK |
+| Riapertura del terminale | 100 | 2,3 / 2,6 ms | 2,8 / 3,1 ms | ≤ 50 ms | OK |
+| Apertura file 100 KB | 100 | 17,7 / 26,6 ms | 19,6 / 29,0 ms | ≤ 100 ms | OK |
+| Stato Git locale (5.000 file, 10 mod.) | 20 | 27,2 / 34,5 ms | 28,9 / 36,9 ms | ≤ 300 ms | OK |
+| Avvio a caldo (finestra + primo carattere) | 20 | 93,1 / 101,2 ms | 160,8 / 176,9 ms | ≤ 500 ms | OK |
+| Anteprima LaTeX breve (2 pagine) | 20 | 284,7 / 296,2 ms | 283,9 / 288,7 ms | ≤ 400 ms | OK |
+| Albero file 2.500 voci (pausa max GUI) | 5 | 5,4 / 7,7 ms | 6,2 / 7,0 ms | ≤ 33 ms | OK |
+| AutoIndent parola completa (Invio) | 100 | 0,3 / 0,3 ms | 0,3 / 0,3 ms | ≤ 5 ms | OK |
 | Snapshot profili linguaggio O(1) | 200 | 0,0 / 0,0 ms | 0,0 / 0,0 ms | ≤ 1 ms | OK |
+| Apertura barra Trova | 30 | 2,3 / 2,4 ms | 3,4 / 3,5 ms | ≤ 50 ms | OK |
+| Primo risultato file 10 MB | 20 | 47,4 / 49,2 ms | 48,6 / 50,7 ms | ≤ 100 ms | OK |
+| Digitazione con tutte le occorrenze evidenziate | 100 | 1,9 / 2,0 ms | 2,2 / 2,3 ms | ≤ 16 ms | OK |
 
 - **Indagine e ottimizzazione anteprima LaTeX breve**: con la cache asincrona del **formato precompilato non
   compresso del preambolo con convalida `-recorder` (`.fls`)** (SHA-256 di tutti gli input del progetto
   incluse bozze non salvate, impronta anti-shadowing dei file locali, mtime/dimensione di `pdflatex` e di
   tutti gli input TeX Live, data per `\today`, esclusione di `\jobname`/pacchetti con `OUTPUT` imprevisti e
   ripiego automatico su `pdflatex` standard), in misura isolata a sistema scarico il solo `pdflatex` resta
-  intorno a **149 / 155 ms** (totale **292–298 ms p95 `offscreen` / 307 ms p95 `xcb`**, pausa `120,5 / 121,1 ms`).
+  intorno a **140 / 153 ms** (totale **285–296 ms p95 `offscreen` / 289 ms p95 `xcb`**, pausa `120,7 / 121,2 ms`).
   Sotto carico o nel transitorio mentre la cache viene costruita in background su `texlive-full`, il p95 può
   comunque avvicinarsi o superare i 400 ms.
 - **Memoria PSS** (`/proc/<pid>/smaps_rollup`):
-  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **44,7 MiB PSS `offscreen` / 42,0 MiB PSS `xcb`** (obiettivo ≤ 180 MiB — OK).
-  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **185,5 MiB PSS `offscreen` / 175,1 MiB PSS `xcb`**.
+  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **45,1 MiB PSS `offscreen` / 51,5 MiB PSS `xcb`** (obiettivo ≤ 180 MiB — OK).
+  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **182,1 MiB PSS `offscreen` / 191,9 MiB PSS `xcb`**.
 
 ---
 
