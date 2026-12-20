@@ -3,6 +3,7 @@
 #include "GitClient.h"
 
 #include <QWidget>
+#include <functional>
 
 class QLabel;
 class QLineEdit;
@@ -40,6 +41,7 @@ public:
     void triggerCommit(const QString &message);
     void triggerPublish(bool skipConfirmDialog = false);
     void triggerUpdate();
+    void setPublishConfirmHookForTest(std::function<bool(const QString &promptText, const GitPushTarget &target)> hook);
 
 signals:
     void statusSummaryChanged(const QString &branch, int modifiedCount, bool isRepo);
@@ -82,7 +84,13 @@ private:
 
     bool m_updatingList = false;
     bool m_lastPushFailed = false;
+    bool m_refreshDiffAfterStatus = false;
     QString m_selectedRelPath;
     QString m_pendingCommitMessage;
     quint64 m_pendingCommitRepoGen = 0;
+    quint64 m_ctxProjectId = 0;
+    QString m_ctxDir;
+    bool m_ctxTrusted = false;
+    bool m_ctxInitialized = false;
+    std::function<bool(const QString &, const GitPushTarget &)> m_publishConfirmHook;
 };

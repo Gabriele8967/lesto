@@ -61,7 +61,8 @@ struct GitPushTarget {
     QString remote;
     QString localBranch;
     QString remoteBranch;
-    QString remoteUrl;
+    QString remoteUrl;     // prima URL / riepilogo
+    QStringList pushUrls;  // tutte le URL effettive di push (`remote get-url --push --all`, #15)
     bool setUpstream = false;
     QString error;
 

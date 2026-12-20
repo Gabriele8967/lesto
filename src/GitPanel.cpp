@@ -24,6 +24,7 @@
 namespace {
 constexpr int kRelPathRole = Qt::UserRole + 1;
 constexpr int kUntrackedRole = Qt::UserRole + 2;
+constexpr int kRepoGenRole = Qt::UserRole + 3;
 
 class GitFileDelegate : public QStyledItemDelegate {
 public:
@@ -249,14 +250,36 @@ void GitPanel::applyTheme()
 
 void GitPanel::setProjectContext(quint64 projectId, const QString &dirPath, bool trusted)
 {
+    const QString normDir = dirPath.isEmpty() ? QString() : QDir(dirPath).absolutePath();
+    // N10: idempotente — riaprire un file nello stesso progetto già attendibile non annulla
+    // mai un commit pendente o la coda Git!
+    if (m_ctxInitialized && projectId == m_ctxProjectId && normDir == m_ctxDir && trusted == m_ctxTrusted)
+        return;
+    m_ctxInitialized = true;
+    m_ctxProjectId = projectId;
+    m_ctxDir = normDir;
+    m_ctxTrusted = trusted;
+
     m_lastPushFailed = false;
+    m_refreshDiffAfterStatus = false;
     m_selectedRelPath.clear();
     // #14: annulla sempre qualsiasi commit pendente al cambio/chiusura di repository!
     m_pendingCommitMessage.clear();
     m_pendingCommitRepoGen = 0;
     m_feedback->hide();
+    // N4: svuota e disabilita immediatamente la lista al cambio repository così nessuna riga del
+    // vecchio progetto A può preparare un file omonimo in B mentre lo status di B è in volo!
+    m_updatingList = true;
+    m_files->clear();
+    m_files->setEnabled(false);
+    m_updatingList = false;
     updatePublishButton();
-    m_git->setContext(projectId, dirPath, trusted);
+    m_git->setContext(projectId, normDir, trusted);
+}
+
+void GitPanel::setPublishConfirmHookForTest(std::function<bool(const QString &, const GitPushTarget &)> hook)
+{
+    m_publishConfirmHook = std::move(hook);
 }
 
 void GitPanel::setProjectDir(const QString &dirPath)
@@ -324,7 +347,10 @@ void GitPanel::onStatusUpdated(const GitStatusSnapshot &st)
     m_updatingList = true;
     m_files->setUpdatesEnabled(false);
     m_files->clear();
+    m_files->setEnabled(true);
 
+    bool selectedStillPresent = false;
+    bool selectedUntracked = false;
     for (const GitFileEntry &fe : st.files) {
         QString badge;
         if (fe.untracked)
@@ -343,14 +369,29 @@ void GitPanel::onStatusUpdated(const GitStatusSnapshot &st)
         it->setCheckState(fe.checkState());
         it->setData(kRelPathRole, fe.relPath);
         it->setData(kUntrackedRole, fe.untracked);
+        it->setData(kRepoGenRole, QVariant::fromValue<qulonglong>(st.repoGen));
         it->setToolTip(fe.relPath);
         m_files->addItem(it);
-        if (fe.relPath == m_selectedRelPath)
+        if (fe.relPath == m_selectedRelPath) {
             m_files->setCurrentItem(it);
+            selectedStillPresent = true;
+            selectedUntracked = fe.untracked;
+        }
     }
 
     m_files->setUpdatesEnabled(true);
     m_updatingList = false;
+
+    // Aggiorna automaticamente il riquadro differenze dopo stage/unstage dalla spunta!
+    if (m_refreshDiffAfterStatus) {
+        m_refreshDiffAfterStatus = false;
+        if (!m_selectedRelPath.isEmpty()) {
+            if (selectedStillPresent)
+                m_git->requestFileDiff(m_selectedRelPath, selectedUntracked);
+            else
+                emit showDiffRequested(m_selectedRelPath, {}, {});
+        }
+    }
 
     const QStringList staged = st.stagedFiles();
     if (staged.isEmpty()) {
@@ -383,9 +424,16 @@ void GitPanel::onItemChanged(QListWidgetItem *item)
 {
     if (m_updatingList || !item)
         return;
+    // N4: ignora rigorosamente righe appartenenti a una generazione precedente di repository!
+    const quint64 itemGen = item->data(kRepoGenRole).toULongLong();
+    if (itemGen != 0 && itemGen != m_git->repoGen())
+        return;
     const QString rel = item->data(kRelPathRole).toString();
     if (rel.isEmpty())
         return;
+    // Aggiorna automaticamente il riquadro differenze al completamento di stage/unstage!
+    m_selectedRelPath = rel;
+    m_refreshDiffAfterStatus = true;
     if (item->checkState() == Qt::Checked)
         m_git->stageFile(rel);
     else
@@ -395,6 +443,9 @@ void GitPanel::onItemChanged(QListWidgetItem *item)
 void GitPanel::onItemClicked(QListWidgetItem *item)
 {
     if (!item)
+        return;
+    const quint64 itemGen = item->data(kRepoGenRole).toULongLong();
+    if (itemGen != 0 && itemGen != m_git->repoGen())
         return;
     m_selectedRelPath = item->data(kRelPathRole).toString();
     const bool untracked = item->data(kUntrackedRole).toBool();
@@ -432,12 +483,17 @@ void GitPanel::triggerPublish(bool skipConfirmDialog)
             return;
         }
         if (!skipConfirmDialog) {
-            const QString urlNote = target.remoteUrl.isEmpty() ? QString() : QStringLiteral("\n(%1)").arg(target.remoteUrl);
-            if (!ItalianDialogs::askConfirm(
-                    this, tr("Pubblica modifiche"),
-                    tr("Pubblicare il ramo locale «%1» su «%2»?%3\n(Push normale, mai forzato.)")
-                        .arg(target.localBranch, target.displayDest(), urlNote),
-                    tr("Pubblica"), false, false))
+            const QStringList urls = !target.pushUrls.isEmpty() ? target.pushUrls
+                                                                : (target.remoteUrl.isEmpty() ? QStringList{} : QStringList{target.remoteUrl});
+            const QString urlNote = urls.isEmpty() ? QString() : (QStringLiteral("\n") + urls.join(QLatin1Char('\n')));
+            const QString prompt =
+                tr("Pubblicare il ramo locale «%1» su «%2»?%3\n(Push normale, mai forzato.)")
+                    .arg(target.localBranch, target.displayDest(), urlNote);
+            const bool confirmed = m_publishConfirmHook
+                                       ? m_publishConfirmHook(prompt, target)
+                                       : ItalianDialogs::askConfirm(this, tr("Pubblica modifiche"), prompt,
+                                                                    tr("Pubblica"), false, false);
+            if (!confirmed)
                 return;
         }
         m_git->pushResolved(target);

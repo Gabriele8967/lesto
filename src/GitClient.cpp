@@ -41,8 +41,34 @@ static bool hasDotGitUpward(const QString &dirPath)
     return false;
 }
 
+static QString stripTrailingNewlines(QString s)
+{
+    while (s.endsWith(QLatin1Char('\n')) || s.endsWith(QLatin1Char('\r')))
+        s.chop(1);
+    return s;
+}
+
+static QStringList parseLinesPreserveSpaces(const QString &text)
+{
+    QStringList out;
+    const QStringList raw = text.split(QLatin1Char('\n'));
+    for (QString line : raw) {
+        if (line.endsWith(QLatin1Char('\r')))
+            line.chop(1);
+        if (!line.isEmpty())
+            out << line;
+    }
+    return out;
+}
+
 void GitClient::setContext(quint64 projectId, const QString &dirPath, bool trusted)
 {
+    const QString normDir = dirPath.isEmpty() ? QString() : QDir(dirPath).absolutePath();
+    // N10: aggiornamento idempotente — se progetto, directory e fiducia sono identici non annullare
+    // né coda di scrittura né commit pendenti!
+    if (projectId == m_projectId && normDir == m_repoDir && trusted == m_trusted)
+        return;
+
     m_refreshTimer.stop();
     // #14: incrementa repoGen e svuota la coda di scrittura pendente così nessuna operazione
     // in volo del vecchio repository può applicarsi o emettere eventi sul nuovo!
@@ -53,7 +79,7 @@ void GitClient::setContext(quint64 projectId, const QString &dirPath, bool trust
 
     m_projectId = projectId;
     m_trusted = trusted;
-    m_repoDir = dirPath.isEmpty() ? QString() : QDir(dirPath).absolutePath();
+    m_repoDir = normDir;
     m_workTreeRoot.clear();
     m_workTreeResolved = false;
     m_lastStatus = GitStatusSnapshot{};
@@ -305,14 +331,15 @@ void GitClient::refreshStatusNow()
     }
 
     // #16: risolve una sola volta la vera radice del worktree (`rev-parse --show-toplevel`)
-    // così tutti i comandi successivi (add/reset/diff/status) usano `workTreeRoot` come cwd!
+    // rimuovendo SOLO i terminatori \r/\n (mai spazi finali del nome cartella!).
     if (!m_workTreeResolved) {
         runGitAsync(cwd, {QStringLiteral("rev-parse"), QStringLiteral("--show-toplevel")},
                     [this, gen](const GitCommandResult &r) {
                         if (gen != m_repoGen)
                             return;
-                        if (r.ok && !r.stdoutText.trimmed().isEmpty()) {
-                            m_workTreeRoot = QDir(r.stdoutText.trimmed()).absolutePath();
+                        const QString rawRoot = stripTrailingNewlines(r.stdoutText);
+                        if (r.ok && !rawRoot.isEmpty()) {
+                            m_workTreeRoot = QDir(rawRoot).absolutePath();
                             m_workTreeResolved = true;
                             runStatusWithWorkTree(gen, m_workTreeRoot);
                         } else {
@@ -544,12 +571,12 @@ void GitClient::commitStaged(const QString &message)
 void GitClient::resolvePushTarget(std::function<void(const GitPushTarget &)> cb)
 {
     if (m_repoDir.isEmpty() || !m_trusted || !m_lastStatus.isRepo) {
-        cb({false, {}, {}, {}, {}, false, tr("Repository Git non attivo.")});
+        cb({false, {}, {}, {}, {}, {}, false, tr("Repository Git non attivo.")});
         return;
     }
     const QString branch = m_lastStatus.branch;
     if (branch.isEmpty() || branch == QLatin1String("HEAD scollegato")) {
-        cb({false, {}, {}, {}, {}, false, tr("Impossibile pubblicare da HEAD scollegato: crea o attiva un ramo.")});
+        cb({false, {}, {}, {}, {}, {}, false, tr("Impossibile pubblicare da HEAD scollegato: crea o attiva un ramo.")});
         return;
     }
 
@@ -562,7 +589,9 @@ void GitClient::resolvePushTarget(std::function<void(const GitPushTarget &)> cb)
             return;
         const QString effRemote = remote.isEmpty() ? QStringLiteral("origin") : remote;
         const QString effRemBranch = remoteBranch.isEmpty() ? branch : remoteBranch;
-        runGitAsync(wt, {QStringLiteral("remote"), QStringLiteral("get-url"), effRemote},
+        // #15: interroga TUTTE le URL effettive di push (`--push --all`), mai il solo URL di fetch!
+        runGitAsync(wt, {QStringLiteral("remote"), QStringLiteral("get-url"), QStringLiteral("--push"),
+                         QStringLiteral("--all"), effRemote},
                     [this, gen, effRemote, branch, effRemBranch, noUpstream, cb](const GitCommandResult &ur) {
                         if (gen != m_repoGen)
                             return;
@@ -571,9 +600,11 @@ void GitClient::resolvePushTarget(std::function<void(const GitPushTarget &)> cb)
                         t.remote = effRemote;
                         t.remoteBranch = effRemBranch;
                         t.setUpstream = noUpstream;
-                        if (ur.ok) {
+                        const QStringList urls = parseLinesPreserveSpaces(ur.stdoutText);
+                        if (ur.ok && !urls.isEmpty()) {
                             t.ok = true;
-                            t.remoteUrl = ur.stdoutText.trimmed();
+                            t.pushUrls = urls;
+                            t.remoteUrl = urls.join(QStringLiteral("\n"));
                         } else {
                             t.ok = false;
                             t.error = tr("Remoto «%1» non configurato.").arg(effRemote);
@@ -633,24 +664,49 @@ void GitClient::pushResolved(const GitPushTarget &target)
     const QString wt = workTreeRoot();
     const QString remBranch = target.remoteBranch.isEmpty() ? target.localBranch : target.remoteBranch;
     const QString refspec = QStringLiteral("refs/heads/%1:refs/heads/%2").arg(target.localBranch, remBranch);
-    // MAI push forzato (--force)! Push esplicito sul remoto e ref risolti e mostrati all'utente (#15).
-    enqueueWrite([this, gen, wt, remote = target.remote, refspec, setUp = target.setUpstream](std::function<void()> done) {
+    // MAI push forzato (--force)! Prima del push verifica che le URL effettive di push coincidano
+    // esattamente con quelle confermate dall'utente (#15), poi spinge il refspec esplicito.
+    enqueueWrite([this, gen, wt, remote = target.remote, expectedUrls = target.pushUrls, refspec,
+                  setUp = target.setUpstream](std::function<void()> done) {
         if (gen != m_repoGen) {
             done();
             return;
         }
-        QStringList args{QStringLiteral("push")};
-        if (setUp)
-            args << QStringLiteral("-u");
-        args << QStringLiteral("--") << remote << refspec;
-        runGitAsync(wt, args, [this, gen, done](const GitCommandResult &r) {
-            if (gen == m_repoGen) {
-                const QString msg = (r.stderrText + '\n' + r.stdoutText).trimmed();
-                emit pushFinished(r.ok, r.ok ? tr("Pubblicazione riuscita.") : msg);
-                refreshStatusNow();
-            }
-            done();
-        });
+        auto doPush = [this, gen, wt, remote, refspec, setUp, done] {
+            QStringList args{QStringLiteral("push")};
+            if (setUp)
+                args << QStringLiteral("-u");
+            args << QStringLiteral("--") << remote << refspec;
+            runGitAsync(wt, args, [this, gen, done](const GitCommandResult &r) {
+                if (gen == m_repoGen) {
+                    const QString msg = (r.stderrText + '\n' + r.stdoutText).trimmed();
+                    emit pushFinished(r.ok, r.ok ? tr("Pubblicazione riuscita.") : msg);
+                    refreshStatusNow();
+                }
+                done();
+            });
+        };
+        if (expectedUrls.isEmpty()) {
+            doPush();
+            return;
+        }
+        runGitAsync(wt, {QStringLiteral("remote"), QStringLiteral("get-url"), QStringLiteral("--push"),
+                         QStringLiteral("--all"), remote},
+                    [this, gen, expectedUrls, doPush, done](const GitCommandResult &check) {
+                        if (gen != m_repoGen) {
+                            done();
+                            return;
+                        }
+                        const QStringList actualUrls = parseLinesPreserveSpaces(check.stdoutText);
+                        if (!check.ok || actualUrls != expectedUrls) {
+                            emit pushFinished(
+                                false,
+                                tr("Destinazione di push cambiata dopo la conferma: pubblicazione annullata per sicurezza."));
+                            done();
+                            return;
+                        }
+                        doPush();
+                    });
     });
 }
 

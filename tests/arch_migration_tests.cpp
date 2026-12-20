@@ -2,6 +2,7 @@
 // Ogni passo aggiunge prima test che falliscono, poi la correzione architetturale.
 
 #include "BottomPanel.h"
+#include "DiffView.h"
 #include "FileExplorer.h"
 #include "GitClient.h"
 #include "GitPanel.h"
@@ -800,10 +801,11 @@ private slots:
                  qPrintable("Il commit pendente di A è stato eseguito per errore in B! Log B:\n" + logStr));
     }
 
-    // #15: Pubblica risolve pushRemote / remote.pushDefault e spinge esplicitamente sul remoto/ref risolto!
+    // #15: Pubblica mantiene l'upstream, risolve TUTTE le URL effettive (--push --all), le mostra nel dialogo
+    // di conferma (mai l'URL di fetch diverso!) e verifica che il commit arrivi solo sui remoti di push!
     void git15_publishUsesResolvedPushRemoteAndRef()
     {
-        QTemporaryDir originBare, pubBare, work;
+        QTemporaryDir fetchBare, pushBare1, pushBare2, work;
         auto run = [](const QString &cwd, const QStringList &args) {
             QProcess p;
             p.setWorkingDirectory(cwd);
@@ -811,48 +813,67 @@ private slots:
             QVERIFY(p.waitForFinished(10000));
             QCOMPARE(p.exitCode(), 0);
         };
-        run(originBare.path(), {"init", "--bare", "-q", "-b", "main"});
-        run(pubBare.path(), {"init", "--bare", "-q", "-b", "main"});
+        auto headMsg = [](const QString &bareDir) {
+            QProcess p;
+            p.setWorkingDirectory(bareDir);
+            p.start(QStringLiteral("git"), {"log", "-1", "--format=%s", "refs/heads/main"});
+            p.waitForFinished(5000);
+            return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+        };
+
+        run(fetchBare.path(), {"init", "--bare", "-q", "-b", "main"});
+        run(pushBare1.path(), {"init", "--bare", "-q", "-b", "main"});
+        run(pushBare2.path(), {"init", "--bare", "-q", "-b", "main"});
         run(work.path(), {"init", "-q", "-b", "main"});
         run(work.path(), {"config", "user.name", "Test"});
         run(work.path(), {"config", "user.email", "t@example.com"});
-        run(work.path(), {"remote", "add", "origin", originBare.path()});
-        run(work.path(), {"remote", "add", "pubrem", pubBare.path()});
+        run(work.path(), {"remote", "add", "origin", fetchBare.path()});
         writeBytes(work.path() + "/f.txt", "v1\n");
         run(work.path(), {"add", "f.txt"});
         run(work.path(), {"commit", "-q", "-m", "v1"});
         run(work.path(), {"push", "-u", "origin", "main"});
-        // Configura branch.main.pushRemote = pubrem (triangolare: upstream=origin/main, pushRemote=pubrem)
-        run(work.path(), {"config", "branch.main.pushRemote", "pubrem"});
+
+        // Configura URL di push distinti (pushurl multipli) mantenendo l'upstream su origin/main!
+        run(work.path(), {"remote", "set-url", "--push", "origin", pushBare1.path()});
+        run(work.path(), {"remote", "set-url", "--push", "--add", "origin", pushBare2.path()});
+
         writeBytes(work.path() + "/f.txt", "v2\n");
         run(work.path(), {"add", "f.txt"});
-        run(work.path(), {"commit", "-q", "-m", "v2_triangolare"});
-
-        // Rimuove branch.main.merge così upstream è vuoto ma pushRemote è pubrem!
-        run(work.path(), {"config", "--unset", "branch.main.merge"});
-        run(work.path(), {"config", "--unset", "branch.main.remote"});
+        run(work.path(), {"commit", "-q", "-m", "v2_pushurl_multi"});
 
         GitPanel panel;
         panel.setProjectDir(work.path());
         QVERIFY(spinUntil([&] { return panel.client()->lastStatus().isRepo; }, 5000));
+
+        bool confirmCalled = false;
+        QString shownPrompt;
+        GitPushTarget shownTarget;
+        panel.setPublishConfirmHookForTest([&](const QString &prompt, const GitPushTarget &target) {
+            confirmCalled = true;
+            shownPrompt = prompt;
+            shownTarget = target;
+            return true;
+        });
 
         bool pushDone = false, pushOk = false;
         QObject::connect(panel.client(), &GitClient::pushFinished, [&](bool ok, const QString &) {
             pushOk = ok;
             pushDone = true;
         });
-        panel.triggerPublish(true);
+        panel.triggerPublish(false);
         QVERIFY(spinUntil([&] { return pushDone; }, 10000));
+        QVERIFY(confirmCalled);
         QVERIFY(pushOk);
+        QCOMPARE(shownTarget.pushUrls.size(), 2);
+        QVERIFY2(shownPrompt.contains(pushBare1.path()) && shownPrompt.contains(pushBare2.path()),
+                 qPrintable("Il dialogo di conferma non mostra tutte le URL di push! Prompt:\n" + shownPrompt));
+        QVERIFY2(!shownPrompt.contains(fetchBare.path()),
+                 qPrintable("Il dialogo ha mostrato l'URL di fetch invece delle URL di push! Prompt:\n" + shownPrompt));
 
-        // Il commit v2_triangolare DEVE essere arrivato su pubBare (pushRemote), NON su originBare!
-        QProcess logPub;
-        logPub.setWorkingDirectory(pubBare.path());
-        logPub.start(QStringLiteral("git"), {"log", "--all", "--format=%s"});
-        QVERIFY(logPub.waitForFinished(5000));
-        const QString pubLog = QString::fromUtf8(logPub.readAllStandardOutput());
-        QVERIFY2(pubLog.contains("v2_triangolare"),
-                 qPrintable("Pubblica ha ignorato branch.main.pushRemote=pubrem! Log pubrem:\n" + pubLog));
+        // Il commit v2 deve essere arrivato su pushBare1 e pushBare2, ma NON su fetchBare!
+        QCOMPARE(headMsg(pushBare1.path()), QStringLiteral("v2_pushurl_multi"));
+        QCOMPARE(headMsg(pushBare2.path()), QStringLiteral("v2_pushurl_multi"));
+        QCOMPARE(headMsg(fetchBare.path()), QStringLiteral("v1"));
     }
 
     // #16: Aprendo una sottocartella repo/src, preparare `a.c` (in radice) deve preparare `repo/a.c`, NON `repo/src/a.c`!
@@ -1709,6 +1730,176 @@ private slots:
             return false;
         }, 4000);
         QVERIFY2(sawUiMsg, "protocolError di LspClient non è stato mostrato all'utente nell'interfaccia!");
+    }
+
+    // #16: Cartelle con spazio finale ("repo ") non devono mai collidere con la cartella sorella ("repo")!
+    void git16_trailingSpaceDirPreserved()
+    {
+        QTemporaryDir base;
+        const QString repoNoSpace = base.path() + "/repo";
+        const QString repoWithSpace = base.path() + "/repo ";
+        QDir().mkpath(repoNoSpace);
+        QDir().mkpath(repoWithSpace);
+
+        auto initR = [](const QString &dir, const QString &content) {
+            auto run = [&](const QStringList &args) {
+                QProcess p;
+                p.setWorkingDirectory(dir);
+                p.start(QStringLiteral("git"), args);
+                QVERIFY(p.waitForFinished(10000));
+                QCOMPARE(p.exitCode(), 0);
+            };
+            run({"init", "-q", "-b", "main"});
+            run({"config", "user.name", "Test"});
+            run({"config", "user.email", "t@example.com"});
+            writeBytes(dir + "/a.c", content.toUtf8());
+            run({"add", "a.c"});
+            run({"commit", "-q", "-m", "init"});
+            writeBytes(dir + "/a.c", (content + "mod\n").toUtf8());
+        };
+        initR(repoNoSpace, "senza_spazio\n");
+        initR(repoWithSpace, "con_spazio\n");
+
+        GitClient gc;
+        gc.setContext(1, repoWithSpace, true);
+        QVERIFY(spinUntil([&] { return gc.lastStatus().isRepo; }, 5000));
+        QCOMPARE(gc.workTreeRoot(), QDir(repoWithSpace).absolutePath());
+        gc.stageFile(QStringLiteral("a.c"));
+        QVERIFY(spinUntil([&] { return gc.lastStatus().stagedFiles().contains(QStringLiteral("a.c")); }, 5000));
+
+        QProcess st;
+        st.setWorkingDirectory(repoNoSpace);
+        st.start(QStringLiteral("git"), {"status", "--short"});
+        QVERIFY(st.waitForFinished(5000));
+        const QString outNoSpace = QString::fromUtf8(st.readAllStandardOutput());
+        QVERIFY2(outNoSpace.startsWith(QLatin1String(" M a.c")),
+                 qPrintable("repo senza spazio è stato modificato aprendo 'repo '! status: " + outNoSpace));
+    }
+
+    // N4: Al cambio di repository A -> B, la lista file viene svuotata subito così una riga vecchia di A
+    // non può mai preparare un file omonimo in B!
+    void new4_staleGitRowCannotStageNewRepo()
+    {
+        auto initR = [](const QString &dir) {
+            auto run = [&](const QStringList &args) {
+                QProcess p;
+                p.setWorkingDirectory(dir);
+                p.start(QStringLiteral("git"), args);
+                QVERIFY(p.waitForFinished(10000));
+                QCOMPARE(p.exitCode(), 0);
+            };
+            run({"init", "-q", "-b", "main"});
+            run({"config", "user.name", "Test"});
+            run({"config", "user.email", "t@example.com"});
+            writeBytes(dir + "/same.c", "v1\n");
+            run({"add", "same.c"});
+            run({"commit", "-q", "-m", "init"});
+            writeBytes(dir + "/same.c", "v2\n");
+        };
+        QTemporaryDir repoA, repoB;
+        initR(repoA.path());
+        initR(repoB.path());
+
+        GitPanel panel;
+        panel.setProjectContext(1, repoA.path(), true);
+        QVERIFY(spinUntil([&] { return panel.fileList()->count() == 1; }, 5000));
+
+        panel.setProjectContext(2, repoB.path(), true);
+        QCOMPARE(panel.fileList()->count(), 0);
+        QVERIFY(!panel.fileList()->isEnabled());
+
+        QVERIFY(spinUntil([&] { return panel.fileList()->isEnabled() && panel.fileList()->count() == 1; }, 5000));
+        QVERIFY(panel.client()->lastStatus().stagedFiles().isEmpty());
+    }
+
+    // N10: Aprire un altro file nello stesso progetto già attendibile non deve annullare un commit Git pendente!
+    void new10_openingFileInSameProjectDoesNotCancelCommit()
+    {
+        QTemporaryDir repo;
+        auto run = [&](const QStringList &args) {
+            QProcess p;
+            p.setWorkingDirectory(repo.path());
+            p.start(QStringLiteral("git"), args);
+            QVERIFY(p.waitForFinished(10000));
+            QCOMPARE(p.exitCode(), 0);
+        };
+        run({"init", "-q", "-b", "main"});
+        run({"config", "user.name", "Test"});
+        run({"config", "user.email", "t@example.com"});
+        writeBytes(repo.path() + "/a.c", "int a = 1;\n");
+        writeBytes(repo.path() + "/b.c", "int b = 2;\n");
+        run({"add", "-A"});
+        run({"commit", "-q", "-m", "init"});
+        writeBytes(repo.path() + "/a.c", "int a = 2;\n");
+        run({"add", "a.c"});
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(repo.path(), true);
+        QVERIFY(spinUntil([&] { return win.gitPanel()->client()->lastStatus().isRepo; }, 5000));
+
+        win.gitPanel()->triggerCommit(QStringLiteral("COMMIT_N10_DEVE_RIUSCIRE"));
+        win.openFile(repo.path() + "/b.c", true, false);
+
+        const bool committed = spinUntil([&] {
+            QProcess logP;
+            logP.setWorkingDirectory(repo.path());
+            logP.start(QStringLiteral("git"), {"log", "-1", "--format=%s"});
+            logP.waitForFinished(3000);
+            return QString::fromUtf8(logP.readAllStandardOutput()).trimmed() == QLatin1String("COMMIT_N10_DEVE_RIUSCIRE");
+        }, 6000);
+        QVERIFY2(committed, "Aprire un file nello stesso progetto ha annullato il commit Git pendente!");
+    }
+
+    // Aggiornamento riquadro differenze dopo spunta nel pannello Git!
+    void gitDiffRefreshesAutomaticallyAfterCheckboxToggle()
+    {
+        QTemporaryDir repo;
+        auto run = [&](const QStringList &args) {
+            QProcess p;
+            p.setWorkingDirectory(repo.path());
+            p.start(QStringLiteral("git"), args);
+            QVERIFY(p.waitForFinished(10000));
+            QCOMPARE(p.exitCode(), 0);
+        };
+        run({"init", "-q", "-b", "main"});
+        run({"config", "user.name", "Test"});
+        run({"config", "user.email", "t@example.com"});
+        writeBytes(repo.path() + "/x.c", "int x = 1;\n");
+        run({"add", "x.c"});
+        run({"commit", "-q", "-m", "init"});
+        writeBytes(repo.path() + "/x.c", "int x = 42;\n");
+
+        MainWindow win;
+        win.resize(1200, 800);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(repo.path(), true);
+        win.showSidebarView(MainWindow::SidebarView::Git);
+        QVERIFY(spinUntil([&] { return win.gitPanel()->fileList()->count() == 1; }, 5000));
+
+        QListWidgetItem *item = win.gitPanel()->fileList()->item(0);
+        QVERIFY(item != nullptr);
+        emit win.gitPanel()->fileList()->itemClicked(item);
+        QVERIFY(spinUntil([&] { return win.gitDiffView()->toPlainText().contains(QLatin1String("da preparare")); }, 4000));
+
+        item->setCheckState(Qt::Checked);
+        QVERIFY2(spinUntil([&] {
+                     const QString t = win.gitDiffView()->toPlainText();
+                     return t.contains(QLatin1String("preparate (nell'indice)")) &&
+                            !t.contains(QLatin1String("ancora da preparare"));
+                 }, 5000),
+                 qPrintable("Dopo la spunta il riquadro differenze è rimasto obsoleto:\n" + win.gitDiffView()->toPlainText()));
+
+        QListWidgetItem *item2 = win.gitPanel()->fileList()->item(0);
+        QVERIFY(item2 != nullptr);
+        item2->setCheckState(Qt::Unchecked);
+        QVERIFY2(spinUntil([&] {
+                     return win.gitDiffView()->toPlainText().contains(QLatin1String("ancora da preparare"));
+                 }, 5000),
+                 qPrintable("Dopo la rimozione della spunta il diff non si è aggiornato:\n" + win.gitDiffView()->toPlainText()));
     }
 };
 
