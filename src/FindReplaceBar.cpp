@@ -819,8 +819,10 @@ void FindReplaceBar::closeBar()
     m_currentIndex = -1;
     m_provisionalFirst = {-1, 0};
     hide();
-    if (m_editor)
-        m_editor->setFocus();
+    if (m_editor) {
+        m_editor->setFocus(Qt::OtherFocusReason);
+        m_editor->SendScintilla(QsciScintillaBase::SCI_SETFOCUS, 1);
+    }
     emit closed();
 }
 

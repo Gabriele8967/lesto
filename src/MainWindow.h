@@ -108,6 +108,7 @@ public:
     FindReplaceBar *findReplaceBar() const { return m_findBar; }
     void openFindBar(bool replaceMode = false);
     void openGotoLineDialog();
+    void restoreEditorFocus();
     PdfView *pdfView() const;
     PreviewController *preview() const;
     FileExplorer *fileExplorer() const;

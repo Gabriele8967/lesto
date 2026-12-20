@@ -28,6 +28,7 @@
 #include "WorkspaceSidebar.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QCloseEvent>
 #include <QDir>
 #include <QFileDialog>
@@ -1049,8 +1050,7 @@ bool MainWindow::reopenTabWithEncoding(int index, TextEncoding enc)
     const bool ok = DocumentDialogs::reopenWithEncodingInteractive(this, m_docs, id, enc, m_dialogHooks);
     DocumentRecord *d = m_docs->record(id);
     updateBannersForDoc(d);
-    if (ok && d && d->editor)
-        d->editor->setFocus();
+    restoreEditorFocus();
     return ok;
 }
 
@@ -1077,6 +1077,7 @@ bool MainWindow::saveTab(int index, bool saveAs)
     if (!statusMsg.isEmpty())
         statusBar()->showMessage(statusMsg, 6000);
     updateBannersForDoc(m_docs->record(id));
+    restoreEditorFocus();
     return ok;
 }
 
@@ -1094,6 +1095,7 @@ void MainWindow::compareExternalChange(DocumentId id)
     if (!statusMsg.isEmpty())
         statusBar()->showMessage(statusMsg, 5000);
     updateBannersForDoc(m_docs->record(id));
+    restoreEditorFocus();
 }
 
 void MainWindow::recoverDraftsIfAny(const QString &projectFilter, const QString &fileFilter)
@@ -1160,8 +1162,8 @@ void MainWindow::setBottomPanelVisible(bool visible)
             m_bottomPanel->ensureShellStarted();
             m_bottomPanel->shellTerminal()->focusTerminal();
         }
-    } else if (LatexEditor *ed = editor()) {
-        ed->setFocus();
+    } else {
+        restoreEditorFocus();
     }
     if (m_bottomPanelAction) {
         QSignalBlocker b(m_bottomPanelAction);
@@ -1169,10 +1171,31 @@ void MainWindow::setBottomPanelVisible(bool visible)
     }
 }
 
+void MainWindow::restoreEditorFocus()
+{
+    auto doRestore = [this] {
+        if (QApplication::activeModalWidget() || QApplication::activePopupWidget())
+            return;
+        if (!isVisible())
+            return;
+        activateWindow();
+        raise();
+        if (LatexEditor *ed = editor()) {
+            ed->setFocus(Qt::OtherFocusReason);
+            ed->SendScintilla(QsciScintillaBase::SCI_SETFOCUS, 1);
+        } else if (PdfDocumentTab *pt = activePdfTab(); pt && pt->pdfView()) {
+            pt->pdfView()->setFocus(Qt::OtherFocusReason);
+        }
+    };
+    doRestore();
+    QTimer::singleShot(0, this, doRestore);
+}
+
 FindReplaceBar *MainWindow::ensureFindBar()
 {
     if (!m_findBar) {
         m_findBar = new FindReplaceBar(m_editorArea);
+        connect(m_findBar, &FindReplaceBar::closed, this, &MainWindow::restoreEditorFocus);
         m_editorAreaLayout->insertWidget(0, m_findBar);
     }
     return m_findBar;
@@ -1194,8 +1217,10 @@ void MainWindow::openGotoLineDialog()
         pt->focusPageJump();
         return;
     }
-    if (DocumentRecord *d = activeTab(); d && d->loadState == LoadState::Ready && d->editor)
+    if (DocumentRecord *d = activeTab(); d && d->loadState == LoadState::Ready && d->editor) {
         GotoLineDialog(d->editor.data(), this).exec();
+        restoreEditorFocus();
+    }
 }
 
 void MainWindow::openQuickOpen()
@@ -1207,6 +1232,7 @@ void MainWindow::openQuickOpen()
         m_quickOpen = new QuickOpenDialog(this);
         connect(m_quickOpen, &QuickOpenDialog::fileChosen, this,
                 [this](const QString &p) { openFile(p, isProjectTrusted(), false); });
+        connect(m_quickOpen, &QDialog::finished, this, [this](int) { restoreEditorFocus(); });
     }
     m_quickOpen->move(mapToGlobal(QPoint((width() - m_quickOpen->width()) / 2, 56)));
     m_quickOpen->openForProject(projDir);
@@ -1220,19 +1246,18 @@ void MainWindow::openLanguageSelector()
         m_langPopup = new LanguageSelectorPopup(this);
         connect(m_langPopup, &LanguageSelectorPopup::languageSelected, this, [this](const QString &id) {
             setActiveTabLanguage(id);
-            if (LatexEditor *ed = editor())
-                ed->setFocus();
+            restoreEditorFocus();
         });
-        connect(m_langPopup, &LanguageSelectorPopup::popupClosed, this, [this] {
-            if (LatexEditor *ed = editor())
-                ed->setFocus();
+        connect(m_langPopup, &LanguageSelectorPopup::popupClosed, this, [this] { restoreEditorFocus(); });
+        connect(m_langPopup, &LanguageSelectorPopup::newScratchRequested, this, [this](const QString &id) {
+            newUntitledTab(id, false);
+            restoreEditorFocus();
         });
-        connect(m_langPopup, &LanguageSelectorPopup::newScratchRequested, this,
-                [this](const QString &id) { newUntitledTab(id, false); });
         connect(m_langPopup, &LanguageSelectorPopup::insertTemplateRequested, this, [this](const QString &langId) {
             if (DocumentRecord *d = activeTab(); d && d->editor)
                 if (const LanguageProfile *p = LanguageRegistry::instance().findById(langId); p && !p->templateCode.isEmpty())
                     d->editor->setText(p->templateCode);
+            restoreEditorFocus();
         });
         connect(m_langPopup, &LanguageSelectorPopup::latexEngineSelected, this, [this](const QString &eng) {
             m_latex->preview()->setEngineOverride(eng);

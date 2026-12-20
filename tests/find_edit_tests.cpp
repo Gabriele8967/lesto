@@ -533,6 +533,129 @@ private slots:
         }, 4000),
                  qPrintable("Byte ricevuti nel PTY: " + QString::fromUtf8(captured)));
     }
+
+    // 6. C1 (g7.sh / g3.sh): dopo ogni dialogo o barra (Ctrl+G, Trova, Sostituisci, Ctrl+L, Ctrl+P)
+    //    il fuoco torna all'editor con cursore visibile (SCI_GETFOCUS == 1) e scorciatoie (Ctrl+J) attive!
+    void focusCursorAndShortcutsRestoredAfterDialogsAndBars()
+    {
+        QTemporaryDir dir;
+        QStringList nums;
+        nums.reserve(500);
+        for (int i = 1; i <= 500; ++i)
+            nums << QString::number(i);
+        const QString fileA = dir.path() + QStringLiteral("/n.txt");
+        const QString fileB = dir.path() + QStringLiteral("/b.txt");
+        writeFile(fileA, nums.join('\n').toUtf8());
+        writeFile(fileB, QByteArray("uno\ndue\ntre\n"));
+
+        MainWindow win;
+        win.resize(1100, 720);
+        showAndActivate(win);
+        win.openFolder(dir.path(), true);
+        win.openFile(fileA, true, false);
+        QVERIFY(spinUntil([&] { return win.editor() && win.fileLoaded(); }, 4000));
+
+        auto verifyEditorFocusAndCtrlJ = [&](const char *phase) {
+            LatexEditor *ed = win.editor();
+            QVERIFY2(ed != nullptr, phase);
+            QVERIFY2(spinUntil([&] {
+                return win.isActiveWindow() && ed->hasFocus() &&
+                       ed->SendScintilla(QsciScintillaBase::SCI_GETFOCUS) != 0;
+            }, 1500),
+                     qPrintable(QStringLiteral("%1: active=%2 hasFocus=%3 sciFocus=%4 focusWidget=%5")
+                                    .arg(QLatin1String(phase))
+                                    .arg(win.isActiveWindow())
+                                    .arg(ed->hasFocus())
+                                    .arg(ed->SendScintilla(QsciScintillaBase::SCI_GETFOCUS))
+                                    .arg(QApplication::focusWidget()
+                                             ? QString::fromLatin1(QApplication::focusWidget()->metaObject()->className())
+                                             : QStringLiteral("null"))));
+
+            // Ctrl+J deve aprire davvero il terminale (non fallire silenziosamente!)
+            const bool wasOpen = win.bottomPanelVisible();
+            QTest::keyClick(ed, Qt::Key_J, Qt::ControlModifier);
+            QVERIFY2(spinUntil([&] { return win.bottomPanelVisible() != wasOpen; }, 1500),
+                     qPrintable(QStringLiteral("%1: Ctrl+J non ha aperto/chiuso il terminale!").arg(QLatin1String(phase))));
+            // Richiude il terminale se lo abbiamo aperto, riportando il fuoco all'editor
+            if (win.bottomPanelVisible()) {
+                win.setBottomPanelVisible(false);
+                QVERIFY(spinUntil([&] { return !win.bottomPanelVisible() && ed->hasFocus(); }, 1500));
+            }
+        };
+
+        LatexEditor *ed = win.editor();
+        ed->setFocus();
+        QCoreApplication::processEvents();
+
+        // 6a) Ctrl+G -> digita "321" + Invio (riproduzione esatta di g7.sh / g3.sh!)
+        QTimer::singleShot(80, [&] {
+            auto *dlg = qobject_cast<GotoLineDialog *>(QApplication::activeModalWidget());
+            if (!dlg)
+                return;
+            QLineEdit *in = dlg->findChild<QLineEdit *>();
+            if (in) {
+                in->selectAll();
+                QTest::keyClicks(in, QStringLiteral("321"));
+                QTest::keyClick(in, Qt::Key_Return);
+            }
+        });
+        QTest::keyClick(ed, Qt::Key_G, Qt::ControlModifier);
+        QTest::qWait(250);
+        int ln = 0, col = 0;
+        ed->getCursorPosition(&ln, &col);
+        QCOMPARE(ln, 320);
+        verifyEditorFocusAndCtrlJ("dopo Ctrl+G Invio");
+
+        // 6b) Ctrl+G -> Esc
+        QTimer::singleShot(80, [&] {
+            if (QWidget *dlg = QApplication::activeModalWidget())
+                QTest::keyClick(dlg, Qt::Key_Escape);
+        });
+        QTest::keyClick(ed, Qt::Key_G, Qt::ControlModifier);
+        QTest::qWait(250);
+        verifyEditorFocusAndCtrlJ("dopo Ctrl+G Esc");
+
+        // 6c) Trova (Ctrl+F -> Esc) e Sostituisci (Ctrl+H -> Esc)
+        QTest::keyClick(ed, Qt::Key_F, Qt::ControlModifier);
+        QVERIFY(spinUntil([&] { return win.findReplaceBar() && win.findReplaceBar()->isVisible(); }, 1500));
+        QTest::keyClick(win.findReplaceBar()->findInput(), Qt::Key_Escape);
+        QTest::qWait(120);
+        verifyEditorFocusAndCtrlJ("dopo Ctrl+F Esc");
+
+        QTest::keyClick(ed, Qt::Key_H, Qt::ControlModifier);
+        QVERIFY(spinUntil([&] { return win.findReplaceBar() && win.findReplaceBar()->isReplaceMode(); }, 1500));
+        QTest::keyClick(win.findReplaceBar()->findInput(), Qt::Key_Escape);
+        QTest::qWait(120);
+        verifyEditorFocusAndCtrlJ("dopo Ctrl+H Esc");
+
+        // 6d) Scelta linguaggio (Ctrl+L -> Esc)
+        QTest::keyClick(ed, Qt::Key_L, Qt::ControlModifier);
+        QVERIFY(spinUntil([&] { return QApplication::activePopupWidget() != nullptr; }, 1500));
+        QTest::keyClick(QApplication::activePopupWidget(), Qt::Key_Escape);
+        QTest::qWait(200);
+        verifyEditorFocusAndCtrlJ("dopo Ctrl+L Esc");
+
+        // 6e) QuickOpen (Ctrl+P -> Esc, poi Ctrl+P -> apre b.txt)
+        QTest::keyClick(ed, Qt::Key_P, Qt::ControlModifier);
+        QVERIFY(spinUntil([&] { return QApplication::activePopupWidget() != nullptr; }, 1500));
+        QTest::keyClick(QApplication::activePopupWidget(), Qt::Key_Escape);
+        QTest::qWait(200);
+        verifyEditorFocusAndCtrlJ("dopo Ctrl+P Esc");
+
+        QTest::keyClick(ed, Qt::Key_P, Qt::ControlModifier);
+        QVERIFY(spinUntil([&] { return QApplication::activePopupWidget() != nullptr; }, 1500));
+        QWidget *qo = QApplication::activePopupWidget();
+        QLineEdit *qoIn = qo->findChild<QLineEdit *>();
+        QVERIFY(qoIn != nullptr);
+        QTest::keyClicks(qoIn, QStringLiteral("b.txt"));
+        QTest::qWait(250);
+        QTest::keyClick(qoIn, Qt::Key_Return);
+        QVERIFY(spinUntil([&] {
+            return win.activeTab() && win.activeTab()->filePath.endsWith(QStringLiteral("b.txt")) && win.fileLoaded();
+        }, 3000));
+        QTest::qWait(200);
+        verifyEditorFocusAndCtrlJ("dopo Ctrl+P apri file");
+    }
 };
 
 QTEST_MAIN(FindEditTests)
