@@ -14,7 +14,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake g++ git ripgrep clangd python3 \
-            qt6-base-dev qt6-pdf-dev libqscintilla2-qt6-dev \
+            qt6-base-dev qt6-pdf-dev qt6-translations-l10n \
+            libqscintilla2-qt6-dev libvterm-dev \
             libgl-dev libxkbcommon-dev \
             texlive-latex-base texlive-latex-recommended \
             texlive-fonts-recommended texlive-lang-italian \

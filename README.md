@@ -34,23 +34,30 @@ pannello** e **modalità scura completa**.
   `~/.config/Lesto/languages/*.json`.
 - **Esecuzione (`F5` / `Shift+F5`), Terminale (`Ctrl+J`) e LSP**:
   - Pannello inferiore a due sole viste (**Terminale** persistente e **Esecuzione** interattiva per
-    `scanf`/`input()`), `Apri terminale qui` dal menu cartella, storico limitato a 10.000 righe con
-    aggiornamenti a gruppi e avviso righe scartate, arresto dell'intero gruppo di processi al primo
-    clic senza chiudere la shell, errori `file:riga` cliccabili.
-  - Esecuzione immediata anche su fogli senza nome (copia temporanea + output privato); se la
-    compilazione fallisce non avvia mai il vecchio binario.
-  - Client LSP JSON-RPC 2.0 asincrono (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`,
-    `texlab`, profili JSON) con avvio su richiesta, conversione UTF-8/UTF-16 (testata con accenti ed
-    emoji), scarto delle risposte tardive, fusione dei completamenti senza spostare la selezione e
-    disattivazione dell'auto-build di TexLab per evitare doppie compilazioni.
+    `scanf`/`input()`), `Apri terminale qui` dal menu cartella, emulatore ANSI/VT100 reale a griglia
+    celle basato su `libvterm` (CSI completo, 256 colori / truecolor, schermo alternativo, DECCKM,
+    bracketed paste, UTF-8 spezzato su letture parziali, coda scrittura asincrona `EAGAIN`), storico
+    limitato a 10.000 righe con aggiornamenti a gruppi e avviso righe scartate, arresto dell'intero
+    gruppo di processi con escalation garantita a `SIGKILL` al primo clic senza chiudere la shell,
+    errori `file:riga` cliccabili.
+  - Esecuzione immediata anche su fogli senza nome (copia temporanea + output privato) e rilevamento
+    target CMake tramite **CMake File API (`codemodel-v2`)** (supporta `add_subdirectory` e
+    `RUNTIME_OUTPUT_DIRECTORY`); se la compilazione fallisce non avvia mai il vecchio binario.
+  - Client LSP JSON-RPC 2.0 100% asincrono (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`,
+    `texlab`, profili JSON) senza attese sincrone nel thread grafico, avvio su richiesta, conversione
+    UTF-8/UTF-16 (testata con accenti ed emoji), scarto delle risposte tardive, fusione dei
+    completamenti senza spostare la selezione e disattivazione dell'auto-build di TexLab per evitare
+    doppie compilazioni.
 - **LaTeX completo**:
   - Completamenti locali immediati (`\fra`, `\beg`, `\sum`, `\ref{`, `\cit`) con campi modello
     (`Tab` / `Shift+Tab` / `Esc`) e nome ambiente sincronizzato.
   - Progetti multi-file con individuazione del documento principale (`\documentclass`, `% !TEX root`,
     scelta ricordata in caso di più documenti principali), copia privata fuori dal repository con
     overlay delle bozze aperte, indicizzazione cross-file di etichette e `.bib`.
-  - Anteprima rapida a revisioni numerate (120 ms + una passata) e compilazione completa/esportazione
-    PDF (`F5` / `Ctrl+E`, `latexmk -norc`, `-no-shell-escape`).
+  - Anteprima rapida a revisioni numerate (120 ms + una passata) con cache asincrona del formato
+    precompilato non compresso del preambolo (`pdflatex -ini` + ripiego automatico trasparente su
+    `pdflatex` standard) e compilazione completa/esportazione PDF (`F5` / `Ctrl+E`, `latexmk -norc`,
+    `-no-shell-escape`).
   - **SyncTeX bidirezionale** (`Ctrl+clic` sul PDF e sul sorgente), segnalazione mappa vecchia con
     aggiornamento e precedenza allo scorrimento manuale.
 - **Git in un solo pannello (`Ctrl+Shift+G`)**: lettura locale asincrona (`git --no-optional-locks
@@ -74,20 +81,22 @@ compilatori/interpreti dei linguaggi usati e TeX Live con `latexmk` e `synctex`.
 
 ```sh
 sudo apt install cmake g++ git ripgrep clangd python3 \
-     qt6-base-dev qt6-pdf-dev libqscintilla2-qt6-dev libgl-dev libxkbcommon-dev \
+     qt6-base-dev qt6-pdf-dev qt6-translations-l10n libqscintilla2-qt6-dev libvterm-dev \
+     libgl-dev libxkbcommon-dev \
      texlive-latex-base texlive-latex-recommended texlive-fonts-recommended \
      texlive-lang-italian texlive-binaries latexmk
 ```
 
-> Nota su QTermWidget: nei repository ufficiali di Ubuntu 24.04 è presente solo la versione Qt 5
-> (`libqtermwidget5-1-dev`). Per garantire compilazione pulita su Ubuntu 24.04 senza dipendenze esterne,
-> Lesto integra un emulatore terminale nativo basato su POSIX PTY (`openpty`/`setsid`) e parser ANSI/VT100.
+> Nota su QTermWidget e `libvterm`: nei repository ufficiali di Ubuntu 24.04 è presente solo la
+> versione Qt 5 di QTermWidget (`libqtermwidget5-1-dev`). Lesto integra quindi un emulatore terminale
+> ANSI/VT100 reale a griglia di celle basato su `libvterm` (pacchetto ufficiale `libvterm-dev` di
+> Ubuntu 24.04) e POSIX PTY (`openpty`/`setsid`).
 
 **Fedora** (nomi dei pacchetti indicativi):
 
 ```sh
 sudo dnf install cmake gcc-c++ git ripgrep clang-tools-extra python3 \
-     qt6-qtbase-devel qt6-qtpdf-devel qscintilla-qt6-devel \
+     qt6-qtbase-devel qt6-qtpdf-devel qscintilla-qt6-devel libvterm-devel \
      texlive-scheme-basic texlive-collection-latexrecommended \
      texlive-collection-fontsrecommended texlive-babel-italian texlive-hyphen-italian latexmk
 ```
@@ -165,33 +174,39 @@ e garantisce piena fedeltà tipografica.
 ## Test e benchmark (Fase 5)
 
 ```sh
-(cd build && QT_QPA_PLATFORM=offscreen ctest --output-on-failure)   # unit_tests + fasi 0..4
-(cd build && QT_QPA_PLATFORM=offscreen ./bench_suite)               # suite benchmark ripetibili
+(cd build && QT_QPA_PLATFORM=offscreen ctest --output-on-failure)   # unit_tests, fasi 0..4, regressioni, live LSP, casi limite §1-§9
+(cd build && DISPLAY=:99 QT_QPA_PLATFORM=xcb ./bench_suite)         # suite benchmark ripetibili
 ```
 
-### Risultati misurati (build Release, piattaforma `offscreen`)
+### Risultati misurati (build Release, piattaforma `xcb` su Xvfb 1440×900)
 
-- **Macchina**: Intel Core i5-1340P (16 thread logici), Ubuntu 24.04.5 LTS, Qt 6.4.2, piattaforma `offscreen`.
-- **Nota metodologica**: le misure su `offscreen` rilevano il completamento del disegno nel backing store Qt
+- **Macchina**: Intel Core i5-1340P (16 thread logici), Ubuntu 24.04.5 LTS, Qt 6.4.2, piattaforma `xcb` (Xvfb 1440×900).
+- **Nota metodologica**: le misure su `xcb` (Xvfb) rilevano il completamento del disegno nel backing store Qt
   e **non** equivalgono a una misura con presentazione fisica del fotogramma a 60 Hz sul portatile di riferimento.
 
 | Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |
 |---|---:|---:|---:|---:|---:|---|
-| Digitazione durante build | 100 | 2,8 ms | 3,1 ms | 6,3 ms | ≤ 33 ms | OK |
-| Suggerimenti locali LaTeX | 200 | 0,9 ms | 1,6 ms | 2,8 ms | ≤ 50 ms | OK |
-| Cambio linguaggio (500 righe) | 100 | 22,0 ms | 43,3 ms | 45,3 ms | ≤ 50 ms | OK |
-| Riapertura del terminale | 100 | 4,9 ms | 6,6 ms | 9,2 ms | ≤ 50 ms | OK |
-| Apertura file 100 KB | 100 | 38,7 ms | 41,1 ms | 53,2 ms | ≤ 100 ms | OK |
-| Stato Git locale (5.000 file, 10 mod.) | 20 | 41,9 ms | 51,9 ms | 58,2 ms | ≤ 300 ms | OK |
-| Avvio a caldo (finestra + primo carattere) | 20 | 102,8 ms | 106,7 ms | 143,3 ms | ≤ 500 ms | OK |
-| Anteprima LaTeX breve (2 pagine) | 20 | 544,9 ms | 552,4 ms | 558,8 ms | ≤ 400 ms | **MANCATA** |
+| Digitazione durante build | 100 | 3,2 ms | 3,6 ms | 6,5 ms | ≤ 33 ms | OK |
+| Suggerimenti locali LaTeX | 200 | 1,4 ms | 2,3 ms | 2,6 ms | ≤ 50 ms | OK |
+| Cambio linguaggio (500 righe) | 100 | 22,4 ms | 46,2 ms | 51,1 ms | ≤ 50 ms | OK |
+| Riapertura del terminale | 100 | 6,2 ms | 6,6 ms | 8,3 ms | ≤ 50 ms | OK |
+| Apertura file 100 KB | 100 | 37,2 ms | 40,6 ms | 50,9 ms | ≤ 100 ms | OK |
+| Stato Git locale (5.000 file, 10 mod.) | 20 | 38,2 ms | 47,0 ms | 53,5 ms | ≤ 300 ms | OK |
+| Avvio a caldo (finestra + primo carattere) | 20 | 108,6 ms | 118,1 ms | 122,4 ms | ≤ 500 ms | OK |
+| Anteprima LaTeX breve (2 pagine) | 20 | 393,1 ms | 401,5 ms | 574,9 ms | ≤ 400 ms | **MANCATA** (+1,5 ms) |
 
-- **Dettaglio anteprima LaTeX breve**: pausa `125,0 / 126,6 ms`, compilatore `pdflatex` di sistema `391,4 / 397,3 ms`,
-  overhead complessivo di Lesto (copia privata + log + apertura e rendering PDF) `~28,5 ms`. La soglia dei 400 ms
-  risulta mancata in questo ambiente principalmente per il tempo del binario `pdflatex` stesso (~397 ms al p95).
+- **Indagine e ottimizzazione anteprima LaTeX breve**: su Ubuntu 24.04 (`texlive-full`), `pdflatex \stop` da solo
+  impiegava ~236 ms (~81 ms per la lettura di `/var/lib/texmf/ls-R-TEXLIVEDIST` da 150.709 righe da parte di `kpathsea`
+  + ~125 ms per la decompressione gzip di `pdflatex.fmt` da 18,9 MB), portando una compilazione standard a 2 pagine
+  a ~391 ms (552 ms p95 totali con pausa e rendering; ~501 ms il solo `pdflatex` con `babel`+`fontenc`+`amsmath`).
+  Con la cache asincrona del **formato precompilato non compresso del preambolo** (`pdflatex -ini` + decompressione
+  del `.fmt` e ripiego automatico trasparente su `pdflatex` standard in caso di incompatibilità), il solo `pdflatex`
+  è sceso a **259,8 ms mediana / 266,4 ms p95** (e ~273 ms anche con `babel`+`amsmath`+`geometry`), portando la latenza
+  totale a **393,1 ms mediana / 401,5 ms p95** (pausa `120,8 / 121,1 ms`, overhead Lesto `~12,5 ms`). La soglia p95 di
+  400 ms resta leggermente superata di **1,5 ms** in questo ambiente per il solo tempo residuo di avvio di `kpathsea`/`pdftex_dl14.map`.
 - **Memoria PSS** (`/proc/<pid>/smaps_rollup`):
-  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **39,9 MiB PSS** (obiettivo ≤ 180 MiB — OK).
-  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **160,8 MiB PSS**.
+  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **38,4 MiB PSS** (obiettivo ≤ 180 MiB — OK).
+  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **179,7 MiB PSS**.
 
 ---
 
