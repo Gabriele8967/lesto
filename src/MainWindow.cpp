@@ -67,6 +67,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
     m_instanceId = SessionManager::createInstanceId();
     SessionManager::registerInstance(m_instanceId);
+    m_docs = new DocumentController(m_instanceId, this);
     m_preview = new PreviewController(this);
     m_lsp = new LspManager(this);
     m_syncTex = new SyncTexRunner(this);
@@ -94,14 +95,14 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
     connect(m_lsp, &LspManager::diagnosticsReady, this, [this](const QString &absPath, const QVector<EditorDiagnostic> &diags) {
         const int idx = findTabByPath(absPath);
-        if (idx >= 0 && m_tabList[idx]->editor && !m_tabList[idx]->editor->isLatex())
-            m_tabList[idx]->editor->setDiagnostics(diags);
+        if (EditorTab *t = tabAt(idx); t && t->editor && !t->editor->isLatex())
+            t->editor->setDiagnostics(diags);
     });
     connect(m_lsp, &LspManager::completionReady, this,
             [this](const QString &absPath, quint64 rev, int cursorPos, const QVector<LspCompletionItem> &items) {
                 const int idx = findTabByPath(absPath);
-                if (idx >= 0 && m_tabList[idx]->editor)
-                    m_tabList[idx]->editor->mergeLspCompletions(rev, cursorPos, items);
+                if (EditorTab *t = tabAt(idx); t && t->editor)
+                    t->editor->mergeLspCompletions(rev, cursorPos, items);
             });
     connect(m_lsp, &LspManager::hoverReady, this,
             [this](const QString &absPath, quint64, const QString &text, const QPoint &globalPos) {
@@ -329,6 +330,27 @@ void MainWindow::buildUi()
     m_langProposalBar->hide();
     cl->addWidget(m_langProposalBar);
 
+    // Banner errore caricamento / codifica con perdita (#3, #8)
+    m_encodingBar = new QWidget;
+    auto *ebl = new QHBoxLayout(m_encodingBar);
+    ebl->setContentsMargins(10, 4, 10, 4);
+    m_encodingLabel = new QLabel;
+    ebl->addWidget(m_encodingLabel, 1);
+    m_reopenWin1252Btn = new QToolButton;
+    m_reopenWin1252Btn->setText(tr("Riapri in Windows-1252"));
+    connect(m_reopenWin1252Btn, &QToolButton::clicked, this, [this] {
+        reopenTabWithEncoding(activeTabIndex(), TextEncoding::Windows1252);
+    });
+    m_reopenLatin1Btn = new QToolButton;
+    m_reopenLatin1Btn->setText(tr("Riapri in ISO-8859-1"));
+    connect(m_reopenLatin1Btn, &QToolButton::clicked, this, [this] {
+        reopenTabWithEncoding(activeTabIndex(), TextEncoding::Latin1);
+    });
+    ebl->addWidget(m_reopenWin1252Btn);
+    ebl->addWidget(m_reopenLatin1Btn);
+    m_encodingBar->hide();
+    cl->addWidget(m_encodingBar);
+
     // Splitter esterno: [barra laterale | area di lavoro]
     m_outerSplit = new QSplitter(Qt::Horizontal);
     m_outerSplit->setChildrenCollapsible(false);
@@ -432,6 +454,11 @@ void MainWindow::buildUi()
     m_tabs->setMinimumWidth(200);
     connect(m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onCurrentTabChanged);
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &MainWindow::closeTab);
+    connect(m_tabs->tabBar(), &QTabBar::tabMoved, this, [this](int from, int to) {
+        if (from >= 0 && from < m_tabList.size() && to >= 0 && to < m_tabList.size())
+            m_tabList.move(from, to);
+        scheduleSessionPersist();
+    });
     connect(m_tabs->tabBar(), &QTabBar::tabBarDoubleClicked, this, [this](int idx) {
         if (idx >= 0)
             promotePreviewTab(idx);
@@ -744,6 +771,9 @@ void MainWindow::applyTheme()
     if (m_langProposalBar)
         m_langProposalBar->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
                                              .arg(p.surfaceBg.name(), p.fg.name(), p.border.name()));
+    if (m_encodingBar)
+        m_encodingBar->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
+                                         .arg(p.infoBannerBg.name(), p.infoBannerFg.name(), p.infoBannerBorder.name()));
     m_pdf->applyTheme();
     if (m_bottomPanel)
         m_bottomPanel->applyTheme();
@@ -876,6 +906,7 @@ LatexEditor *MainWindow::newUntitledTab(const QString &langId, bool insertTempla
     tab->languageId = langId.isEmpty() ? QStringLiteral("text") : langId;
     tab->userChoseLanguage = (!langId.isEmpty() && langId != QLatin1String("text"));
     tab->loaded = true;
+    tab->loadState = LoadState::Ready;
     tab->editor = new LatexEditor;
     tab->editor->setLanguage(tab->languageId);
 
@@ -902,19 +933,74 @@ LatexEditor *MainWindow::newUntitledTab(const QString &langId, bool insertTempla
 
 int MainWindow::findTabByPath(const QString &absPath) const
 {
-    const QString clean = QFileInfo(absPath).absoluteFilePath();
-    for (int i = 0; i < m_tabList.size(); ++i)
-        if (!m_tabList[i]->filePath.isEmpty() && m_tabList[i]->filePath == clean)
+    const QFileInfo qfi(absPath);
+    const QString canon = qfi.canonicalFilePath();
+    const QString abs = qfi.absoluteFilePath();
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        const EditorTab *t = tabForWidget(m_tabs->widget(i));
+        if (!t || t->filePath.isEmpty())
+            continue;
+        if (t->filePath == abs)
             return i;
+        if (!canon.isEmpty() && QFileInfo(t->filePath).canonicalFilePath() == canon)
+            return i;
+    }
     return -1;
 }
 
 int MainWindow::findPreviewTab() const
 {
-    for (int i = 0; i < m_tabList.size(); ++i)
-        if (m_tabList[i]->isPreview)
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        const EditorTab *t = tabForWidget(m_tabs->widget(i));
+        if (t && t->isPreview)
             return i;
+    }
     return -1;
+}
+
+EditorTab *MainWindow::tabForWidget(const QWidget *w) const
+{
+    if (!w)
+        return nullptr;
+    for (EditorTab *t : m_tabList) {
+        if (t && t->editor == w)
+            return t;
+    }
+    return nullptr;
+}
+
+int MainWindow::visualIndexOfTab(const EditorTab *t) const
+{
+    if (!t || !t->editor || !m_tabs)
+        return -1;
+    return m_tabs->indexOf(t->editor);
+}
+
+void MainWindow::updateEncodingBarForTab(EditorTab *tab)
+{
+    if (!m_encodingBar)
+        return;
+    if (!tab) {
+        m_encodingBar->hide();
+        return;
+    }
+    if (tab->loadState == LoadState::LoadFailed) {
+        m_encodingLabel->setText(
+            tr("Impossibile aprire «%1»: %2 (scheda in sola lettura).")
+                .arg(QFileInfo(tab->filePath).fileName(), tab->loadError));
+        m_reopenWin1252Btn->hide();
+        m_reopenLatin1Btn->hide();
+        m_encodingBar->show();
+    } else if (tab->decodeLossy) {
+        m_encodingLabel->setText(
+            tr("«%1» contiene byte non UTF-8: aperto in sola lettura per evitare corruzione.")
+                .arg(QFileInfo(tab->filePath).fileName()));
+        m_reopenWin1252Btn->show();
+        m_reopenLatin1Btn->show();
+        m_encodingBar->show();
+    } else {
+        m_encodingBar->hide();
+    }
 }
 
 void MainWindow::openFile(const QString &path, bool trusted, bool preview, int targetLine, int targetCol)
@@ -928,10 +1014,12 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         if (!preview)
             promotePreviewTab(existing);
         m_tabs->setCurrentIndex(existing);
-        if (targetLine > 0)
-            m_tabList[existing]->editor->goToLine(targetLine, targetCol);
-        else
-            m_tabList[existing]->editor->setFocus();
+        if (EditorTab *et = tabAt(existing); et && et->editor) {
+            if (targetLine > 0)
+                et->editor->goToLine(targetLine, targetCol);
+            else
+                et->editor->setFocus();
+        }
         emit fileOpened();
         return;
     }
@@ -956,42 +1044,50 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
     // Riutilizza la scheda vuota iniziale se è l'unica scheda non modificata,
     // oppure riutilizza la scheda di anteprima esistente se preview == true (spec §4).
     int reuseIdx = -1;
-    if (m_tabList.size() == 1 && m_tabList[0]->filePath.isEmpty() && !m_tabList[0]->editor->isModified() &&
-        m_tabList[0]->editor->length() == 0) {
-        reuseIdx = 0;
-    } else if (preview) {
+    if (m_tabs->count() == 1) {
+        if (EditorTab *only = tabAt(0); only && only->filePath.isEmpty() && !only->editor->isModified() &&
+            only->editor->length() == 0 && !only->hasRecoveredDraft) {
+            reuseIdx = 0;
+        }
+    }
+    if (reuseIdx < 0 && preview) {
         reuseIdx = findPreviewTab();
     }
 
     EditorTab *tab = nullptr;
-    int idx = -1;
     if (reuseIdx >= 0) {
-        tab = m_tabList[reuseIdx];
+        tab = tabAt(reuseIdx);
         if (!tab->filePath.isEmpty())
             unwatchFile(tab->filePath);
-        idx = reuseIdx;
     } else {
         tab = new EditorTab;
         tab->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
         tab->editor = new LatexEditor;
         wireEditorSignals(tab);
-        idx = m_tabs->addTab(tab->editor, fi.fileName());
         m_tabList.push_back(tab);
+        m_tabs->addTab(tab->editor, fi.fileName());
     }
 
     tab->filePath = absPath;
     tab->isPreview = preview;
     tab->loaded = false;
+    tab->loadState = LoadState::Loading;
+    ++tab->loadGen;
+    tab->decodeLossy = false;
+    tab->loadError.clear();
     tab->externalChanged = false;
+    tab->hasRecoveredDraft = false;
+    tab->editor->setReadOnly(true); // I2 (#3): sola lettura finché il caricamento non riesce
     const LanguageProfile *prof = LanguageRegistry::instance().detectForFile(absPath);
     tab->languageId = prof ? prof->id : QStringLiteral("text");
     tab->editor->setLanguage(tab->languageId);
     LanguageRegistry::instance().recordUsed(tab->languageId);
 
-    updateTabTitle(idx);
-    m_tabs->setCurrentIndex(idx);
+    updateTabTitle(visualIndexOfTab(tab));
+    m_tabs->setCurrentIndex(visualIndexOfTab(tab));
     updateTopBar();
     updateLatexVisibilityForCurrentTab();
+    updateEncodingBarForTab(tab);
 
     // Ripristina la modalità vista per progetto LaTeX
     if (tab->editor->isLatex()) {
@@ -1000,25 +1096,49 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         configureLatexProjectForTab(tab, true);
     }
 
-    // Lettura asincrona + rilevamento linguaggio (shebang, modeline, .h C++, .editorconfig) nel lavoratore (spec §7)
+    // Lettura asincrona con DiskVersion, decodifica stretta UTF-8/BOM/EOL e rilevamento linguaggio (spec §7, #1/#3/#8)
     struct FileLoadOut {
-        QByteArray bytes;
+        bool readOk = false;
+        QString readError;
+        DiskVersion disk;
+        DecodedText decoded;
         QString detectedLangId;
         IndentStyle indentStyle;
     };
     const QString projSnapshot = m_projectDir;
+    const quint64 gen = tab->loadGen;
     auto *watcher = new QFutureWatcher<FileLoadOut>(this);
     QPointer<LatexEditor> edGuard(tab->editor);
-    connect(watcher, &QFutureWatcher<FileLoadOut>::finished, this, [this, watcher, tab, edGuard, absPath, targetLine, targetCol] {
+    connect(watcher, &QFutureWatcher<FileLoadOut>::finished, this,
+            [this, watcher, tab, edGuard, absPath, gen, targetLine, targetCol] {
         watcher->deleteLater();
-        if (!edGuard || !m_tabList.contains(tab) || tab->filePath != absPath)
+        if (!edGuard || !m_tabList.contains(tab) || tab->filePath != absPath || tab->loadGen != gen)
             return;
         const FileLoadOut out = watcher->result();
-        const QByteArray &bytes = out.bytes;
-        tab->diskSnapshot = bytes;
-        tab->diskMtime = QFileInfo(absPath).lastModified();
 
-        if (!out.detectedLangId.isEmpty() && out.detectedLangId != tab->languageId) {
+        if (!out.readOk) {
+            // I2 (#3): lettura fallita -> LoadFailed + readOnly, MAI documento vuoto salvabile!
+            if (!tab->hasRecoveredDraft) {
+                tab->loadState = LoadState::LoadFailed;
+                tab->loaded = false;
+                tab->loadError = out.readError;
+                tab->editor->setReadOnly(true);
+                if (tab == activeTab())
+                    updateEncodingBarForTab(tab);
+                statusBar()->showMessage(out.readError, 6000);
+            }
+            return;
+        }
+
+        tab->diskVersion = out.disk;
+        tab->diskSnapshot = out.disk.rawBytes;
+        tab->diskMtime = QFileInfo(absPath).lastModified();
+        tab->encoding = out.decoded.encoding;
+        tab->hasBom = out.decoded.hasBom;
+        tab->eol = out.decoded.eol;
+        tab->decodeLossy = out.decoded.lossy;
+
+        if (!out.detectedLangId.isEmpty() && out.detectedLangId != tab->languageId && !tab->userChoseLanguage) {
             tab->languageId = out.detectedLangId;
             tab->editor->setLanguage(tab->languageId);
             LanguageRegistry::instance().recordUsed(tab->languageId);
@@ -1029,72 +1149,114 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         }
         tab->editor->setIndentStyle(out.indentStyle);
 
-        tab->editor->setText(QString::fromUtf8(bytes));
+        // I3 (#1): se una bozza è già stata recuperata per questo file, NON sovrascriverla mai col disco!
+        if (tab->hasRecoveredDraft) {
+            watchFile(absPath);
+            if (tab == activeTab())
+                updateEncodingBarForTab(tab);
+            updateTabTitle(visualIndexOfTab(tab));
+            emit fileOpened();
+            return;
+        }
+
+        auto toDisplayEol = [](const QString &s, EolStyle eol) -> QString {
+            if (eol == EolStyle::Mixed)
+                return s;
+            QString r;
+            r.reserve(s.size());
+            for (int i = 0; i < s.size(); ++i) {
+                if (s.at(i) == '\r') {
+                    if (i + 1 < s.size() && s.at(i + 1) == '\n')
+                        ++i;
+                    r.append('\n');
+                } else {
+                    r.append(s.at(i));
+                }
+            }
+            return r;
+        };
+
+        if (out.decoded.lossy) {
+            // I4 (#8): byte non UTF-8 validi -> mantiene readOnly e propone riapertura in Windows-1252 / ISO-8859-1!
+            tab->loadState = LoadState::Ready;
+            tab->loaded = true;
+            tab->editor->setText(toDisplayEol(out.decoded.text, out.decoded.eol));
+            tab->editor->setModified(false);
+            tab->editor->setReadOnly(true);
+            watchFile(absPath);
+            if (tab == activeTab())
+                updateEncodingBarForTab(tab);
+            updateTabTitle(visualIndexOfTab(tab));
+            emit fileOpened();
+            return;
+        }
+
+        tab->editor->setReadOnly(false);
+        tab->editor->setText(toDisplayEol(out.decoded.text, out.decoded.eol));
         tab->editor->setModified(false);
         if (targetLine > 0)
             tab->editor->goToLine(targetLine, targetCol);
         else
             tab->editor->setCursorPosition(0, 0);
+        tab->loadState = LoadState::Ready;
         tab->loaded = true;
         watchFile(absPath);
 
-        if (tab == activeTab() && tab->editor->isLatex()) {
-            configureLatexProjectForTab(tab, false);
-            loadBibKeysForTab(tab);
-            m_preview->notifyEdit(tab->editor->revision());
-            m_preview->requestDraftNow();
+        if (tab == activeTab()) {
+            updateEncodingBarForTab(tab);
+            if (tab->editor->isLatex()) {
+                configureLatexProjectForTab(tab, false);
+                loadBibKeysForTab(tab);
+                m_preview->notifyEdit(tab->editor->revision());
+                m_preview->requestDraftNow();
+            }
         }
         ensureLspForTab(tab);
-        updateTabTitle(m_tabList.indexOf(tab));
+        updateTabTitle(visualIndexOfTab(tab));
         scheduleSessionPersist();
         emit fileOpened();
     });
     watcher->setFuture(QtConcurrent::run([absPath, projSnapshot]() -> FileLoadOut {
         FileLoadOut out;
-        QFile f(absPath);
-        if (f.open(QIODevice::ReadOnly))
-            out.bytes = f.readAll();
-        out.detectedLangId = LanguageDetector::detectForFile(absPath, out.bytes, projSnapshot);
+        out.readOk = DiskVersion::readFromFile(absPath, out.disk, &out.readError);
+        if (!out.readOk)
+            return out;
+        out.decoded = DocumentController::decodeBytes(out.disk.rawBytes);
+        out.detectedLangId = LanguageDetector::detectForFile(absPath, out.disk.rawBytes, projSnapshot);
         const LanguageProfile *p = LanguageRegistry::instance().findById(out.detectedLangId);
-        out.indentStyle = LanguageDetector::detectIndentStyle(absPath, out.bytes, p);
+        out.indentStyle = LanguageDetector::detectIndentStyle(absPath, out.disk.rawBytes, p);
         return out;
     }));
 }
 
 void MainWindow::promotePreviewTab(int index)
 {
-    if (index < 0 || index >= m_tabList.size())
+    EditorTab *t = tabAt(index);
+    if (!t)
         return;
-    if (m_tabList[index]->isPreview) {
-        m_tabList[index]->isPreview = false;
+    if (t->isPreview) {
+        t->isPreview = false;
         updateTabTitle(index);
     }
 }
 
 void MainWindow::updateTabTitle(int index)
 {
-    if (index < 0 || index >= m_tabList.size())
+    EditorTab *t = tabAt(index);
+    if (!t)
         return;
-    EditorTab *t = m_tabList[index];
     QString title = t->filePath.isEmpty() ? m_tabs->tabText(index) : QFileInfo(t->filePath).fileName();
     title.remove(QStringLiteral(" ●"));
+    if (title.startsWith(QStringLiteral("◦ ")))
+        title = title.mid(2);
     if (t->filePath.isEmpty() && title.isEmpty())
         title = tr("Senza nome");
     if (t->editor && t->editor->isModified())
         title += QStringLiteral(" ●");
+    if (t->isPreview)
+        title.prepend(QStringLiteral("◦ "));
     m_tabs->setTabText(index, title);
     m_tabs->setTabToolTip(index, t->filePath.isEmpty() ? title : t->filePath);
-
-    // Stile corsivo per la scheda di anteprima (spec §4)
-    if (QTabBar *tb = m_tabs->tabBar()) {
-        QFont f = tb->font();
-        f.setItalic(t->isPreview);
-        // Qt TabBar non ha setTabFont per singola scheda: aggiungiamo un indicatore discreto se anteprima
-        if (t->isPreview && !title.startsWith(QStringLiteral("◦ ")))
-            m_tabs->setTabText(index, QStringLiteral("◦ ") + title);
-        else if (!t->isPreview && title.startsWith(QStringLiteral("◦ ")))
-            m_tabs->setTabText(index, title.mid(2));
-    }
 }
 
 void MainWindow::recordMruTab(EditorTab *tab)
@@ -1107,7 +1269,7 @@ void MainWindow::recordMruTab(EditorTab *tab)
 
 void MainWindow::switchTabMru(bool reverse)
 {
-    if (m_tabList.size() < 2)
+    if (m_tabs->count() < 2)
         return;
     EditorTab *cur = activeTab();
     // Pulisce puntatori obsoleti
@@ -1115,9 +1277,10 @@ void MainWindow::switchTabMru(bool reverse)
     for (EditorTab *t : m_mruOrder)
         if (m_tabList.contains(t))
             valid.push_back(t);
-    for (EditorTab *t : m_tabList)
-        if (!valid.contains(t))
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        if (EditorTab *t = tabAt(i); t && !valid.contains(t))
             valid.push_back(t);
+    }
     m_mruOrder = valid;
 
     int idx = m_mruOrder.indexOf(cur);
@@ -1125,23 +1288,24 @@ void MainWindow::switchTabMru(bool reverse)
         idx = 0;
     const int nextMru = reverse ? (idx - 1 + m_mruOrder.size()) % m_mruOrder.size()
                                 : (idx + 1) % m_mruOrder.size();
-    const int tabIdx = m_tabList.indexOf(m_mruOrder[nextMru]);
+    const int tabIdx = visualIndexOfTab(m_mruOrder[nextMru]);
     if (tabIdx >= 0)
         m_tabs->setCurrentIndex(tabIdx);
 }
 
 void MainWindow::onCurrentTabChanged(int index)
 {
-    if (index < 0 || index >= m_tabList.size())
+    EditorTab *tab = tabAt(index);
+    if (!tab)
         return;
-    EditorTab *tab = m_tabList[index];
     recordMruTab(tab);
 
-    // Aggiorna banner conflitto disco e banner proposta linguaggio
+    // Aggiorna banner conflitto disco, codifica/errore caricamento e proposta linguaggio
     if (tab->externalChanged)
         showExternalChangeBanner(tab);
     else
         m_conflictBar->hide();
+    updateEncodingBarForTab(tab);
     if (m_langProposalBar) {
         if (!tab->proposedLanguageId.isEmpty() && !tab->userChoseLanguage && !tab->proposalDismissed) {
             if (const LanguageProfile *pp = LanguageRegistry::instance().findById(tab->proposedLanguageId)) {
@@ -1275,7 +1439,7 @@ void MainWindow::onEditorRevisionChanged(EditorTab *tab, quint64 rev)
 {
     if (!tab || !tab->loaded)
         return;
-    const int idx = m_tabList.indexOf(tab);
+    const int idx = visualIndexOfTab(tab);
     if (idx >= 0) {
         promotePreviewTab(idx); // digitare promuove la scheda di anteprima a permanente (spec §4)
         updateTabTitle(idx);
@@ -1311,16 +1475,16 @@ void MainWindow::onEditorRevisionChanged(EditorTab *tab, quint64 rev)
 
 void MainWindow::closeTab(int index)
 {
-    if (index < 0 || index >= m_tabList.size())
+    EditorTab *t = tabAt(index);
+    if (!t)
         return;
-    EditorTab *t = m_tabList[index];
     if (t->editor && t->editor->isModified()) {
         const QString name = t->filePath.isEmpty() ? m_tabs->tabText(index) : QFileInfo(t->filePath).fileName();
         const auto ans = ItalianDialogs::askSaveDiscardCancel(
             this, tr("Modifiche non salvate"), tr("Salvare le modifiche a %1?").arg(name));
         if (ans == ItalianDialogs::SaveChoice::Cancel)
             return;
-        if (ans == ItalianDialogs::SaveChoice::Save && !saveTab(index, false))
+        if (ans == ItalianDialogs::SaveChoice::Save && !saveTab(visualIndexOfTab(t), false))
             return;
     }
     if (!t->filePath.isEmpty()) {
@@ -1331,76 +1495,159 @@ void MainWindow::closeTab(int index)
     }
     SessionManager::removeDraft(m_instanceId, t->draftId);
     m_mruOrder.removeAll(t);
-    m_tabList.removeAt(index);
-    m_tabs->removeTab(index);
+    const int vis = visualIndexOfTab(t);
+    m_tabList.removeOne(t);
+    if (vis >= 0)
+        m_tabs->removeTab(vis);
     delete t->editor;
     delete t;
 
-    if (m_tabList.isEmpty())
+    if (m_tabs->count() == 0)
         newUntitledTab(QStringLiteral("text"));
     scheduleSessionPersist();
 }
 
-bool MainWindow::saveTab(int index, bool saveAs)
+bool MainWindow::reopenTabWithEncoding(int index, TextEncoding enc)
 {
-    if (index < 0 || index >= m_tabList.size())
+    EditorTab *t = tabAt(index);
+    if (!t || t->filePath.isEmpty())
         return false;
-    EditorTab *t = m_tabList[index];
+    DiskVersion disk;
+    QString err;
+    if (!DiskVersion::readFromFile(t->filePath, disk, &err)) {
+        statusBar()->showMessage(err, 5000);
+        return false;
+    }
+    const DecodedText dec = DocumentController::decodeBytes(disk.rawBytes, enc);
+    QString display = dec.text;
+    if (dec.eol != EolStyle::Mixed) {
+        display.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        display.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    }
+    t->diskVersion = disk;
+    t->diskSnapshot = disk.rawBytes;
+    t->diskMtime = QFileInfo(t->filePath).lastModified();
+    t->encoding = dec.encoding;
+    t->hasBom = dec.hasBom;
+    t->eol = dec.eol;
+    t->decodeLossy = dec.lossy;
+    t->loadState = LoadState::Ready;
+    t->loaded = true;
+    t->hasRecoveredDraft = false;
+    t->externalChanged = false;
+    t->editor->setReadOnly(dec.lossy);
+    t->editor->setText(display);
+    t->editor->setModified(false);
+    updateEncodingBarForTab(t);
+    updateTabTitle(visualIndexOfTab(t));
+    return !dec.lossy;
+}
 
-    QString targetPath = t->filePath;
-    if (saveAs || targetPath.isEmpty()) {
-        const LanguageProfile *prof = LanguageRegistry::instance().findById(t->languageId);
-        const QString defExt = (prof && !prof->defaultExtension.isEmpty()) ? prof->defaultExtension : QStringLiteral(".txt");
-        const QString baseDir = !targetPath.isEmpty() ? QFileInfo(targetPath).absolutePath()
-                                : (!m_projectDir.isEmpty() ? m_projectDir : QDir::currentPath());
-        const QString suggested = QDir(baseDir).filePath(QStringLiteral("senza_nome") + defExt);
-        targetPath = QFileDialog::getSaveFileName(this, tr("Salva file"), suggested);
-        if (targetPath.isEmpty())
-            return false;
-        // Se l'utente non ha scritto l'estensione, aggiungi quella del linguaggio
-        if (QFileInfo(targetPath).suffix().isEmpty() && !defExt.isEmpty())
-            targetPath += defExt;
+DocumentController::SaveResult MainWindow::saveTabDirect(int index,
+                                                         const QString &explicitTargetPath,
+                                                         std::optional<DiskVersion> confirmedDiskOverwrite,
+                                                         bool allowOverwriteNewPath)
+{
+    DocumentController::SaveResult res;
+    EditorTab *t = tabAt(index);
+    if (!t || !t->editor) {
+        res.error = tr("Scheda non valida.");
+        return res;
     }
 
-    // Controlla se il file è cambiato sul disco prima di sovrascrivere (spec §4)
-    if (!saveAs && !t->filePath.isEmpty() && QFileInfo::exists(targetPath)) {
-        const QDateTime curMtime = QFileInfo(targetPath).lastModified();
-        if (t->externalChanged || (t->diskMtime.isValid() && curMtime != t->diskMtime)) {
-            QFile diskF(targetPath);
-            QByteArray diskData;
-            if (diskF.open(QIODevice::ReadOnly))
-                diskData = diskF.readAll();
-            if (diskData != t->diskSnapshot) {
-                t->externalChanged = true;
-                compareExternalChange(t);
-                return false;
+    // I2 (#3): mai salvare un file in stato Loading o LoadFailed
+    if (t->loadState != LoadState::Ready) {
+        res.error = tr("Il file non è pronto per il salvataggio (caricamento non completato o non riuscito).");
+        return res;
+    }
+    // I4 (#8): mai salvare byte decodificati con perdita (U+FFFD)
+    if (t->decodeLossy) {
+        res.needsEncodingChoice = true;
+        res.error = tr("Il file contiene byte non UTF-8: riaprilo prima in Windows-1252 o ISO-8859-1.");
+        return res;
+    }
+
+    QString targetPath = explicitTargetPath.isEmpty()
+                             ? t->filePath
+                             : DocumentController::appendDefaultExtensionIfMissing(explicitTargetPath, t->languageId);
+    if (targetPath.isEmpty()) {
+        res.error = tr("Percorso di salvataggio mancante.");
+        return res;
+    }
+    const QString finalAbs = QFileInfo(targetPath).absoluteFilePath();
+    res.finalTargetPath = finalAbs;
+
+    // I6 (#2): Salva con nome / nuovo percorso su file già esistente richiede conferma sul percorso finale
+    const bool isNewPath = (t->filePath.isEmpty() || finalAbs != t->filePath);
+    if (isNewPath && QFileInfo::exists(finalAbs) && !allowOverwriteNewPath) {
+        res.needsOverwriteConfirm = true;
+        return res;
+    }
+
+    // I5 (#11): verifica DiskVersion esatta (SHA-256 + stat) prima di sovrascrivere un file aperto
+    if (!isNewPath && QFileInfo::exists(finalAbs)) {
+        DiskVersion curDisk;
+        if (DiskVersion::readFromFile(finalAbs, curDisk)) {
+            bool changed = false;
+            if (t->diskVersion.valid())
+                changed = !curDisk.sameContentAndStat(t->diskVersion);
+            else if (!t->diskSnapshot.isEmpty())
+                changed = (curDisk.rawBytes != t->diskSnapshot);
+            else
+                changed = t->externalChanged;
+
+            if (changed) {
+                const bool confirmedMatches =
+                    confirmedDiskOverwrite.has_value() && curDisk.sameContentAndStat(*confirmedDiskOverwrite);
+                if (!confirmedMatches) {
+                    t->externalChanged = true;
+                    res.needsConflictPrompt = true;
+                    res.latestDisk = curDisk;
+                    return res;
+                }
             }
         }
     }
 
-    unwatchFile(targetPath);
-    QSaveFile f(targetPath); // scrittura atomica (spec §4)
-    const QByteArray bytes = t->editor->utf8Text();
-    if (!f.open(QIODevice::WriteOnly) || f.write(bytes) < 0 || !f.commit()) {
-        QMessageBox::warning(this, tr("Salvataggio non riuscito"), tr("Impossibile salvare %1").arg(targetPath));
-        watchFile(targetPath);
-        return false;
+    // I4 (#8): ricodifica preservando codifica originale, BOM e stile di fine riga (LF/CRLF/CR)
+    bool encLossy = false;
+    const QByteArray bytes =
+        DocumentController::encodeText(t->editor->text(), t->encoding, t->hasBom, t->eol, &encLossy);
+    if (encLossy) {
+        res.needsEncodingChoice = true;
+        res.error = tr("Il testo contiene caratteri non rappresentabili in %1.")
+                        .arg(DocumentController::encodingLabel(t->encoding, t->hasBom));
+        return res;
     }
 
-    const bool pathChanged = (t->filePath != targetPath);
+    unwatchFile(finalAbs);
+    QSaveFile f(finalAbs); // scrittura atomica (spec §4)
+    if (!f.open(QIODevice::WriteOnly) || f.write(bytes) < 0 || !f.commit()) {
+        res.error = tr("Impossibile salvare %1").arg(finalAbs);
+        watchFile(finalAbs);
+        return res;
+    }
+
+    const bool pathChanged = (t->filePath != finalAbs);
     if (!t->filePath.isEmpty() && pathChanged)
         unwatchFile(t->filePath);
-    t->filePath = QFileInfo(targetPath).absoluteFilePath();
+    t->filePath = finalAbs;
+    DiskVersion newDisk;
+    if (DiskVersion::readFromFile(finalAbs, newDisk))
+        t->diskVersion = newDisk;
     t->diskSnapshot = bytes;
     t->diskMtime = QFileInfo(t->filePath).lastModified();
     t->externalChanged = false;
+    t->hasRecoveredDraft = false;
     t->editor->setModified(false);
     watchFile(t->filePath);
     SessionManager::removeDraft(m_instanceId, t->draftId);
 
-    if (t == activeTab())
+    if (t == activeTab()) {
         m_conflictBar->hide();
-    updateTabTitle(index);
+        updateEncodingBarForTab(t);
+    }
+    updateTabTitle(visualIndexOfTab(t));
 
     if (t == activeTab() && t->editor->isLatex()) {
         const QFileInfo fi(t->filePath);
@@ -1415,14 +1662,85 @@ bool MainWindow::saveTab(int index, bool saveAs)
     }
     if (m_gitPanel)
         m_gitPanel->scheduleRefresh();
+
+    res.ok = true;
+    res.latestDisk = t->diskVersion;
+    return res;
+}
+
+bool MainWindow::saveTab(int index, bool saveAs)
+{
+    EditorTab *t = tabAt(index);
+    if (!t || !t->editor)
+        return false;
+
+    if (t->loadState != LoadState::Ready) {
+        statusBar()->showMessage(tr("Impossibile salvare: caricamento del file non riuscito o ancora in corso."), 5000);
+        return false;
+    }
+    if (t->decodeLossy) {
+        updateEncodingBarForTab(t);
+        statusBar()->showMessage(tr("File con byte non UTF-8: scegli una codifica nella barra superiore prima di salvare."), 5000);
+        return false;
+    }
+
+    QString explicitPath;
+    bool allowOverwrite = false;
+    if (saveAs || t->filePath.isEmpty()) {
+        const LanguageProfile *prof = LanguageRegistry::instance().findById(t->languageId);
+        const QString defExt = (prof && !prof->defaultExtension.isEmpty()) ? prof->defaultExtension : QStringLiteral(".txt");
+        const QString baseDir = !t->filePath.isEmpty() ? QFileInfo(t->filePath).absolutePath()
+                                : (!m_projectDir.isEmpty() ? m_projectDir : QDir::currentPath());
+        const QString suggested = QDir(baseDir).filePath(QStringLiteral("senza_nome") + defExt);
+        const QString picked = QFileDialog::getSaveFileName(this, tr("Salva file"), suggested);
+        if (picked.isEmpty())
+            return false;
+        explicitPath = DocumentController::appendDefaultExtensionIfMissing(picked, t->languageId);
+        // I6 (#2): QFileDialog ha chiesto conferma solo su `picked`. Se aggiungendo l'estensione
+        // il percorso finale coincide con un file già esistente, chiedi conferma esplicita!
+        if (explicitPath != picked && QFileInfo::exists(explicitPath)) {
+            if (!ItalianDialogs::askConfirm(
+                    this, tr("Sovrascrivere il file?"),
+                    tr("Il file «%1» esiste già. Vuoi sovrascriverlo?").arg(QFileInfo(explicitPath).fileName()),
+                    tr("Sovrascrivi"))) {
+                return false;
+            }
+        }
+        allowOverwrite = true;
+    }
+
+    auto res = saveTabDirect(index, explicitPath, std::nullopt, allowOverwrite);
+    if (res.needsConflictPrompt) {
+        compareExternalChange(t);
+        return false;
+    }
+    if (res.needsEncodingChoice) {
+        if (ItalianDialogs::askConfirm(
+                this, tr("Caratteri non rappresentabili"),
+                res.error + QStringLiteral("\n") + tr("Vuoi salvare invece in UTF-8?"),
+                tr("Salva in UTF-8"))) {
+            t->encoding = TextEncoding::Utf8;
+            t->hasBom = false;
+            res = saveTabDirect(index, explicitPath, std::nullopt, allowOverwrite);
+        } else {
+            return false;
+        }
+    }
+    if (!res.ok) {
+        if (!res.error.isEmpty())
+            QMessageBox::warning(this, tr("Salvataggio non riuscito"), res.error);
+        return false;
+    }
     return true;
 }
 
 void MainWindow::saveAll()
 {
-    for (int i = 0; i < m_tabList.size(); ++i)
-        if (m_tabList[i]->editor->isModified() && !m_tabList[i]->filePath.isEmpty())
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        EditorTab *t = tabAt(i);
+        if (t && t->editor && t->editor->isModified() && !t->filePath.isEmpty())
             saveTab(i, false);
+    }
 }
 
 void MainWindow::watchFile(const QString &absPath)
@@ -1440,30 +1758,48 @@ void MainWindow::unwatchFile(const QString &absPath)
 void MainWindow::onDiskFileChanged(const QString &path)
 {
     const int idx = findTabByPath(path);
-    if (idx < 0)
+    EditorTab *t = tabAt(idx);
+    if (!t)
         return;
-    EditorTab *t = m_tabList[idx];
     if (!QFileInfo::exists(path))
         return;
     // Ri-aggiunge il watch in caso di salvataggio atomico (rename) da editor esterno
     watchFile(path);
 
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly))
+    DiskVersion curDisk;
+    if (!DiskVersion::readFromFile(path, curDisk))
         return;
-    const QByteArray diskData = f.readAll();
-    if (diskData == t->diskSnapshot)
+    if (t->diskVersion.valid() && curDisk.sameContentAndStat(t->diskVersion))
+        return;
+    if (!t->diskVersion.valid() && curDisk.rawBytes == t->diskSnapshot)
         return;
 
     if (!t->editor->isModified()) {
-        // Nessuna modifica locale: ricarica pulitamente conservando il cursore
+        // Nessuna modifica locale: ricarica pulitamente conservando codifica, EOL e cursore
         int line = 0, col = 0;
         t->editor->getCursorPosition(&line, &col);
-        t->diskSnapshot = diskData;
+        const auto forcedEnc = (t->encoding == TextEncoding::Windows1252 || t->encoding == TextEncoding::Latin1)
+                                   ? std::optional<TextEncoding>(t->encoding)
+                                   : std::nullopt;
+        const DecodedText dec = DocumentController::decodeBytes(curDisk.rawBytes, forcedEnc);
+        QString display = dec.text;
+        if (dec.eol != EolStyle::Mixed) {
+            display.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+            display.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+        }
+        t->diskVersion = curDisk;
+        t->diskSnapshot = curDisk.rawBytes;
         t->diskMtime = QFileInfo(path).lastModified();
-        t->editor->setText(QString::fromUtf8(diskData));
+        t->encoding = dec.encoding;
+        t->hasBom = dec.hasBom;
+        t->eol = dec.eol;
+        t->decodeLossy = dec.lossy;
+        t->editor->setReadOnly(dec.lossy);
+        t->editor->setText(display);
         t->editor->setModified(false);
         t->editor->setCursorPosition(qMin(line, qMax(0, t->editor->lines() - 1)), col);
+        if (t == activeTab())
+            updateEncodingBarForTab(t);
         return;
     }
 
@@ -1482,8 +1818,14 @@ void MainWindow::compareExternalChange(EditorTab *tab)
 {
     if (!tab || tab->filePath.isEmpty())
         return;
-    QFile f(tab->filePath);
-    const QString diskText = f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+    // I5 (#11): cattura DiskVersion esatta prima di mostrare il diff;
+    // se il file cambia di nuovo (B -> C) mentre il dialogo è aperto, la sovrascrittura viene respinta!
+    DiskVersion shownDisk;
+    const bool hasDisk = DiskVersion::readFromFile(tab->filePath, shownDisk);
+    const auto forcedEnc = (tab->encoding == TextEncoding::Windows1252 || tab->encoding == TextEncoding::Latin1)
+                               ? std::optional<TextEncoding>(tab->encoding)
+                               : std::nullopt;
+    const QString diskText = hasDisk ? DocumentController::decodeBytes(shownDisk.rawBytes, forcedEnc).text : QString();
     const QString bufText = tab->editor->text();
 
     QDialog dlg(this);
@@ -1515,10 +1857,15 @@ void MainWindow::compareExternalChange(EditorTab *tab)
         if (choice == 1) {
             reloadTabFromDisk(tab);
         } else if (choice == 2) {
-            tab->externalChanged = false;
-            tab->diskMtime = QFileInfo(tab->filePath).lastModified();
-            tab->diskSnapshot = diskText.toUtf8();
-            saveTab(m_tabList.indexOf(tab), false);
+            const auto res = saveTabDirect(visualIndexOfTab(tab), {},
+                                           hasDisk ? std::optional<DiskVersion>(shownDisk) : std::nullopt,
+                                           false);
+            if (res.needsConflictPrompt) {
+                statusBar()->showMessage(tr("Il file è cambiato di nuovo sul disco: confronta la nuova versione."), 5000);
+                compareExternalChange(tab);
+            } else if (!res.ok && !res.error.isEmpty()) {
+                QMessageBox::warning(this, tr("Salvataggio non riuscito"), res.error);
+            }
         }
     }
 }
@@ -1527,31 +1874,50 @@ void MainWindow::reloadTabFromDisk(EditorTab *tab)
 {
     if (!tab || tab->filePath.isEmpty())
         return;
-    QFile f(tab->filePath);
-    if (!f.open(QIODevice::ReadOnly))
+    DiskVersion disk;
+    if (!DiskVersion::readFromFile(tab->filePath, disk))
         return;
-    const QByteArray data = f.readAll();
+    const auto forcedEnc = (tab->encoding == TextEncoding::Windows1252 || tab->encoding == TextEncoding::Latin1)
+                               ? std::optional<TextEncoding>(tab->encoding)
+                               : std::nullopt;
+    const DecodedText dec = DocumentController::decodeBytes(disk.rawBytes, forcedEnc);
+    QString display = dec.text;
+    if (dec.eol != EolStyle::Mixed) {
+        display.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        display.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    }
     int line = 0, col = 0;
     tab->editor->getCursorPosition(&line, &col);
-    tab->diskSnapshot = data;
+    tab->diskVersion = disk;
+    tab->diskSnapshot = disk.rawBytes;
     tab->diskMtime = QFileInfo(tab->filePath).lastModified();
+    tab->encoding = dec.encoding;
+    tab->hasBom = dec.hasBom;
+    tab->eol = dec.eol;
+    tab->decodeLossy = dec.lossy;
+    tab->loadState = LoadState::Ready;
+    tab->loaded = true;
+    tab->hasRecoveredDraft = false;
     tab->externalChanged = false;
-    tab->editor->setText(QString::fromUtf8(data));
+    tab->editor->setReadOnly(dec.lossy);
+    tab->editor->setText(display);
     tab->editor->setModified(false);
     tab->editor->setCursorPosition(qMin(line, qMax(0, tab->editor->lines() - 1)), col);
     SessionManager::removeDraft(m_instanceId, tab->draftId);
-    updateTabTitle(m_tabList.indexOf(tab));
-    if (tab == activeTab())
+    updateTabTitle(visualIndexOfTab(tab));
+    if (tab == activeTab()) {
         m_conflictBar->hide();
+        updateEncodingBarForTab(tab);
+    }
 }
 
 void MainWindow::onPathRenamed(const QString &oldPath, const QString &newPath)
 {
     const QString oldNorm = QFileInfo(oldPath).absoluteFilePath();
     const QString newNorm = QFileInfo(newPath).absoluteFilePath();
-    for (int i = 0; i < m_tabList.size(); ++i) {
-        EditorTab *t = m_tabList[i];
-        if (t->filePath.isEmpty())
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        EditorTab *t = tabAt(i);
+        if (!t || t->filePath.isEmpty())
             continue;
         if (t->filePath == oldNorm) {
             unwatchFile(t->filePath);
@@ -2002,41 +2368,48 @@ void MainWindow::recoverDraftsIfAny(const QString &projectFilter, const QString 
         SessionManager::adoptDraft(d, m_instanceId);
 
         EditorTab *tab = nullptr;
-        int idx = -1;
         if (!d.filePath.isEmpty()) {
-            idx = findTabByPath(d.filePath);
+            const int idx = findTabByPath(d.filePath);
             if (idx >= 0)
-                tab = m_tabList[idx];
+                tab = tabAt(idx);
         }
         // Evita duplicati se la stessa draftId è già aperta
         if (!tab) {
-            for (int i = 0; i < m_tabList.size(); ++i) {
-                if (m_tabList[i]->draftId == d.draftId) {
-                    tab = m_tabList[i];
-                    idx = i;
+            for (int i = 0; i < m_tabs->count(); ++i) {
+                EditorTab *cand = tabAt(i);
+                if (cand && cand->draftId == d.draftId) {
+                    tab = cand;
                     break;
                 }
             }
         }
         if (!tab) {
-            if (m_tabList.size() == 1 && m_tabList[0]->filePath.isEmpty() && m_tabList[0]->editor->length() == 0) {
-                tab = m_tabList[0];
-                idx = 0;
-            } else {
+            if (m_tabs->count() == 1) {
+                if (EditorTab *only = tabAt(0); only && only->filePath.isEmpty() && only->editor->length() == 0 && !only->hasRecoveredDraft)
+                    tab = only;
+            }
+            if (!tab) {
                 newUntitledTab(d.languageId);
-                idx = m_tabs->currentIndex();
-                tab = m_tabList[idx];
+                tab = activeTab();
             }
         }
+        // I3 (#1): marca hasRecoveredDraft prima del setText così il caricamento asincrono dal disco
+        // non potrà mai sovrascrivere la bozza recuperata!
         tab->draftId = d.draftId;
         tab->filePath = d.filePath;
         tab->languageId = d.languageId.isEmpty() ? QStringLiteral("text") : d.languageId;
+        tab->hasRecoveredDraft = true;
+        tab->loadState = LoadState::Ready;
+        tab->loaded = true;
+        tab->decodeLossy = false;
+        tab->editor->setReadOnly(false);
         tab->editor->setLanguage(tab->languageId);
         tab->editor->setText(QString::fromUtf8(d.content));
         tab->editor->setModified(true);
         tab->editor->setCursorPosition(d.cursorLine, d.cursorCol);
-        tab->loaded = true;
-        updateTabTitle(idx);
+        updateTabTitle(visualIndexOfTab(tab));
+        if (tab == activeTab())
+            updateEncodingBarForTab(tab);
         ++recoveredCount;
     }
     if (recoveredCount > 0) {
@@ -2059,7 +2432,10 @@ void MainWindow::persistSession()
     st.pdfZoom = m_pdf->zoomFactor();
     st.pdfFitWidth = m_pdf->fitWidth();
     st.latexMainFile = m_preview->mainRelPath();
-    for (EditorTab *t : m_tabList) {
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        EditorTab *t = tabAt(i);
+        if (!t)
+            continue;
         TabSessionState ts;
         ts.filePath = t->filePath;
         ts.draftId = t->draftId;
@@ -2476,24 +2852,22 @@ void MainWindow::toggleSingleView()
     setViewMode(m_viewMode == ViewMode::SourceOnly ? ViewMode::PdfOnly : ViewMode::SourceOnly);
 }
 
-int MainWindow::tabCount() const { return m_tabList.size(); }
-int MainWindow::activeTabIndex() const { return m_tabs->currentIndex(); }
+int MainWindow::tabCount() const { return m_tabs ? m_tabs->count() : 0; }
+int MainWindow::activeTabIndex() const { return m_tabs ? m_tabs->currentIndex() : -1; }
 
 EditorTab *MainWindow::activeTab()
 {
-    const int idx = m_tabs->currentIndex();
-    return (idx >= 0 && idx < m_tabList.size()) ? m_tabList[idx] : nullptr;
+    return m_tabs ? tabForWidget(m_tabs->currentWidget()) : nullptr;
 }
 
 const EditorTab *MainWindow::activeTab() const
 {
-    const int idx = m_tabs->currentIndex();
-    return (idx >= 0 && idx < m_tabList.size()) ? m_tabList[idx] : nullptr;
+    return m_tabs ? tabForWidget(m_tabs->currentWidget()) : nullptr;
 }
 
 EditorTab *MainWindow::tabAt(int index)
 {
-    return (index >= 0 && index < m_tabList.size()) ? m_tabList[index] : nullptr;
+    return (m_tabs && index >= 0 && index < m_tabs->count()) ? tabForWidget(m_tabs->widget(index)) : nullptr;
 }
 
 LatexEditor *MainWindow::editor() const
@@ -2514,9 +2888,9 @@ QString MainWindow::gitButtonText() const { return m_gitBtn ? m_gitBtn->text() :
 
 void MainWindow::closeEvent(QCloseEvent *e)
 {
-    for (int i = 0; i < m_tabList.size(); ++i) {
-        EditorTab *t = m_tabList[i];
-        if (t->editor && t->editor->isModified()) {
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        EditorTab *t = tabAt(i);
+        if (t && t->editor && t->editor->isModified()) {
             const QString name = t->filePath.isEmpty() ? m_tabs->tabText(i) : QFileInfo(t->filePath).fileName();
             const auto answer = ItalianDialogs::askSaveDiscardCancel(
                 this, tr("Modifiche non salvate"), tr("Salvare le modifiche a %1?").arg(name));

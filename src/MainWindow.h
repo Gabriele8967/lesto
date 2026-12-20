@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DocumentController.h"
 #include "PreviewController.h"
 #include "ThemeManager.h"
 
@@ -40,9 +41,18 @@ struct EditorTab {
     LatexEditor *editor = nullptr;
     bool isPreview = false;
     bool loaded = false;
+    LoadState loadState = LoadState::Unloaded;
+    quint64 loadGen = 0;
+    TextEncoding encoding = TextEncoding::Utf8;
+    bool hasBom = false;
+    EolStyle eol = EolStyle::LF;
+    bool decodeLossy = false;
+    QString loadError;
+    DiskVersion diskVersion;
     QDateTime diskMtime;
     QByteArray diskSnapshot;
     bool externalChanged = false;
+    bool hasRecoveredDraft = false;
     QString runTarget;
     bool userChoseLanguage = false;
     bool proposalDismissed = false;
@@ -83,10 +93,16 @@ public:
 
     // Salvataggio e recupero.
     bool saveTab(int index, bool saveAs = false);
+    DocumentController::SaveResult saveTabDirect(int index,
+                                                 const QString &explicitTargetPath = {},
+                                                 std::optional<DiskVersion> confirmedDiskOverwrite = std::nullopt,
+                                                 bool allowOverwriteNewPath = false);
+    bool reopenTabWithEncoding(int index, TextEncoding enc);
     void saveAll();
     void recoverDraftsIfAny(const QString &projectFilter = {}, const QString &fileFilter = {});
     void persistSession();
     QString instanceId() const { return m_instanceId; }
+    DocumentController *documentController() const { return m_docs; }
 
     // Vista / pannelli.
     ViewMode viewMode() const { return m_viewMode; }
@@ -178,6 +194,9 @@ private:
     QHash<QString, QByteArray> openLatexOverlays() const;
     int findTabByPath(const QString &absPath) const;
     int findPreviewTab() const;
+    EditorTab *tabForWidget(const QWidget *w) const;
+    int visualIndexOfTab(const EditorTab *t) const;
+    void updateEncodingBarForTab(EditorTab *tab);
     void recordMruTab(EditorTab *tab);
     void updateLatexVisibilityForCurrentTab();
     void ensureLspForTab(EditorTab *tab);
@@ -246,6 +265,11 @@ private:
     QWidget *m_langProposalBar = nullptr;
     QLabel *m_langProposalLabel = nullptr;
     QToolButton *m_langProposalAcceptBtn = nullptr;
+    QWidget *m_encodingBar = nullptr;
+    QLabel *m_encodingLabel = nullptr;
+    QToolButton *m_reopenWin1252Btn = nullptr;
+    QToolButton *m_reopenLatin1Btn = nullptr;
+    DocumentController *m_docs = nullptr;
 
     // Log / barra di stato
     QPlainTextEdit *m_logView = nullptr;
