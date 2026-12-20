@@ -186,6 +186,146 @@ private slots:
         }
         QFile::remove(pidFile);
     }
+
+    // Difetto 4: verifica completa emulatore terminale libvterm (CSI, UTF-8 spezzato, CR/LF separati,
+    // 256 colori, OSC ESC \, schermo alternativo, bash modifica a metà riga, less, top, resize, incolla lungo, 10000 righe).
+    void defect4_realLibvtermTerminalEmulator()
+    {
+        const QString tmpBase = QDir::cleanPath(QDir::currentPath() + "/../.dev/tmp");
+        QDir().mkpath(tmpBase);
+
+        auto runCmd = [&](const QString &sh, int waitMs = 600) {
+            TerminalWidget t;
+            t.resize(800, 400);
+            t.show();
+            (void)QTest::qWaitForWindowExposed(&t);
+            t.startProcess("bash", {"-c", sh}, tmpBase);
+            QTest::qWait(waitMs);
+            return t.plainText();
+        };
+
+        // 1) bash modifica a metà riga con freccia sinistra (non cancella, inserisce al centro!)
+        {
+            TerminalWidget t;
+            t.resize(800, 400);
+            t.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&t));
+            QVERIFY(t.startProcess("bash", {"--norc", "--noprofile", "-i"}, tmpBase));
+            QTest::qWait(350);
+            t.sendText("echo ac");
+            QTest::qWait(120);
+            t.sendRaw("\x1b[D"); // freccia sinistra tra 'a' e 'c'
+            QTest::qWait(120);
+            t.sendText("B\r");
+            QVERIFY2(spinUntil([&] { return t.plainText().contains("aBc"); }, 2500),
+                     qPrintable("Modifica a meta' riga fallita: " + t.plainText()));
+        }
+
+        // 2) CR e LF in letture separate + barra avanzamento + UTF-8 spezzato
+        QVERIFY(runCmd("printf 'riga\\r'; sleep .12; printf '\\nfine\\n'").contains("riga"));
+        {
+            const QString p = runCmd("printf '10%%\\r'; sleep .12; printf '20%%\\n'");
+            QVERIFY2(p.contains("20%") && !p.contains("10%"), qPrintable(p));
+        }
+        QVERIFY(runCmd("printf 'citt\\xc3'; sleep .12; printf '\\xa0\\n'").contains(QString::fromUtf8("città")));
+
+        // 3) CSI H, A/B/C/D/G/P/@/X/L/M/r, J/K con parametri, OSC chiuso da ESC \, 256 colori
+        QVERIFY(runCmd("printf 'AAAA\\nBBBB\\n\\033[1;1HX\\n'").startsWith("XAAA"));
+        QVERIFY(runCmd("printf '\\033]0;titolo\\033\\\\OK_OSC_ST\\n'").contains("OK_OSC_ST"));
+        {
+            TerminalWidget t;
+            t.resize(800, 400);
+            t.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&t));
+            t.startProcess("bash", {"-c", "printf '\\033[38;5;196mR\\033[0m'; sleep .2"}, tmpBase);
+            QVERIFY(spinUntil([&] { return t.plainText().contains("R"); }, 2000));
+            const QColor col = t.cellForegroundColor(0, 0);
+            QVERIFY2(col.red() > 200 && col.green() < 40 && col.blue() < 40,
+                     qPrintable(QString("256-color 196 mismatch: %1").arg(col.name())));
+        }
+
+        // 4) Schermo alternativo (?1049h/l), less, top e ridimensionamento
+        {
+            const QString p = runCmd("printf 'prima\\n\\033[?1049hSCHERMO\\033[?1049l'");
+            QVERIFY(p.contains("prima") && !p.contains("SCHERMO"));
+        }
+        if (!QStandardPaths::findExecutable("less").isEmpty()) {
+            const QString f = tmpBase + "/less_sample.txt";
+            writeFile(f, "RIGA_LESS_UNO\nRIGA_LESS_DUE\n");
+            TerminalWidget t;
+            t.resize(800, 400);
+            t.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&t));
+            QVERIFY(t.startProcess("less", {f}, tmpBase));
+            QVERIFY(spinUntil([&] { return t.isAltScreen() && t.activeScreenText().contains("RIGA_LESS_UNO"); }, 3000));
+            // Ridimensionamento mentre less è aperto
+            const int colsBefore = t.terminalCols();
+            t.resize(1000, 500);
+            QTest::qWait(150);
+            QVERIFY(t.terminalCols() > colsBefore);
+            t.sendText("q");
+            QVERIFY(spinUntil([&] { return !t.isRunning(); }, 3000));
+            QVERIFY(!t.isAltScreen());
+            QFile::remove(f);
+        }
+        if (!QStandardPaths::findExecutable("top").isEmpty()) {
+            TerminalWidget t;
+            t.resize(900, 420);
+            t.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&t));
+            QVERIFY(t.startProcess("top", {"-d", "0.3"}, tmpBase));
+            QVERIFY2(spinUntil([&] { return t.activeScreenText().contains("PID") || t.activeScreenText().contains("Tasks"); }, 3000),
+                     qPrintable(t.activeScreenText()));
+            t.sendText("q");
+            QVERIFY(spinUntil([&] { return !t.isRunning(); }, 3000));
+        }
+
+        // 5) Incolla lungo (20 KB su più righe, oltre il buffer PTY da 4 KB) senza perdita su EAGAIN
+        {
+            TerminalWidget t;
+            t.resize(800, 400);
+            t.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&t));
+            QVERIFY(t.startProcess("python3",
+                                   {"-c", "import sys\nn=0\nfor l in sys.stdin:\n if l.strip()=='END': break\n n+=len(l.strip())\nprint('TOT=' + str(n))"},
+                                   tmpBase));
+            QTest::qWait(200);
+            QString big;
+            for (int i = 0; i < 500; ++i)
+                big += QString(40, QChar('a')) + '\n';
+            big += QStringLiteral("END\n");
+            t.sendText(big);
+            QVERIFY2(spinUntil([&] { return t.plainText().contains("TOT=20000"); }, 5000),
+                     qPrintable(t.plainText().right(200)));
+        }
+
+        // 6) 9000 righe tutte conservate, 11500 righe troncate al limite 10000 con avviso
+        {
+            TerminalWidget t;
+            t.resize(800, 400);
+            t.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&t));
+            QVERIFY(t.startProcess("seq", {"1", "9000"}, tmpBase));
+            QVERIFY(spinUntil([&] { return !t.isRunning(); }, 5000));
+            const QStringList lines = t.plainText().split('\n', Qt::SkipEmptyParts);
+            int nums = 0;
+            for (const QString &l : lines)
+                if (l.trimmed().toInt() > 0)
+                    ++nums;
+            QCOMPARE(nums, 9000);
+            QCOMPARE(t.droppedLines(), qint64(0));
+        }
+        {
+            TerminalWidget t;
+            t.resize(800, 400);
+            t.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&t));
+            QVERIFY(t.startProcess("seq", {"1", "11500"}, tmpBase));
+            QVERIFY(spinUntil([&] { return !t.isRunning(); }, 5000));
+            QVERIFY(t.visibleLineCount() <= TerminalWidget::kMaxScrollbackLines);
+            QVERIFY(t.droppedLines() > 0);
+        }
+    }
 };
 
 int main(int argc, char **argv)

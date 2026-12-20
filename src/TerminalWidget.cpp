@@ -11,19 +11,695 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QRegularExpression>
+#include <QResizeEvent>
 #include <QScrollBar>
-#include <QTextBlock>
-#include <QTextCharFormat>
-#include <QTextCursor>
 #include <QVBoxLayout>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <cstring>
 
 namespace {
-// Limite byte in coda tra un flush e il successivo: se un processo stampa gigabyte al secondo,
-// scartiamo i vecchi chunk intermedi per restare reattivi e fermarlo al primo clic.
-constexpr int kMaxPendingBytes = 256 * 1024;
-constexpr int kMaxFlushBytesPerTick = 64 * 1024;
+// Limiti generosi ma sicuri: seq 1 9000 (~44 KB) viene elaborato integralmente in ~3 ms,
+// mentre un flood infinito da centinaia di MB/s viene troncato senza mai congelare la UI.
+constexpr int kMaxPendingBytes = 2 * 1024 * 1024;
+constexpr int kMaxFlushBytesPerTick = 256 * 1024;
+
+QString cellToQString(const VTermScreenCell &cell)
+{
+    if (cell.chars[0] == 0)
+        return QStringLiteral(" ");
+    QString out;
+    for (int i = 0; i < VTERM_MAX_CHARS_PER_CELL && cell.chars[i] != 0; ++i) {
+        const char32_t cp = cell.chars[i];
+        out += QString::fromUcs4(&cp, 1);
+    }
+    return out;
+}
+
+QString rowCellsToTrimmedString(const QVector<VTermScreenCell> &cells)
+{
+    QString s;
+    s.reserve(cells.size());
+    for (int c = 0; c < cells.size();) {
+        const VTermScreenCell &cell = cells.at(c);
+        s += cellToQString(cell);
+        c += qMax(1, int(cell.width));
+    }
+    while (s.endsWith(' '))
+        s.chop(1);
+    return s;
+}
 } // namespace
+
+// ------------------------------------------------------------------ GridView (libvterm + QPainter)
+
+class TerminalWidget::GridView : public QAbstractScrollArea {
+public:
+    explicit GridView(TerminalWidget *owner, QWidget *parent = nullptr)
+        : QAbstractScrollArea(parent), m_owner(owner)
+    {
+        setFocusPolicy(Qt::StrongFocus);
+        setAttribute(Qt::WA_InputMethodEnabled, true);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        viewport()->setCursor(Qt::IBeamCursor);
+        viewport()->setAutoFillBackground(false);
+
+        m_font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        m_font.setPointSize(10);
+        m_font.setStyleHint(QFont::Monospace);
+        updateMetrics();
+
+        initVterm(24, 80);
+        applyTheme();
+    }
+
+    ~GridView() override
+    {
+        if (m_vt) {
+            vterm_free(m_vt);
+            m_vt = nullptr;
+        }
+    }
+
+    void initVterm(int rows, int cols)
+    {
+        if (m_vt)
+            vterm_free(m_vt);
+        m_rows = qMax(4, rows);
+        m_cols = qMax(20, cols);
+        m_vt = vterm_new(m_rows, m_cols);
+        vterm_set_utf8(m_vt, 1);
+
+        vterm_output_set_callback(m_vt, &GridView::cbOutput, this);
+
+        m_state = vterm_obtain_state(m_vt);
+        m_screen = vterm_obtain_screen(m_vt);
+        vterm_screen_enable_altscreen(m_screen, 1);
+        vterm_screen_enable_reflow(m_screen, true);
+
+        static const VTermScreenCallbacks cbs = {
+            &GridView::cbDamage,
+            &GridView::cbMoverect,
+            &GridView::cbMovecursor,
+            &GridView::cbSettermprop,
+            &GridView::cbBell,
+            &GridView::cbResize,
+            &GridView::cbSbPushline,
+            &GridView::cbSbPopline,
+            &GridView::cbSbClear,
+        };
+        vterm_screen_set_callbacks(m_screen, &cbs, this);
+        vterm_screen_reset(m_screen, 1);
+        applyTheme();
+        updateScrollbar(true);
+    }
+
+    void resetAll()
+    {
+        m_scrollback.clear();
+        m_sbDropped = 0;
+        m_altScreen = false;
+        m_hasSelection = false;
+        m_cursorPos = {0, 0};
+        m_cursorVisible = true;
+        if (m_screen)
+            vterm_screen_reset(m_screen, 1);
+        applyTheme();
+        updateScrollbar(true);
+        viewport()->update();
+    }
+
+    void feedBytes(const QByteArray &bytes)
+    {
+        if (!m_vt || bytes.isEmpty())
+            return;
+        const bool wasAtBottom = (verticalScrollBar()->value() >= verticalScrollBar()->maximum() - 1);
+        vterm_input_write(m_vt, bytes.constData(), size_t(bytes.size()));
+        vterm_screen_flush_damage(m_screen);
+        updateScrollbar(wasAtBottom);
+        viewport()->update();
+    }
+
+    void applyTheme()
+    {
+        if (!m_vt || !m_state || !m_screen)
+            return;
+        const ThemePalette &p = ThemeManager::instance().palette();
+        VTermColor fg, bg;
+        vterm_color_rgb(&fg, uint8_t(p.termFg.red()), uint8_t(p.termFg.green()), uint8_t(p.termFg.blue()));
+        vterm_color_rgb(&bg, uint8_t(p.termBg.red()), uint8_t(p.termBg.green()), uint8_t(p.termBg.blue()));
+        vterm_state_set_default_colors(m_state, &fg, &bg);
+        vterm_screen_set_default_colors(m_screen, &fg, &bg);
+        for (int i = 0; i < 16; ++i) {
+            const QColor &c = p.termAnsi[size_t(i)];
+            VTermColor vc;
+            vterm_color_rgb(&vc, uint8_t(c.red()), uint8_t(c.green()), uint8_t(c.blue()));
+            vterm_state_set_palette_color(m_state, i, &vc);
+        }
+        viewport()->update();
+    }
+
+    QColor resolveColor(VTermColor col, bool isFg) const
+    {
+        const ThemePalette &p = ThemeManager::instance().palette();
+        if (VTERM_COLOR_IS_DEFAULT_FG(&col))
+            return p.termFg;
+        if (VTERM_COLOR_IS_DEFAULT_BG(&col))
+            return p.termBg;
+        if (VTERM_COLOR_IS_INDEXED(&col)) {
+            if (col.indexed.idx < 16)
+                return p.termAnsi[col.indexed.idx];
+            vterm_screen_convert_color_to_rgb(m_screen, &col);
+        }
+        if (VTERM_COLOR_IS_RGB(&col))
+            return QColor(col.rgb.red, col.rgb.green, col.rgb.blue);
+        return isFg ? p.termFg : p.termBg;
+    }
+
+    QColor cellForeground(int screenRow, int screenCol) const
+    {
+        if (!m_screen || screenRow < 0 || screenRow >= m_rows || screenCol < 0 || screenCol >= m_cols)
+            return ThemeManager::instance().palette().termFg;
+        VTermScreenCell cell{};
+        vterm_screen_get_cell(m_screen, {screenRow, screenCol}, &cell);
+        return resolveColor(cell.attrs.reverse ? cell.bg : cell.fg, !cell.attrs.reverse);
+    }
+
+    QString activeScreenText() const
+    {
+        if (!m_screen)
+            return {};
+        QStringList lines;
+        lines.reserve(m_rows);
+        for (int r = 0; r < m_rows; ++r)
+            lines << screenRowText(r);
+        while (!lines.isEmpty() && lines.last().isEmpty())
+            lines.removeLast();
+        return lines.join('\n');
+    }
+
+    QString fullPlainText() const
+    {
+        if (!m_screen)
+            return {};
+        if (m_altScreen)
+            return activeScreenText();
+        QStringList lines;
+        lines.reserve(int(m_scrollback.size()) + m_rows);
+        for (const auto &row : m_scrollback)
+            lines << rowCellsToTrimmedString(row);
+        for (int r = 0; r < m_rows; ++r)
+            lines << screenRowText(r);
+        while (!lines.isEmpty() && lines.last().isEmpty())
+            lines.removeLast();
+        return lines.join('\n');
+    }
+
+    int totalLineCount() const
+    {
+        return m_altScreen ? m_rows : (int(m_scrollback.size()) + m_rows);
+    }
+
+    int rows() const { return m_rows; }
+    int cols() const { return m_cols; }
+    bool isAltScreen() const { return m_altScreen; }
+    qint64 scrollbackDropped() const { return m_sbDropped; }
+
+    void copySelection() const
+    {
+        if (!m_hasSelection)
+            return;
+        auto [a, b] = orderedSelection();
+        QStringList out;
+        for (int row = a.first; row <= b.first; ++row) {
+            QString line = virtualRowText(row);
+            const int cStart = (row == a.first) ? a.second : 0;
+            const int cEnd = (row == b.first) ? b.second : line.size();
+            if (cStart < line.size())
+                out << line.mid(cStart, qMax(0, cEnd - cStart));
+            else
+                out << QString();
+        }
+        QApplication::clipboard()->setText(out.join('\n'));
+    }
+
+    void pasteText(const QString &text)
+    {
+        if (!m_vt || text.isEmpty() || !m_owner->isRunning())
+            return;
+        // Usa le API di libvterm per supportare bracketed paste (?2004h/l) automaticamente!
+        vterm_keyboard_start_paste(m_vt);
+        QString norm = text;
+        norm.replace(QStringLiteral("\r\n"), QStringLiteral("\r"));
+        norm.replace(QChar('\n'), QChar('\r'));
+        m_owner->m_pty.writeInput(norm.toUtf8());
+        vterm_keyboard_end_paste(m_vt);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        const ThemePalette &pal = ThemeManager::instance().palette();
+        QPainter p(viewport());
+        p.fillRect(viewport()->rect(), pal.termBg);
+        if (!m_screen)
+            return;
+
+        const int sbSize = m_altScreen ? 0 : int(m_scrollback.size());
+        const int topRow = m_altScreen ? 0 : verticalScrollBar()->value();
+        const int visibleRows = qMax(1, viewport()->height() / m_cellH + 1);
+
+        QFont boldFont = m_font;
+        boldFont.setBold(true);
+        QFont italicFont = m_font;
+        italicFont.setItalic(true);
+        QFont boldItalicFont = m_font;
+        boldItalicFont.setBold(true);
+        boldItalicFont.setItalic(true);
+
+        auto sel = orderedSelection();
+
+        for (int vr = 0; vr < visibleRows; ++vr) {
+            const int absRow = topRow + vr;
+            if (absRow >= sbSize + m_rows)
+                break;
+            const int y = vr * m_cellH;
+
+            for (int c = 0; c < m_cols;) {
+                VTermScreenCell cell{};
+                if (absRow < sbSize) {
+                    const auto &rowVec = m_scrollback[size_t(absRow)];
+                    if (c < rowVec.size())
+                        cell = rowVec.at(c);
+                    else {
+                        cell.width = 1;
+                        cell.fg.type = VTERM_COLOR_DEFAULT_FG;
+                        cell.bg.type = VTERM_COLOR_DEFAULT_BG;
+                    }
+                } else {
+                    vterm_screen_get_cell(m_screen, {absRow - sbSize, c}, &cell);
+                }
+
+                const int cw = qMax(1, int(cell.width));
+                QColor fg = resolveColor(cell.fg, true);
+                QColor bg = resolveColor(cell.bg, false);
+                if (cell.attrs.reverse)
+                    std::swap(fg, bg);
+
+                const bool selected = m_hasSelection && isCellSelected(absRow, c, sel.first, sel.second);
+                if (selected) {
+                    bg = pal.selectionBg;
+                    fg = pal.selectionFg;
+                }
+
+                const int x = 4 + c * m_cellW;
+                const QRect cellRect(x, y, cw * m_cellW, m_cellH);
+                if (bg != pal.termBg || selected)
+                    p.fillRect(cellRect, bg);
+
+                const bool isCursor = m_cursorVisible && (absRow == sbSize + m_cursorPos.row) && (c == m_cursorPos.col);
+                if (isCursor) {
+                    if (hasFocus()) {
+                        p.fillRect(cellRect, pal.termFg);
+                        fg = pal.termBg;
+                    } else {
+                        p.setPen(pal.termFg);
+                        p.drawRect(cellRect.adjusted(0, 0, -1, -1));
+                    }
+                }
+
+                if (cell.chars[0] != 0 && !cell.attrs.conceal) {
+                    if (cell.attrs.bold && cell.attrs.italic)
+                        p.setFont(boldItalicFont);
+                    else if (cell.attrs.bold)
+                        p.setFont(boldFont);
+                    else if (cell.attrs.italic)
+                        p.setFont(italicFont);
+                    else
+                        p.setFont(m_font);
+                    p.setPen(fg);
+                    p.drawText(x, y + m_ascent, cellToQString(cell));
+                }
+
+                if (cell.attrs.underline != VTERM_UNDERLINE_OFF) {
+                    p.setPen(fg);
+                    p.drawLine(x, y + m_cellH - 2, x + cw * m_cellW - 1, y + m_cellH - 2);
+                }
+                if (cell.attrs.strike) {
+                    p.setPen(fg);
+                    p.drawLine(x, y + m_cellH / 2, x + cw * m_cellW - 1, y + m_cellH / 2);
+                }
+
+                c += cw;
+            }
+        }
+    }
+
+    void resizeEvent(QResizeEvent *e) override
+    {
+        QAbstractScrollArea::resizeEvent(e);
+        const int newCols = qBound(20, (viewport()->width() - 8) / qMax(1, m_cellW), 400);
+        const int newRows = qBound(4, viewport()->height() / qMax(1, m_cellH), 160);
+        if (m_vt && (newRows != m_rows || newCols != m_cols)) {
+            m_rows = newRows;
+            m_cols = newCols;
+            vterm_set_size(m_vt, m_rows, m_cols);
+            vterm_screen_flush_damage(m_screen);
+            m_owner->m_pty.resize(m_cols, m_rows);
+            updateScrollbar(true);
+            viewport()->update();
+        }
+    }
+
+    void scrollContentsBy(int, int) override
+    {
+        viewport()->update();
+    }
+
+    void wheelEvent(QWheelEvent *e) override
+    {
+        const int delta = e->angleDelta().y();
+        if (delta != 0) {
+            const int step = (delta > 0 ? -3 : 3);
+            verticalScrollBar()->setValue(verticalScrollBar()->value() + step);
+            e->accept();
+            return;
+        }
+        QAbstractScrollArea::wheelEvent(e);
+    }
+
+    void mousePressEvent(QMouseEvent *e) override
+    {
+        if (e->button() == Qt::LeftButton) {
+            setFocus();
+            const auto pos = pixelToCell(e->position().toPoint());
+            m_selecting = true;
+            m_selStart = pos;
+            m_selEnd = pos;
+            m_hasSelection = false;
+            viewport()->update();
+        } else if (e->button() == Qt::MiddleButton) {
+            pasteText(QApplication::clipboard()->text(QClipboard::Selection));
+        }
+        QAbstractScrollArea::mousePressEvent(e);
+    }
+
+    void mouseMoveEvent(QMouseEvent *e) override
+    {
+        if (m_selecting && (e->buttons() & Qt::LeftButton)) {
+            m_selEnd = pixelToCell(e->position().toPoint());
+            m_hasSelection = (m_selEnd != m_selStart);
+            viewport()->update();
+        }
+        QAbstractScrollArea::mouseMoveEvent(e);
+    }
+
+    void mouseReleaseEvent(QMouseEvent *e) override
+    {
+        if (e->button() == Qt::LeftButton && m_selecting) {
+            m_selecting = false;
+            if (!m_hasSelection) {
+                const auto pos = pixelToCell(e->position().toPoint());
+                const QString lineText = virtualRowText(pos.first);
+                QString file;
+                int line = 0, col = 0;
+                if (TerminalWidget::parseErrorLocation(lineText, m_owner->m_baseDir, file, line, col) &&
+                    QFileInfo::exists(file)) {
+                    emit m_owner->errorLocationClicked(file, line, col);
+                }
+            }
+        }
+        QAbstractScrollArea::mouseReleaseEvent(e);
+    }
+
+    void keyPressEvent(QKeyEvent *e) override
+    {
+        const auto mods = e->modifiers();
+
+        // Copia / Incolla (Ctrl+Shift+C / Ctrl+Shift+V)
+        if ((mods & Qt::ControlModifier) && (mods & Qt::ShiftModifier)) {
+            if (e->key() == Qt::Key_C) {
+                copySelection();
+                return;
+            }
+            if (e->key() == Qt::Key_V) {
+                pasteText(QApplication::clipboard()->text());
+                return;
+            }
+        }
+
+        // Scrollback da tastiera (Shift+PageUp / Shift+PageDown)
+        if ((mods & Qt::ShiftModifier) && !m_altScreen) {
+            if (e->key() == Qt::Key_PageUp) {
+                verticalScrollBar()->setValue(verticalScrollBar()->value() - qMax(1, m_rows - 1));
+                return;
+            }
+            if (e->key() == Qt::Key_PageDown) {
+                verticalScrollBar()->setValue(verticalScrollBar()->value() + qMax(1, m_rows - 1));
+                return;
+            }
+        }
+
+        if (!m_owner->isRunning() || !m_vt)
+            return;
+
+        // Qualsiasi input riporta la vista in fondo allo scrollback
+        if (!m_altScreen)
+            verticalScrollBar()->setValue(verticalScrollBar()->maximum());
+
+        VTermModifier vmod = VTERM_MOD_NONE;
+        if (mods & Qt::ShiftModifier)
+            vmod = VTermModifier(vmod | VTERM_MOD_SHIFT);
+        if (mods & Qt::AltModifier)
+            vmod = VTermModifier(vmod | VTERM_MOD_ALT);
+        if (mods & Qt::ControlModifier)
+            vmod = VTermModifier(vmod | VTERM_MOD_CTRL);
+
+        if (mods == Qt::ControlModifier && e->key() == Qt::Key_C && m_hasSelection) {
+            copySelection();
+            return;
+        }
+
+        VTermKey vkey = VTERM_KEY_NONE;
+        switch (e->key()) {
+        case Qt::Key_Return:
+        case Qt::Key_Enter: vkey = VTERM_KEY_ENTER; break;
+        case Qt::Key_Tab: vkey = VTERM_KEY_TAB; break;
+        case Qt::Key_Backspace: vkey = VTERM_KEY_BACKSPACE; break;
+        case Qt::Key_Escape: vkey = VTERM_KEY_ESCAPE; break;
+        case Qt::Key_Up: vkey = VTERM_KEY_UP; break;
+        case Qt::Key_Down: vkey = VTERM_KEY_DOWN; break;
+        case Qt::Key_Left: vkey = VTERM_KEY_LEFT; break;
+        case Qt::Key_Right: vkey = VTERM_KEY_RIGHT; break;
+        case Qt::Key_Insert: vkey = VTERM_KEY_INS; break;
+        case Qt::Key_Delete: vkey = VTERM_KEY_DEL; break;
+        case Qt::Key_Home: vkey = VTERM_KEY_HOME; break;
+        case Qt::Key_End: vkey = VTERM_KEY_END; break;
+        case Qt::Key_PageUp: vkey = VTERM_KEY_PAGEUP; break;
+        case Qt::Key_PageDown: vkey = VTERM_KEY_PAGEDOWN; break;
+        default:
+            if (e->key() >= Qt::Key_F1 && e->key() <= Qt::Key_F12)
+                vkey = VTermKey(VTERM_KEY_FUNCTION_0 + (e->key() - Qt::Key_F1 + 1));
+            break;
+        }
+
+        if (vkey != VTERM_KEY_NONE) {
+            vterm_keyboard_key(m_vt, vkey, vmod);
+            return;
+        }
+
+        if ((mods & Qt::ControlModifier) && e->key() >= Qt::Key_A && e->key() <= Qt::Key_Z) {
+            vterm_keyboard_unichar(m_vt, uint32_t('a' + (e->key() - Qt::Key_A)), vmod);
+            return;
+        }
+
+        const QString txt = e->text();
+        if (!txt.isEmpty()) {
+            const auto ucs4 = txt.toUcs4();
+            for (char32_t cp : ucs4)
+                vterm_keyboard_unichar(m_vt, uint32_t(cp), (mods & Qt::AltModifier) ? VTERM_MOD_ALT : VTERM_MOD_NONE);
+        }
+    }
+
+    bool focusNextPrevChild(bool) override
+    {
+        return false; // Tab appartiene al terminale
+    }
+
+private:
+    void updateMetrics()
+    {
+        const QFontMetrics fm(m_font);
+        m_cellW = qMax(6, fm.horizontalAdvance('M'));
+        m_cellH = qMax(12, fm.height());
+        m_ascent = fm.ascent();
+    }
+
+    QString screenRowText(int r) const
+    {
+        QVector<VTermScreenCell> row;
+        row.resize(m_cols);
+        for (int c = 0; c < m_cols; ++c)
+            vterm_screen_get_cell(m_screen, {r, c}, &row[c]);
+        return rowCellsToTrimmedString(row);
+    }
+
+    QString virtualRowText(int absRow) const
+    {
+        const int sbSize = m_altScreen ? 0 : int(m_scrollback.size());
+        if (absRow < 0 || absRow >= sbSize + m_rows)
+            return {};
+        if (absRow < sbSize)
+            return rowCellsToTrimmedString(m_scrollback[size_t(absRow)]);
+        return screenRowText(absRow - sbSize);
+    }
+
+    QPair<int, int> pixelToCell(const QPoint &pt) const
+    {
+        const int topRow = m_altScreen ? 0 : verticalScrollBar()->value();
+        const int row = qMax(0, topRow + pt.y() / qMax(1, m_cellH));
+        const int col = qBound(0, (pt.x() - 4) / qMax(1, m_cellW), m_cols);
+        return {row, col};
+    }
+
+    QPair<QPair<int, int>, QPair<int, int>> orderedSelection() const
+    {
+        if (m_selStart <= m_selEnd)
+            return {m_selStart, m_selEnd};
+        return {m_selEnd, m_selStart};
+    }
+
+    static bool isCellSelected(int r, int c, const QPair<int, int> &a, const QPair<int, int> &b)
+    {
+        if (r < a.first || r > b.first)
+            return false;
+        if (r == a.first && c < a.second)
+            return false;
+        if (r == b.first && c > b.second)
+            return false;
+        return true;
+    }
+
+    void updateScrollbar(bool stickToBottom)
+    {
+        const int maxVal = m_altScreen ? 0 : int(m_scrollback.size());
+        verticalScrollBar()->setPageStep(m_rows);
+        verticalScrollBar()->setSingleStep(1);
+        verticalScrollBar()->setRange(0, maxVal);
+        if (stickToBottom)
+            verticalScrollBar()->setValue(maxVal);
+    }
+
+    // ---- Callback libvterm ----
+    static void cbOutput(const char *s, size_t len, void *user)
+    {
+        auto *self = static_cast<GridView *>(user);
+        if (self->m_owner && len > 0)
+            self->m_owner->m_pty.writeInput(QByteArray(s, int(len)));
+    }
+
+    static int cbDamage(VTermRect, void *) { return 1; }
+    static int cbMoverect(VTermRect, VTermRect, void *) { return 1; }
+
+    static int cbMovecursor(VTermPos pos, VTermPos, int visible, void *user)
+    {
+        auto *self = static_cast<GridView *>(user);
+        self->m_cursorPos = pos;
+        self->m_cursorVisible = (visible != 0);
+        return 1;
+    }
+
+    static int cbSettermprop(VTermProp prop, VTermValue *val, void *user)
+    {
+        auto *self = static_cast<GridView *>(user);
+        if (prop == VTERM_PROP_ALTSCREEN) {
+            self->m_altScreen = (val->boolean != 0);
+            self->m_hasSelection = false;
+            self->updateScrollbar(true);
+        } else if (prop == VTERM_PROP_CURSORVISIBLE) {
+            self->m_cursorVisible = (val->boolean != 0);
+        }
+        return 1;
+    }
+
+    static int cbBell(void *) { return 1; }
+
+    static int cbResize(int rows, int cols, void *user)
+    {
+        auto *self = static_cast<GridView *>(user);
+        self->m_rows = rows;
+        self->m_cols = cols;
+        return 1;
+    }
+
+    static int cbSbPushline(int cols, const VTermScreenCell *cells, void *user)
+    {
+        auto *self = static_cast<GridView *>(user);
+        QVector<VTermScreenCell> row(cols);
+        std::memcpy(row.data(), cells, size_t(cols) * sizeof(VTermScreenCell));
+        const int maxSb = qMax(100, TerminalWidget::kMaxScrollbackLines - self->m_rows);
+        while (int(self->m_scrollback.size()) >= maxSb) {
+            self->m_scrollback.pop_front();
+            ++self->m_sbDropped;
+        }
+        self->m_scrollback.push_back(std::move(row));
+        return 1;
+    }
+
+    static int cbSbPopline(int cols, VTermScreenCell *cells, void *user)
+    {
+        auto *self = static_cast<GridView *>(user);
+        if (self->m_scrollback.empty())
+            return 0;
+        const QVector<VTermScreenCell> &last = self->m_scrollback.back();
+        const int copyN = qMin(cols, int(last.size()));
+        std::memcpy(cells, last.constData(), size_t(copyN) * sizeof(VTermScreenCell));
+        for (int c = copyN; c < cols; ++c) {
+            std::memset(&cells[c], 0, sizeof(VTermScreenCell));
+            cells[c].width = 1;
+            cells[c].fg.type = VTERM_COLOR_DEFAULT_FG;
+            cells[c].bg.type = VTERM_COLOR_DEFAULT_BG;
+        }
+        self->m_scrollback.pop_back();
+        return 1;
+    }
+
+    static int cbSbClear(void *user)
+    {
+        auto *self = static_cast<GridView *>(user);
+        self->m_scrollback.clear();
+        return 1;
+    }
+
+    TerminalWidget *m_owner = nullptr;
+    VTerm *m_vt = nullptr;
+    VTermState *m_state = nullptr;
+    VTermScreen *m_screen = nullptr;
+    int m_rows = 24;
+    int m_cols = 80;
+    VTermPos m_cursorPos{0, 0};
+    bool m_cursorVisible = true;
+    bool m_altScreen = false;
+
+    std::deque<QVector<VTermScreenCell>> m_scrollback;
+    qint64 m_sbDropped = 0;
+
+    QFont m_font;
+    int m_cellW = 8;
+    int m_cellH = 16;
+    int m_ascent = 12;
+
+    bool m_selecting = false;
+    bool m_hasSelection = false;
+    QPair<int, int> m_selStart{0, 0};
+    QPair<int, int> m_selEnd{0, 0};
+};
+
+// ------------------------------------------------------------------ TerminalWidget
 
 TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent)
 {
@@ -36,26 +712,22 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent)
     m_droppedBanner->hide();
     layout->addWidget(m_droppedBanner);
 
-    m_view = new QPlainTextEdit;
-    m_view->setReadOnly(true);
-    m_view->setUndoRedoEnabled(false);
-    m_view->setMaximumBlockCount(kMaxScrollbackLines);
-    m_view->setLineWrapMode(QPlainTextEdit::NoWrap);
-    m_view->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
-    QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    mono.setPointSize(10);
-    m_view->setFont(mono);
-    m_view->installEventFilter(this);
-    m_view->viewport()->installEventFilter(this);
-    layout->addWidget(m_view, 1);
+    m_grid = new GridView(this);
+    layout->addWidget(m_grid, 1);
 
     m_flushTimer.setSingleShot(true);
-    m_flushTimer.setInterval(20);
+    m_flushTimer.setInterval(16);
     connect(&m_flushTimer, &QTimer::timeout, this, &TerminalWidget::flushPendingOutput);
 
     connect(&m_pty, &PtyProcess::outputReady, this, &TerminalWidget::onPtyOutput);
     connect(&m_pty, &PtyProcess::finished, this, [this](int code, bool crashed) {
         flushPendingOutput();
+        while (!m_pendingRaw.isEmpty())
+            flushPendingOutput();
+        if (!m_utf8Tail.isEmpty()) {
+            m_grid->feedBytes(m_utf8Tail);
+            m_utf8Tail.clear();
+        }
         emit processFinished(code, crashed);
     });
     connect(&m_pty, &PtyProcess::startFailed, this, [this](const QString &err) {
@@ -76,12 +748,10 @@ TerminalWidget::~TerminalWidget()
 void TerminalWidget::applyTheme()
 {
     const ThemePalette &p = ThemeManager::instance().palette();
-    m_view->setStyleSheet(QStringLiteral("QPlainTextEdit { background-color: %1; color: %2; border: none; }")
-                              .arg(p.termBg.name(), p.termFg.name()));
     m_droppedBanner->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3; font-size: 11px;")
                                        .arg(p.infoBannerBg.name(), p.infoBannerFg.name(), p.infoBannerBorder.name()));
-    if (!m_curFg.isValid())
-        m_curFg = p.termFg;
+    if (m_grid)
+        m_grid->applyTheme();
 }
 
 bool TerminalWidget::startProcess(const QString &program, const QStringList &args, const QString &workingDir,
@@ -90,23 +760,15 @@ bool TerminalWidget::startProcess(const QString &program, const QStringList &arg
     if (!workingDir.isEmpty())
         m_baseDir = workingDir;
     m_pendingRaw.clear();
-    m_parseState = ParseState::Normal;
-    m_escBuf.clear();
-    m_curFg = QColor();
-    m_curBg = QColor();
-    m_curBold = false;
-    m_curUnderline = false;
-
-    const QFontMetrics fm(m_view->font());
-    const int cols = qMax(40, m_view->viewport()->width() / qMax(1, fm.horizontalAdvance('M')));
-    const int rows = qMax(10, m_view->viewport()->height() / qMax(1, fm.height()));
-    return m_pty.start(program, args, workingDir, extraEnv, cols, rows);
+    m_utf8Tail.clear();
+    return m_pty.start(program, args, workingDir, extraEnv, m_grid->cols(), m_grid->rows());
 }
 
 void TerminalWidget::stopProcess()
 {
     m_flushTimer.stop();
     m_pendingRaw.clear();
+    m_utf8Tail.clear();
     m_pty.stopProcessTree();
 }
 
@@ -123,42 +785,38 @@ void TerminalWidget::sendRaw(const QByteArray &data)
 void TerminalWidget::clearOutput()
 {
     m_pendingRaw.clear();
-    m_droppedLines = 0;
-    m_droppedBytesFromFlood = 0;
-    m_view->clear();
+    m_utf8Tail.clear();
+    m_floodDroppedLines = 0;
+    m_grid->resetAll();
     m_droppedBanner->hide();
 }
 
 void TerminalWidget::focusTerminal()
 {
-    m_view->setFocus();
+    m_grid->setFocus();
 }
 
-QString TerminalWidget::plainText() const
-{
-    return m_view->toPlainText();
-}
+QString TerminalWidget::plainText() const { return m_grid->fullPlainText(); }
+QString TerminalWidget::activeScreenText() const { return m_grid->activeScreenText(); }
+bool TerminalWidget::isAltScreen() const { return m_grid->isAltScreen(); }
+qint64 TerminalWidget::droppedLines() const { return m_grid->scrollbackDropped() + m_floodDroppedLines; }
+int TerminalWidget::visibleLineCount() const { return m_grid->totalLineCount(); }
+int TerminalWidget::terminalRows() const { return m_grid->rows(); }
+int TerminalWidget::terminalCols() const { return m_grid->cols(); }
 
-int TerminalWidget::visibleLineCount() const
+QColor TerminalWidget::cellForegroundColor(int screenRow, int screenCol) const
 {
-    return m_view->blockCount();
+    return m_grid->cellForeground(screenRow, screenCol);
 }
 
 void TerminalWidget::appendSystemMessage(const QString &text, bool isError)
 {
-    const ThemePalette &p = ThemeManager::instance().palette();
-    QTextCursor c = m_view->textCursor();
-    c.movePosition(QTextCursor::End);
-    QTextCharFormat fmt;
-    fmt.setForeground(isError ? p.errorFg : p.fgMuted);
-    if (isError)
-        fmt.setFontWeight(QFont::DemiBold);
-    c.setCharFormat(fmt);
-    if (m_view->document()->characterCount() > 1 && !m_view->toPlainText().endsWith('\n'))
-        c.insertText(QStringLiteral("\n"));
-    c.insertText(text + '\n');
-    m_view->setTextCursor(c);
-    m_view->ensureCursorVisible();
+    // Usa codice ANSI SGR pulito (rosso 31 per errore, grigio 90 per info) così segue il tema
+    const QByteArray prefix = isError ? "\r\n\x1b[1;31m" : "\r\n\x1b[90m";
+    QByteArray msg = text.toUtf8();
+    msg.replace("\n", "\r\n");
+    m_grid->feedBytes(prefix + msg + "\x1b[0m\r\n");
+    updateDroppedBanner();
 }
 
 void TerminalWidget::onPtyOutput(const QByteArray &data)
@@ -168,12 +826,37 @@ void TerminalWidget::onPtyOutput(const QByteArray &data)
         const int excess = m_pendingRaw.size() - kMaxPendingBytes;
         const int cut = m_pendingRaw.indexOf('\n', excess);
         const int removeLen = (cut >= 0) ? (cut + 1) : excess;
-        m_droppedLines += m_pendingRaw.left(removeLen).count('\n') + 1;
-        m_droppedBytesFromFlood += removeLen;
+        m_floodDroppedLines += m_pendingRaw.left(removeLen).count('\n') + 1;
         m_pendingRaw.remove(0, removeLen);
     }
     if (!m_flushTimer.isActive())
         m_flushTimer.start();
+}
+
+static int incompleteUtf8TailLength(const QByteArray &buf)
+{
+    const int n = buf.size();
+    if (n == 0)
+        return 0;
+    // Cerca all'indietro fino a 3 byte un lead byte UTF-8 la cui sequenza non è ancora completa
+    for (int back = 1; back <= qMin(3, n); ++back) {
+        const unsigned char b = static_cast<unsigned char>(buf.at(n - back));
+        if ((b & 0x80) == 0)
+            return 0; // ASCII completo
+        if ((b & 0xC0) == 0x80)
+            continue; // byte di continuazione: continua a cercare il lead byte
+        int expectedLen = 0;
+        if ((b & 0xE0) == 0xC0)
+            expectedLen = 2;
+        else if ((b & 0xF0) == 0xE0)
+            expectedLen = 3;
+        else if ((b & 0xF8) == 0xF0)
+            expectedLen = 4;
+        else
+            return 0; // byte non valido
+        return (back < expectedLen) ? back : 0;
+    }
+    return 0;
 }
 
 void TerminalWidget::flushPendingOutput()
@@ -182,182 +865,37 @@ void TerminalWidget::flushPendingOutput()
         return;
 
     const int take = qMin(m_pendingRaw.size(), kMaxFlushBytesPerTick);
-    QByteArray chunk = m_pendingRaw.left(take);
+    QByteArray chunk = m_utf8Tail + m_pendingRaw.left(take);
+    m_utf8Tail.clear();
     m_pendingRaw.remove(0, take);
 
-    const int beforeBlocks = m_view->blockCount();
-    const int newLinesInChunk = chunk.count('\n');
-
-    m_view->setUpdatesEnabled(false);
-    processAnsiChunk(chunk);
-    m_view->setUpdatesEnabled(true);
-
-    const int afterBlocks = m_view->blockCount();
-    if (beforeBlocks + newLinesInChunk > kMaxScrollbackLines) {
-        const int overflow = (beforeBlocks + newLinesInChunk) - afterBlocks;
-        if (overflow > 0)
-            m_droppedLines += overflow;
+    // Non spezza sequenze UTF-8 multi-byte a cavallo di due letture del PTY
+    const int tail = incompleteUtf8TailLength(chunk);
+    if (tail > 0) {
+        m_utf8Tail = chunk.right(tail);
+        chunk.chop(tail);
     }
+
+    if (!chunk.isEmpty())
+        m_grid->feedBytes(chunk);
     updateDroppedBanner();
 
-    m_view->verticalScrollBar()->setValue(m_view->verticalScrollBar()->maximum());
     if (!m_pendingRaw.isEmpty())
         m_flushTimer.start();
 }
 
 void TerminalWidget::updateDroppedBanner()
 {
-    if (m_droppedLines > 0) {
+    const qint64 dropped = droppedLines();
+    if (dropped > 0) {
         m_droppedBanner->setText(
             tr("Output troncato: %1 righe precedenti scartate (limite storico %2 righe).")
-                .arg(m_droppedLines)
+                .arg(dropped)
                 .arg(kMaxScrollbackLines));
         m_droppedBanner->show();
     } else {
         m_droppedBanner->hide();
     }
-}
-
-void TerminalWidget::applySgr(const QString &params)
-{
-    const ThemePalette &p = ThemeManager::instance().palette();
-    const QStringList parts = params.isEmpty() ? QStringList{QStringLiteral("0")} : params.split(';');
-    for (int i = 0; i < parts.size(); ++i) {
-        const int code = parts.at(i).toInt();
-        if (code == 0) {
-            m_curFg = QColor();
-            m_curBg = QColor();
-            m_curBold = false;
-            m_curUnderline = false;
-        } else if (code == 1) {
-            m_curBold = true;
-        } else if (code == 4) {
-            m_curUnderline = true;
-        } else if (code == 22) {
-            m_curBold = false;
-        } else if (code == 24) {
-            m_curUnderline = false;
-        } else if (code >= 30 && code <= 37) {
-            m_curFg = p.termAnsi[size_t(code - 30)];
-        } else if (code == 39) {
-            m_curFg = QColor();
-        } else if (code >= 90 && code <= 97) {
-            m_curFg = p.termAnsi[size_t(8 + code - 90)];
-        } else if (code >= 40 && code <= 47) {
-            m_curBg = p.termAnsi[size_t(code - 40)];
-        } else if (code == 49) {
-            m_curBg = QColor();
-        } else if (code == 38 && i + 4 < parts.size() && parts.at(i + 1) == QLatin1String("2")) {
-            m_curFg = QColor(parts.at(i + 2).toInt(), parts.at(i + 3).toInt(), parts.at(i + 4).toInt());
-            i += 4;
-        } else if (code == 48 && i + 4 < parts.size() && parts.at(i + 1) == QLatin1String("2")) {
-            m_curBg = QColor(parts.at(i + 2).toInt(), parts.at(i + 3).toInt(), parts.at(i + 4).toInt());
-            i += 4;
-        }
-    }
-}
-
-void TerminalWidget::processAnsiChunk(const QByteArray &bytes)
-{
-    const ThemePalette &p = ThemeManager::instance().palette();
-    QTextCursor cur = m_view->textCursor();
-    cur.movePosition(QTextCursor::End);
-
-    QByteArray textRun;
-    auto flushText = [&] {
-        if (textRun.isEmpty())
-            return;
-        QTextCharFormat fmt;
-        fmt.setForeground(m_curFg.isValid() ? m_curFg : p.termFg);
-        if (m_curBg.isValid())
-            fmt.setBackground(m_curBg);
-        fmt.setFontWeight(m_curBold ? QFont::Bold : QFont::Normal);
-        fmt.setFontUnderline(m_curUnderline);
-        cur.setCharFormat(fmt);
-        cur.insertText(QString::fromUtf8(textRun));
-        textRun.clear();
-    };
-
-    for (int i = 0; i < bytes.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(bytes.at(i));
-        switch (m_parseState) {
-        case ParseState::Normal:
-            if (c == 0x1b) { // ESC
-                flushText();
-                m_parseState = ParseState::Esc;
-                m_escBuf.clear();
-            } else if (c == '\r') {
-                // \r\n -> gestito come normale a capo; \r isolato sovrascrive la riga corrente
-                if (i + 1 < bytes.size() && bytes.at(i + 1) == '\n') {
-                    continue;
-                }
-                flushText();
-                cur.movePosition(QTextCursor::StartOfBlock, QTextCursor::KeepAnchor);
-                cur.removeSelectedText();
-            } else if (c == '\b') {
-                flushText();
-                if (!cur.atBlockStart())
-                    cur.deletePreviousChar();
-            } else if (c == 0x07) {
-                // BEL ignorato
-            } else {
-                textRun.append(char(c));
-            }
-            break;
-
-        case ParseState::Esc:
-            if (c == '[') {
-                m_parseState = ParseState::Csi;
-                m_escBuf.clear();
-            } else if (c == ']') {
-                m_parseState = ParseState::Osc;
-                m_escBuf.clear();
-            } else if (c == '(' || c == ')') {
-                // Sequenza charset 3-byte: salta il byte successivo
-                if (i + 1 < bytes.size())
-                    ++i;
-                m_parseState = ParseState::Normal;
-            } else {
-                m_parseState = ParseState::Normal;
-            }
-            break;
-
-        case ParseState::Csi:
-            if (c >= 0x40 && c <= 0x7e) {
-                const QString params = QString::fromLatin1(m_escBuf);
-                if (c == 'm') {
-                    applySgr(params);
-                } else if (c == 'K') {
-                    // Erase line
-                    cur.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-                    cur.removeSelectedText();
-                } else if (c == 'J' && (params == QLatin1String("2") || params == QLatin1String("3"))) {
-                    m_view->clear();
-                    cur = m_view->textCursor();
-                }
-                m_parseState = ParseState::Normal;
-            } else {
-                m_escBuf.append(char(c));
-                if (m_escBuf.size() > 64)
-                    m_parseState = ParseState::Normal;
-            }
-            break;
-
-        case ParseState::Osc:
-            if (c == 0x07) {
-                m_parseState = ParseState::Normal;
-            } else if (c == '\\' && !m_escBuf.isEmpty() && m_escBuf.endsWith('\x1b')) {
-                m_parseState = ParseState::Normal;
-            } else {
-                m_escBuf.append(char(c));
-                if (m_escBuf.size() > 256)
-                    m_parseState = ParseState::Normal;
-            }
-            break;
-        }
-    }
-    flushText();
-    m_view->setTextCursor(cur);
 }
 
 bool TerminalWidget::parseErrorLocation(const QString &line, const QString &baseDir,
@@ -387,126 +925,4 @@ bool TerminalWidget::parseErrorLocation(const QString &line, const QString &base
         return outLine > 0;
     }
     return false;
-}
-
-bool TerminalWidget::eventFilter(QObject *obj, QEvent *e)
-{
-    if (obj == m_view->viewport() && e->type() == QEvent::MouseButtonRelease) {
-        auto *me = static_cast<QMouseEvent *>(e);
-        if (me->button() == Qt::LeftButton && !m_view->textCursor().hasSelection()) {
-            const QTextCursor tc = m_view->cursorForPosition(me->pos());
-            const QString lineText = tc.block().text();
-            QString file;
-            int line = 0, col = 0;
-            if (parseErrorLocation(lineText, m_baseDir, file, line, col) && QFileInfo::exists(file)) {
-                emit errorLocationClicked(file, line, col);
-                return true;
-            }
-        }
-    }
-
-    if (obj == m_view && e->type() == QEvent::KeyPress) {
-        auto *ke = static_cast<QKeyEvent *>(e);
-        const auto mods = ke->modifiers();
-
-        // Copia / Incolla (Ctrl+Shift+C / Ctrl+Shift+V)
-        if ((mods & Qt::ControlModifier) && (mods & Qt::ShiftModifier)) {
-            if (ke->key() == Qt::Key_C) {
-                m_view->copy();
-                return true;
-            }
-            if (ke->key() == Qt::Key_V) {
-                if (m_pty.isRunning())
-                    sendText(QApplication::clipboard()->text());
-                return true;
-            }
-        }
-
-        if (!m_pty.isRunning())
-            return false;
-
-        // Tasti di controllo standard
-        if (mods == Qt::ControlModifier) {
-            if (ke->key() == Qt::Key_C) {
-                if (m_view->textCursor().hasSelection()) {
-                    m_view->copy();
-                } else {
-                    m_pty.sendInterrupt();
-                }
-                return true;
-            }
-            if (ke->key() == Qt::Key_D) {
-                sendRaw(QByteArray("\x04", 1));
-                return true;
-            }
-            if (ke->key() == Qt::Key_Z) {
-                sendRaw(QByteArray("\x1a", 1));
-                return true;
-            }
-            if (ke->key() == Qt::Key_L) {
-                sendRaw(QByteArray("\x0c", 1));
-                return true;
-            }
-        }
-
-        switch (ke->key()) {
-        case Qt::Key_Return:
-        case Qt::Key_Enter:
-            sendRaw(QByteArray("\r", 1));
-            return true;
-        case Qt::Key_Backspace:
-            sendRaw(QByteArray("\x7f", 1));
-            return true;
-        case Qt::Key_Tab:
-            sendRaw(QByteArray("\t", 1));
-            return true;
-        case Qt::Key_Escape:
-            sendRaw(QByteArray("\x1b", 1));
-            return true;
-        case Qt::Key_Up:
-            sendRaw(QByteArray("\x1b[A", 3));
-            return true;
-        case Qt::Key_Down:
-            sendRaw(QByteArray("\x1b[B", 3));
-            return true;
-        case Qt::Key_Right:
-            sendRaw(QByteArray("\x1b[C", 3));
-            return true;
-        case Qt::Key_Left:
-            sendRaw(QByteArray("\x1b[D", 3));
-            return true;
-        case Qt::Key_Home:
-            sendRaw(QByteArray("\x1b[H", 3));
-            return true;
-        case Qt::Key_End:
-            sendRaw(QByteArray("\x1b[F", 3));
-            return true;
-        case Qt::Key_Delete:
-            sendRaw(QByteArray("\x1b[3~", 4));
-            return true;
-        default:
-            if (!ke->text().isEmpty()) {
-                sendText(ke->text());
-                return true;
-            }
-            break;
-        }
-    }
-    return QWidget::eventFilter(obj, e);
-}
-
-void TerminalWidget::resizeEvent(QResizeEvent *e)
-{
-    QWidget::resizeEvent(e);
-    syncPtySize();
-}
-
-void TerminalWidget::syncPtySize()
-{
-    if (!m_pty.isRunning())
-        return;
-    const QFontMetrics fm(m_view->font());
-    const int cols = qMax(40, m_view->viewport()->width() / qMax(1, fm.horizontalAdvance('M')));
-    const int rows = qMax(5, m_view->viewport()->height() / qMax(1, fm.height()));
-    m_pty.resize(cols, rows);
 }

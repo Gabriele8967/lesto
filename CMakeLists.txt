@@ -24,6 +24,12 @@ if(NOT QSCINTILLA_INCLUDE_DIR OR NOT QSCINTILLA_LIBRARY)
   message(FATAL_ERROR "QScintilla per Qt 6 non trovato (pacchetto libqscintilla2-qt6-dev)")
 endif()
 
+find_path(LIBVTERM_INCLUDE_DIR vterm.h HINTS /usr/include)
+find_library(LIBVTERM_LIBRARY NAMES vterm)
+if(NOT LIBVTERM_INCLUDE_DIR OR NOT LIBVTERM_LIBRARY)
+  message(FATAL_ERROR "libvterm non trovato (pacchetto libvterm-dev)")
+endif()
+
 add_library(lesto_core STATIC
   src/BottomPanel.cpp
   src/CodeLexer.cpp
@@ -53,9 +59,9 @@ add_library(lesto_core STATIC
   src/ThemeManager.cpp
   src/TimingLog.cpp
 )
-target_include_directories(lesto_core PUBLIC src ${QSCINTILLA_INCLUDE_DIR})
+target_include_directories(lesto_core PUBLIC src ${QSCINTILLA_INCLUDE_DIR} ${LIBVTERM_INCLUDE_DIR})
 target_link_libraries(lesto_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Pdf ${QSCINTILLA_LIBRARY})
+  Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Pdf ${QSCINTILLA_LIBRARY} ${LIBVTERM_LIBRARY})
 target_compile_options(lesto_core PRIVATE -Wall -Wextra)
 
 add_executable(lesto src/main.cpp)
