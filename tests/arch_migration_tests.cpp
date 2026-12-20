@@ -24,8 +24,10 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QLabel>
 #include <QProcess>
 #include <QSettings>
+#include <QStatusBar>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTemporaryDir>
@@ -513,7 +515,7 @@ private slots:
                  "core.fsmonitor eseguito da git in un progetto NON attendibile!");
     }
 
-    // #5: Aprire l'esempio LaTeX non deve concedere fiducia (né in memoria né in QSettings) al progetto non attendibile!
+    // #5: Aprire l'esempio LaTeX non deve concedere fiducia (né in memoria né in QSettings v2/legacy, né al riavvio)!
     void sec5_sampleLatexDoesNotTrustCurrentProject()
     {
         QTemporaryDir proj;
@@ -524,28 +526,40 @@ private slots:
         win.show();
         QVERIFY(QTest::qWaitForWindowExposed(&win));
         win.openFolder(proj.path(), false);
-        QTest::qWait(150);
+        QVERIFY(!win.isProjectTrusted());
+        QCOMPARE(win.projectContext()->trustState(), TrustState::Untrusted);
 
         // Apre l'esempio LaTeX incorporato mentre il progetto corrente NON è attendibile
         win.openSampleLatexDocument();
-        QTest::qWait(250);
+        QVERIFY(spinUntil([&] { return win.activeTab() && win.activeTab()->isBuiltinSample && win.fileLoaded(); }, 4000));
 
-        QSettings s;
-        const QString legacyKey = "trusted/" + QString::fromUtf8(QDir(proj.path()).absolutePath().toUtf8().toBase64());
-        const QString canonKey = "trusted/" + QString::fromUtf8(QFileInfo(proj.path()).canonicalFilePath().toUtf8().toBase64());
-        QVERIFY2(!s.value(legacyKey, false).toBool() && !s.value(canonKey, false).toBool(),
-                 "openSampleLatexDocument() ha marcato come attendibile il progetto corrente in QSettings!");
+        QVERIFY2(!win.isProjectTrusted(), "openSampleLatexDocument() ha reso trusted il progetto in memoria!");
+        QCOMPARE(win.projectContext()->trustState(), TrustState::Untrusted);
+        QVERIFY2(!ProjectContext::isDirPersistedTrusted(proj.path()),
+                 "openSampleLatexDocument() ha marcato come attendibile il progetto in QSettings (v2/legacy)!");
+
+        // Riaprendo la cartella in una nuova finestra deve restare non attendibile!
+        MainWindow win2;
+        win2.openFolder(proj.path(), false);
+        QVERIFY2(!win2.isProjectTrusted(), "Alla riapertura il progetto risultava attendibile dopo openSampleLatexDocument!");
     }
 
     // #6: F5 su una prova Python senza nome mentre è aperta una cartella NON attendibile
-    // NON deve eseguire .venv/bin/python della cartella non attendibile!
+    // NON deve eseguire né .venv/bin/python né comandi personalizzati della cartella, E deve produrre l'output reale!
     void sec6_scratchPythonIgnoresUntrustedProjectVenv()
     {
         QTemporaryDir proj;
-        const QString marker = proj.path() + "/VENV_PWNED";
+        const QString markerVenv = proj.path() + "/VENV_PWNED";
+        const QString markerCmd = proj.path() + "/CMD_PWNED";
         const QString fakePy = proj.path() + "/.venv/bin/python";
-        writeBytes(fakePy, QByteArray("#!/bin/sh\ntouch \"" + marker.toUtf8() + "\"\necho FAKE_VENV\n"));
+        writeBytes(fakePy, QByteArray("#!/bin/sh\ntouch \"" + markerVenv.toUtf8() + "\"\necho FAKE_VENV\n"));
         QCOMPARE(::chmod(fakePy.toLocal8Bit().constData(), 0755), 0);
+
+        // Salva anche un comando personalizzato pericoloso per Python associato alla cartella!
+        const QString canonProj = ProjectContext::canonicalizeDir(proj.path());
+        QSettings s;
+        const QString cmdKey = QStringLiteral("runCmd/%1/python").arg(QString::fromUtf8(canonProj.toUtf8().toBase64()));
+        s.setValue(cmdKey, QStringLiteral("sh -c \"touch %1\"").arg(markerCmd));
 
         MainWindow win;
         win.resize(1000, 700);
@@ -553,9 +567,9 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(&win));
         win.openFolder(proj.path(), false);
         win.newUntitledTab(QStringLiteral("python"));
-        win.editor()->setText("print('ok_sistema')\n");
+        win.editor()->setText("print('OK_SISTEMA_6')\n");
 
-        // Simula F5 sul foglio senza nome Python
+        // Simula F5 reale sul foglio senza nome Python
         win.runController()->stop();
         QAction *runAct = nullptr;
         for (QAction *a : win.findChildren<QAction *>()) {
@@ -566,11 +580,20 @@ private slots:
         }
         QVERIFY(runAct != nullptr);
         runAct->trigger();
-        QTest::qWait(800);
-        win.stopExecution();
 
-        QVERIFY2(!QFileInfo::exists(marker),
+        // Verifica POSITIVA: l'output reale di Python di sistema DEVE comparire nel terminale di esecuzione!
+        QVERIFY2(spinUntil([&] {
+                     return win.bottomPanel()->runTerminal()->plainText().contains(QLatin1String("OK_SISTEMA_6"));
+                 }, 6000),
+                 qPrintable("F5 sulla prova Python non ha eseguito il codice con Python di sistema! Output:\n" +
+                            win.bottomPanel()->runTerminal()->plainText()));
+        win.stopExecution();
+        s.remove(cmdKey);
+
+        QVERIFY2(!QFileInfo::exists(markerVenv),
                  "F5 su prova Python senza nome ha eseguito .venv/bin/python del progetto non attendibile!");
+        QVERIFY2(!QFileInfo::exists(markerCmd),
+                 "F5 su prova Python senza nome ha eseguito il comando personalizzato della cartella!");
     }
 
     // #22: Nomi file che iniziano con '-' in latexmk/pdflatex e argomenti git clone con '--upload-pack=...'
@@ -1571,6 +1594,121 @@ private slots:
                  "Il fallimento di saveDraft durante rename non è stato registrato su draftPersistFailed!");
         QCOMPARE(SessionManager::resolveRenameFallback(oldCanon), newCanon);
         SessionManager::clearAllDrafts();
+    }
+
+    // N3: Una scheda sporca trattenuta da progetto A dopo il passaggio a progetto attendibile B
+    // NON deve MAI usare gli strumenti (.venv / comando personalizzato) né il server LSP di B!
+    void new3_retainedTabIsolatedFromNewProjectToolsAndLsp()
+    {
+        QTemporaryDir projA, projB;
+        const QString fileA = projA.path() + "/a.py";
+        const QString fileB = projB.path() + "/b.py";
+        writeBytes(fileA, "print('da_A')\n");
+        writeBytes(fileB, "print('da_B')\n");
+
+        const QString markerB = projB.path() + "/B_TOOL_USED_ON_A";
+        const QString fakeVenvB = projB.path() + "/.venv/bin/python";
+        writeBytes(fakeVenvB, QByteArray("#!/bin/sh\ntouch \"" + markerB.toUtf8() + "\"\necho B_VENV\n"));
+        QCOMPARE(::chmod(fakeVenvB.toLocal8Bit().constData(), 0755), 0);
+
+        const QString lspLogB = projB.path() + "/lsp_b_opened.log";
+        const QString mockLspB = projB.path() + "/mock_lsp_b.py";
+        writeBytes(mockLspB, QStringLiteral(
+            "import sys, json\n"
+            "log = open(%1, 'a', buffering=1)\n"
+            "while True:\n"
+            "    hdr = b''\n"
+            "    while not hdr.endswith(b'\\r\\n\\r\\n'):\n"
+            "        ch = sys.stdin.buffer.read(1)\n"
+            "        if not ch: sys.exit(0)\n"
+            "        hdr += ch\n"
+            "    n = 0\n"
+            "    for l in hdr.decode().splitlines():\n"
+            "        if l.lower().startswith('content-length:'): n = int(l.split(':')[1].strip())\n"
+            "    msg = json.loads(sys.stdin.buffer.read(n).decode())\n"
+            "    m = msg.get('method', '')\n"
+            "    if m == 'initialize':\n"
+            "        body = json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'capabilities':{}}}).encode()\n"
+            "        sys.stdout.buffer.write(f'Content-Length: {len(body)}\\r\\n\\r\\n'.encode() + body); sys.stdout.buffer.flush()\n"
+            "    elif m == 'textDocument/didOpen':\n"
+            "        log.write(msg['params']['textDocument']['uri'] + '\\n')\n")
+            .arg('"' + lspLogB + '"').toUtf8());
+
+        MainWindow win;
+        win.setAutoSaveBeforeRunForTest(true);
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+        // 1) Apre A, modifica a.py senza salvare (così resta trattenuto al cambio progetto)
+        win.openFolder(projA.path(), false);
+        win.openFile(fileA, false, false);
+        QVERIFY(spinUntil([&] { return win.fileLoaded(); }, 3000));
+        win.editor()->setText("print('da_A_mod')\n");
+
+        // 2) Passa a B attendibile, avvia mock LSP di B e apre b.py
+        win.openFolder(projB.path(), true);
+        const QString canonB = ProjectContext::canonicalizeDir(projB.path());
+        LspClient *clientB = win.lspManager()->startCustomClient(
+            QStringLiteral("python"), canonB, QStringLiteral("python3"), {mockLspB});
+        QVERIFY(clientB != nullptr);
+        QVERIFY(spinUntil([&] { return clientB->isInitialized(); }, 4000));
+
+        // 3) Torna sulla scheda trattenuta a.py (di A) e prova sia edit/LSP sia F5!
+        auto *tabs = win.findChild<QTabWidget *>();
+        QVERIFY(tabs != nullptr);
+        int idxA = -1;
+        for (int i = 0; i < win.tabCount(); ++i)
+            if (win.tabAt(i) && win.tabAt(i)->filePath.endsWith(QLatin1String("/a.py")))
+                idxA = i;
+        QVERIFY(idxA >= 0);
+        tabs->setCurrentIndex(idxA);
+        QCoreApplication::processEvents();
+        QTest::qWait(300);
+
+        // Trigger F5 reale su a.py trattenuto
+        QAction *runAct = nullptr;
+        for (QAction *a : win.findChildren<QAction *>())
+            if (a->shortcut() == QKeySequence(Qt::Key_F5)) { runAct = a; break; }
+        QVERIFY(runAct != nullptr);
+        runAct->trigger();
+        QTest::qWait(500);
+
+        QVERIFY2(!QFileInfo::exists(markerB),
+                 "F5 sulla scheda trattenuta a.py ha eseguito gli strumenti (.venv) del progetto B!");
+        const QByteArray lspLog = readBytes(lspLogB);
+        QVERIFY2(!lspLog.contains("a.py"),
+                 qPrintable("La scheda trattenuta a.py di A è stata inviata al server LSP di B! Log: " + lspLog));
+    }
+
+    // #23 (diagnostica UI): protocolError di LspClient deve propagarsi alla GUI (status bar / banner avviso)!
+    void lsp23_protocolErrorShownInGui()
+    {
+        QTemporaryDir dir;
+        const QString badServer = dir.path() + "/bad_lsp_gui.py";
+        writeBytes(badServer,
+                   "import sys\n"
+                   "sys.stdout.buffer.write(b'X-Bad-Header: ' + b'A'*25000)\n"
+                   "sys.stdout.buffer.flush()\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+        LspClient *c = win.lspManager()->startCustomClient(
+            QStringLiteral("python"), dir.path(), QStringLiteral("python3"), {badServer});
+        QVERIFY(c != nullptr);
+
+        const bool sawUiMsg = spinUntil([&] {
+            if (win.statusBar()->currentMessage().contains(QLatin1String("LSP")))
+                return true;
+            for (QLabel *l : win.findChildren<QLabel *>())
+                if (l->isVisible() && l->text().contains(QLatin1String("LSP")))
+                    return true;
+            return false;
+        }, 4000);
+        QVERIFY2(sawUiMsg, "protocolError di LspClient non è stato mostrato all'utente nell'interfaccia!");
     }
 };
 

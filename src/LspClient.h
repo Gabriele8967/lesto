@@ -128,6 +128,7 @@ signals:
     void completionReady(const QString &absPath, quint64 rev, int cursorPos, const QVector<LspCompletionItem> &items);
     void hoverReady(const QString &absPath, quint64 rev, const QString &text, const QPoint &globalPos);
     void definitionReady(const QString &targetAbsPath, int line1Based, int byteCol0Based);
+    void protocolError(const QString &langId, const QString &reason);
 
 private:
     void wireClient(const QString &key, LspClient *client);

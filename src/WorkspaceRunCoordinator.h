@@ -61,8 +61,10 @@ signals:
     void openLocationRequested(const QString &absPath, int line1Based, int col0Based);
     void showBottomPanelRequested();
     void statusMessage(const QString &msg, int timeoutMs);
+    void lspWarning(const QString &msg);
 
 private:
+    bool isDocOwnedByActiveProject(const DocumentRecord *doc) const;
     QString effectiveLspRoot(const QString &filePath, const QString &ownerProjDir) const;
 
     DocumentController *m_docs = nullptr;

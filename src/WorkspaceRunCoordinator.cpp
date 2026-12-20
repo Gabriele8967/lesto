@@ -58,6 +58,12 @@ WorkspaceRunCoordinator::WorkspaceRunCoordinator(DocumentController *docs,
         if (QFileInfo::exists(targetPath))
             emit openLocationRequested(targetPath, line1, col0);
     });
+    // #23: propaga all'interfaccia grafica il motivo di arresto di un server LSP anomalo
+    connect(m_lsp, &LspManager::protocolError, this, [this](const QString &langId, const QString &reason) {
+        const QString msg = tr("Server LSP (%1) arrestato: %2").arg(langId, reason);
+        emit statusMessage(msg, 8000);
+        emit lspWarning(msg);
+    });
 
     m_lspChangeTimer.setSingleShot(true);
     m_lspChangeTimer.setInterval(150);
@@ -65,6 +71,19 @@ WorkspaceRunCoordinator::WorkspaceRunCoordinator(DocumentController *docs,
         if (DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr)
             notifyLspDidChange(d);
     });
+}
+
+bool WorkspaceRunCoordinator::isDocOwnedByActiveProject(const DocumentRecord *doc) const
+{
+    if (!doc || !m_project)
+        return false;
+    // N3: una scheda trattenuta appartenente a un altro progetto chiuso/inattivo
+    // non può mai usare strumenti, fiducia o server LSP del progetto corrente!
+    if (!doc->ownerProjectDir.isEmpty()) {
+        return !m_project->isScratch() && doc->ownerProjectId == m_project->id() &&
+               doc->ownerProjectDir == m_project->canonicalRoot();
+    }
+    return true;
 }
 
 QString WorkspaceRunCoordinator::effectiveLspRoot(const QString &filePath, const QString &ownerProjDir) const
@@ -84,7 +103,8 @@ void WorkspaceRunCoordinator::wireEditorLspSignals(DocumentRecord *doc,
     connect(doc->editor, &LatexEditor::lspCompletionRequested, this,
             [this, id](quint64 rev, int cursorPos, int line0, int byteCol) {
                 DocumentRecord *d = m_docs ? m_docs->record(id) : nullptr;
-                if (!d || !d->editor || d->filePath.isEmpty() || !m_project || !m_project->isTrusted())
+                if (!d || !d->editor || d->filePath.isEmpty() || !m_project || !m_project->isTrusted() ||
+                    !isDocOwnedByActiveProject(d))
                     return;
                 const QString rootDir = effectiveLspRoot(d->filePath, d->ownerProjectDir);
                 LspClient *c = m_lsp->existingClientFor(d->languageId, rootDir);
@@ -95,7 +115,8 @@ void WorkspaceRunCoordinator::wireEditorLspSignals(DocumentRecord *doc,
     connect(doc->editor, &LatexEditor::hoverRequested, this,
             [this, id](int line0, int byteCol, const QPoint &globalPos) {
                 DocumentRecord *d = m_docs ? m_docs->record(id) : nullptr;
-                if (!d || !d->editor || d->filePath.isEmpty() || !m_project || !m_project->isTrusted())
+                if (!d || !d->editor || d->filePath.isEmpty() || !m_project || !m_project->isTrusted() ||
+                    !isDocOwnedByActiveProject(d))
                     return;
                 const QString rootDir = effectiveLspRoot(d->filePath, d->ownerProjectDir);
                 LspClient *c = m_lsp->existingClientFor(d->languageId, rootDir);
@@ -114,7 +135,7 @@ void WorkspaceRunCoordinator::wireEditorLspSignals(DocumentRecord *doc,
                         latexCb(line1, byteCol);
                     return;
                 }
-                if (d->filePath.isEmpty() || !m_project || !m_project->isTrusted())
+                if (d->filePath.isEmpty() || !m_project || !m_project->isTrusted() || !isDocOwnedByActiveProject(d))
                     return;
                 const QString rootDir = effectiveLspRoot(d->filePath, d->ownerProjectDir);
                 LspClient *c = m_lsp->existingClientFor(d->languageId, rootDir);
@@ -127,7 +148,8 @@ void WorkspaceRunCoordinator::wireEditorLspSignals(DocumentRecord *doc,
 
 void WorkspaceRunCoordinator::ensureLspForDoc(DocumentRecord *doc)
 {
-    if (!doc || !doc->editor || doc->filePath.isEmpty() || !m_project || !m_project->isTrusted())
+    if (!doc || !doc->editor || doc->filePath.isEmpty() || !m_project || !m_project->isTrusted() ||
+        !isDocOwnedByActiveProject(doc))
         return;
     const QString rootDir = effectiveLspRoot(doc->filePath, doc->ownerProjectDir);
     LspClient *c = m_lsp->clientFor(doc->languageId, rootDir);
@@ -140,7 +162,8 @@ void WorkspaceRunCoordinator::ensureLspForDoc(DocumentRecord *doc)
 
 void WorkspaceRunCoordinator::notifyLspDidChange(DocumentRecord *doc)
 {
-    if (!doc || !doc->editor || doc->filePath.isEmpty() || !m_project || !m_project->isTrusted())
+    if (!doc || !doc->editor || doc->filePath.isEmpty() || !m_project || !m_project->isTrusted() ||
+        !isDocOwnedByActiveProject(doc))
         return;
     const QString rootDir = effectiveLspRoot(doc->filePath, doc->ownerProjectDir);
     if (LspClient *c = m_lsp->existingClientFor(doc->languageId, rootDir))
@@ -270,6 +293,17 @@ void WorkspaceRunCoordinator::runDocument(DocumentRecord *doc,
         return;
 
     const bool hasProj = m_project && !m_project->isScratch();
+
+    // N3: se la scheda è trattenuta da un altro progetto chiuso/non attivo, NON usare mai strumenti/radice di B!
+    if (!doc->ownerProjectDir.isEmpty() && !isDocOwnedByActiveProject(doc)) {
+        const QString msg = tr("«%1» appartiene al progetto «%2» (non attivo): riapri quel progetto per eseguirlo con i suoi strumenti.")
+                                .arg(doc->filePath.isEmpty() ? tr("Senza nome") : QFileInfo(doc->filePath).fileName(),
+                                     QDir(doc->ownerProjectDir).dirName());
+        emit statusMessage(msg, 6000);
+        emit lspWarning(msg);
+        return;
+    }
+
     const bool inProject =
         !doc->filePath.isEmpty() && hasProj && ProjectContext::isPathInsideDir(doc->filePath, m_project->canonicalRoot());
     if (inProject && !m_project->isTrusted()) {
@@ -302,14 +336,19 @@ void WorkspaceRunCoordinator::runDocument(DocumentRecord *doc,
     const bool trusted = m_project && m_project->isTrusted();
     const QString projDir = m_project ? m_project->canonicalRoot() : QString();
     if (doc->filePath.isEmpty()) {
-        const bool ownedTrusted = trusted && hasProj && doc->ownerProjectId == m_project->id();
-        req.projectDir = ownedTrusted ? projDir : QString();
-        req.selectedTarget = ownedTrusted ? (doc->runTarget.isEmpty() ? savedRunTargetFor(doc->languageId) : doc->runTarget) : QString();
-        req.customCommand = ownedTrusted ? customRunCommandFor(doc->languageId) : QString();
-    } else {
-        req.projectDir = trusted ? projDir : QString();
+        // #6: un foglio scratch senza nome NON eredita mai comandi personalizzati, bersagli o .venv della cartella!
+        req.projectDir.clear();
+        req.selectedTarget.clear();
+        req.customCommand.clear();
+    } else if (inProject && trusted) {
+        req.projectDir = projDir;
         req.selectedTarget = doc->runTarget.isEmpty() ? savedRunTargetFor(doc->languageId) : doc->runTarget;
-        req.customCommand = trusted ? customRunCommandFor(doc->languageId) : QString();
+        req.customCommand = customRunCommandFor(doc->languageId);
+    } else {
+        // File esterno al progetto attivo: esecuzione isolata senza strumenti/comandi del progetto attivo
+        req.projectDir.clear();
+        req.selectedTarget.clear();
+        req.customCommand.clear();
     }
 
     emit showBottomPanelRequested();

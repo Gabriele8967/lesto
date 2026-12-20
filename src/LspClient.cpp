@@ -669,6 +669,8 @@ void LspManager::wireClient(const QString &key, LspClient *client)
     connect(client, &LspClient::completionReady, this, &LspManager::completionReady);
     connect(client, &LspClient::hoverReady, this, &LspManager::hoverReady);
     connect(client, &LspClient::definitionReady, this, &LspManager::definitionReady);
+    connect(client, &LspClient::protocolError, this,
+            [this, lang = client->languageId()](const QString &reason) { emit protocolError(lang, reason); });
     connect(client, &LspClient::serverExited, this, [this, key, client](int) {
         if (m_clients.value(key) == client) {
             m_clients.remove(key);

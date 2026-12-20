@@ -232,6 +232,7 @@ void MainWindow::wireCoordinators()
         updateTopBar();
     });
     connect(m_runCoord->runController(), &RunController::runError, m_banners, &NotificationBanners::showToolWarning);
+    connect(m_runCoord, &WorkspaceRunCoordinator::lspWarning, m_banners, &NotificationBanners::showToolWarning);
     connect(m_runCoord, &WorkspaceRunCoordinator::statusMessage, this,
             [this](const QString &msg, int ms) { statusBar()->showMessage(msg, ms); });
     connect(m_runCoord, &WorkspaceRunCoordinator::showBottomPanelRequested, this,
