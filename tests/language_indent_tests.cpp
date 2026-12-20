@@ -686,7 +686,11 @@ private slots:
                 }
             }));
         }
-        for (int i = 0; i < 40; ++i)
+        // Le ricariche continuano finché i lavoratori non hanno davvero rilevato in parallelo:
+        // altrimenti, su una macchina veloce, le 40 ricariche possono finire prima che i thread partano.
+        QElapsedTimer guard;
+        guard.start();
+        for (int i = 0; (i < 40 || detections.load() < 200) && guard.elapsed() < 10000; ++i)
             LanguageRegistry::instance().reloadUserProfiles();
         stop.store(true, std::memory_order_relaxed);
         for (auto &f : workers)
