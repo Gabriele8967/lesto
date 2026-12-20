@@ -96,11 +96,11 @@ Le voci vengono spuntate `[x]` solo dopo esecuzione e verifica reale.
 | 15 | «Pubblica» ignora `pushRemote`/`remote.pushDefault` rispetto al dialogo | Chiuso | `926a938` | `arch_migration_tests::git15_publishUsesResolvedPushRemoteAndRef` |
 | 16 | Sottocartella di repo prepara file sbagliato (cwd != workTreeRoot) | Chiuso | `926a938` | `arch_migration_tests::git16_subdirProjectStagesCorrectRepoRootPath` |
 | 17 | Spunta su singolo file con glob (`foo[1].c`) altera più voci nell'indice | Chiuso | `926a938` | `arch_migration_tests::git17_literalPathspecsSingleFileOnly` |
-| 18 | Due istanze condividono la stessa `workDir` LaTeX | Chiuso | Passo 5 | `arch_migration_tests::latex18_twoInstancesIsolatedWorkdirs` |
-| 19 | Revisioni di documenti LaTeX diversi si sopprimono a vicenda | Chiuso | Passo 5 | `arch_migration_tests::latex19_switchToLowerRevDocDoesNotSuppressPreview` |
-| 20 | Salvare un capitolo LaTeX lo trasforma nel documento principale | Chiuso (ctest; live in passo 7) | Passo 5 | `arch_migration_tests::latex20_saveChapterPreservesMainDocument` |
-| 21 | Distruzione immediata PTY può bloccare la GUI in `waitpid` | Aperto | — | — |
+| 18 | Due istanze condividono la stessa `workDir` LaTeX | Chiuso | `fb0b4f6` | `arch_migration_tests::latex18_twoInstancesIsolatedWorkdirs` |
+| 19 | Revisioni di documenti LaTeX diversi si sopprimono a vicenda | Chiuso | `fb0b4f6` | `arch_migration_tests::latex19_switchToLowerRevDocDoesNotSuppressPreview` |
+| 20 | Salvare un capitolo LaTeX lo trasforma nel documento principale | Chiuso (ctest; live in passo 7) | `fb0b4f6` | `arch_migration_tests::latex20_saveChapterPreservesMainDocument` |
+| 21 | Distruzione immediata PTY può bloccare la GUI in `waitpid` | Chiuso | Passo 6 | `arch_migration_tests::pty21_immediateDestroyDoesNotHangGui` |
 | 22 | Nome file iniziante con `-` interpretato come opzione (`latexmk`/`git clone`) | Chiuso | `2670008` | `arch_migration_tests::sec22_leadingDashLatexAndGitCloneSafe` |
-| 23 | Server LSP prolisso accumula stderr/stdout senza limite | Aperto | — | — |
-| 24 | Scansione albero file sincrona sul thread grafico | Aperto | — | — |
+| 23 | Server LSP prolisso accumula stderr/stdout senza limite | Chiuso | Passo 6 | `arch_migration_tests::lsp23_verboseStderrAndInvalidHeaderBounded` |
+| 24 | Scansione albero file sincrona sul thread grafico | Chiuso | Passo 6 | `arch_migration_tests::explorer24_largeTreeRefreshNonBlocking` |
 | 25 | Cambio progetto riassegna schede/bozze/sessione alla cartella sbagliata | Chiuso | `2670008` | `arch_migration_tests::ctx25_projectSwitchIsolatesTabsDraftsAndSessions` |

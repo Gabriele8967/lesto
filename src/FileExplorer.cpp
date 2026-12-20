@@ -9,6 +9,7 @@
 #include <QDropEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -21,6 +22,7 @@
 #include <QStyle>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
 
@@ -191,10 +193,18 @@ FileExplorer::FileExplorer(QWidget *parent) : QWidget(parent)
     auto *del = new QShortcut(Qt::Key_Delete, m_tree, nullptr, nullptr, Qt::WidgetWithChildrenShortcut);
     connect(del, &QShortcut::activated, this, &FileExplorer::promptDeleteSelected);
 
+    m_scanPool.setMaxThreadCount(1);
+
     m_refreshTimer.setSingleShot(true);
     m_refreshTimer.setInterval(250);
     connect(&m_refreshTimer, &QTimer::timeout, this, &FileExplorer::refresh);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_refreshTimer.start(); });
+}
+
+FileExplorer::~FileExplorer()
+{
+    ++m_treeGen;
+    m_scanPool.waitForDone();
 }
 
 bool FileExplorer::isExcludedDirName(const QString &name)
@@ -223,15 +233,17 @@ int FileExplorer::naturalCompare(const QString &a, const QString &b)
 
 void FileExplorer::setRootPath(const QString &dirPath)
 {
+    ++m_treeGen;
+    m_wantedExpanded.clear();
     m_rootPath = dirPath.isEmpty() ? QString() : QDir(dirPath).absolutePath();
     m_tree->setProperty("rootPath", m_rootPath);
     if (!m_watchedDirs.isEmpty()) {
         m_watcher.removePaths(m_watchedDirs.values());
         m_watchedDirs.clear();
     }
+    m_tree->clear();
     if (m_rootPath.isEmpty()) {
         m_titleLabel->setText(tr("FILE"));
-        m_tree->clear();
         return;
     }
     m_titleLabel->setText(QDir(m_rootPath).dirName().toUpper());
@@ -264,44 +276,23 @@ void FileExplorer::watchDir(const QString &dirPath)
         m_watchedDirs.insert(dirPath);
 }
 
-void FileExplorer::refresh()
+QVector<FileExplorer::ScannedEntry> FileExplorer::scanDirectoryWorker(const QString &dirPath,
+                                                                      bool showExcluded,
+                                                                      bool compactFolders)
 {
-    if (m_rootPath.isEmpty())
-        return;
-    const QStringList expanded = expandedRelativePaths();
-    const QString selected = currentSelectedPath();
-
-    m_tree->setUpdatesEnabled(false);
-    m_tree->clear();
-    populateDirectory(nullptr, m_rootPath);
-    if (!expanded.isEmpty())
-        restoreExpandedPaths(expanded);
-    if (!selected.isEmpty()) {
-        QTreeWidgetItemIterator it(m_tree);
-        while (*it) {
-            if ((*it)->data(0, kPathRole).toString() == selected) {
-                m_tree->setCurrentItem(*it);
-                break;
-            }
-            ++it;
-        }
-    }
-    m_tree->setUpdatesEnabled(true);
-}
-
-void FileExplorer::populateDirectory(QTreeWidgetItem *parentItem, const QString &dirPath)
-{
-    watchDir(dirPath);
+    QVector<ScannedEntry> out;
     QDir dir(dirPath);
     QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
-    if (m_showExcluded)
+    if (showExcluded)
         filters |= QDir::Hidden;
-    QFileInfoList entries = dir.entryInfoList(filters);
+    const QFileInfoList entries = dir.entryInfoList(filters);
 
     QFileInfoList dirs, files;
+    dirs.reserve(entries.size());
+    files.reserve(entries.size());
     for (const QFileInfo &fi : entries) {
         const QString name = fi.fileName();
-        if (!m_showExcluded) {
+        if (!showExcluded) {
             if (fi.isDir() && isExcludedDirName(name))
                 continue;
             if (name.startsWith('.') && name != QLatin1String(".gitignore") && name != QLatin1String(".github"))
@@ -319,28 +310,26 @@ void FileExplorer::populateDirectory(QTreeWidgetItem *parentItem, const QString 
     std::sort(dirs.begin(), dirs.end(), sortFn);
     std::sort(files.begin(), files.end(), sortFn);
 
-    const QIcon dirIcon = style()->standardIcon(QStyle::SP_DirIcon);
-    const QIcon fileIcon = style()->standardIcon(QStyle::SP_FileIcon);
-
-    // Cartelle prima dei file, con accorpamento rami a figlio singolo (spec §4).
+    out.reserve(dirs.size() + files.size());
+    // Cartelle prima dei file, con accorpamento rami a figlio singolo (spec §4) eseguito sul worker thread (#24)!
     for (const QFileInfo &fi : dirs) {
         QString label = fi.fileName();
         QString currentPath = fi.absoluteFilePath();
 
-        if (m_compactFolders) {
+        if (compactFolders) {
             int depth = 0;
             while (depth < 8) {
                 QDir sub(currentPath);
-                QFileInfoList subEntries = sub.entryInfoList(filters);
+                const QFileInfoList subEntries = sub.entryInfoList(filters);
                 QFileInfoList visible;
                 for (const QFileInfo &sfi : subEntries) {
-                    if (!m_showExcluded && ((sfi.isDir() && isExcludedDirName(sfi.fileName())) ||
-                                            (sfi.fileName().startsWith('.') && sfi.fileName() != QLatin1String(".gitignore"))))
+                    if (!showExcluded && ((sfi.isDir() && isExcludedDirName(sfi.fileName())) ||
+                                          (sfi.fileName().startsWith('.') && sfi.fileName() != QLatin1String(".gitignore"))))
                         continue;
                     visible << sfi;
                 }
                 if (visible.size() == 1 && visible.first().isDir()) {
-                    label += '/' + visible.first().fileName();
+                    label += QLatin1Char('/') + visible.first().fileName();
                     currentPath = visible.first().absoluteFilePath();
                     ++depth;
                 } else {
@@ -348,36 +337,123 @@ void FileExplorer::populateDirectory(QTreeWidgetItem *parentItem, const QString 
                 }
             }
         }
-
-        auto *item = parentItem ? new QTreeWidgetItem(parentItem) : new QTreeWidgetItem(m_tree);
-        item->setText(0, label);
-        item->setIcon(0, dirIcon);
-        item->setData(0, kPathRole, currentPath);
-        item->setData(0, kIsDirRole, true);
-        item->setData(0, kLoadedRole, false);
-        item->setToolTip(0, currentPath);
-        // Segnaposto per caricamento su richiesta
-        item->setChildIndicatorPolicy(QTreeWidgetItem::ShowIndicator);
+        out.push_back({label, currentPath, true});
     }
 
-    for (const QFileInfo &fi : files) {
+    for (const QFileInfo &fi : files)
+        out.push_back({fi.fileName(), fi.absoluteFilePath(), false});
+
+    return out;
+}
+
+QTreeWidgetItem *FileExplorer::findItemByPath(const QString &absPath) const
+{
+    if (absPath.isEmpty())
+        return nullptr;
+    QTreeWidgetItemIterator it(m_tree);
+    while (*it) {
+        if ((*it)->data(0, kPathRole).toString() == absPath)
+            return *it;
+        ++it;
+    }
+    return nullptr;
+}
+
+void FileExplorer::applyEntriesToParent(QTreeWidgetItem *parentItem, const QVector<ScannedEntry> &entries)
+{
+    const QIcon dirIcon = style()->standardIcon(QStyle::SP_DirIcon);
+    const QIcon fileIcon = style()->standardIcon(QStyle::SP_FileIcon);
+
+    m_tree->setUpdatesEnabled(false);
+    if (!parentItem)
+        m_tree->clear();
+    else
+        parentItem->takeChildren();
+
+    for (const ScannedEntry &e : entries) {
         auto *item = parentItem ? new QTreeWidgetItem(parentItem) : new QTreeWidgetItem(m_tree);
-        item->setText(0, fi.fileName());
-        item->setIcon(0, fileIcon);
-        item->setData(0, kPathRole, fi.absoluteFilePath());
-        item->setData(0, kIsDirRole, false);
-        item->setToolTip(0, fi.absoluteFilePath());
+        item->setText(0, e.label);
+        item->setIcon(0, e.isDir ? dirIcon : fileIcon);
+        item->setData(0, kPathRole, e.absPath);
+        item->setData(0, kIsDirRole, e.isDir);
+        if (e.isDir) {
+            item->setData(0, kLoadedRole, false);
+            item->setChildIndicatorPolicy(QTreeWidgetItem::ShowIndicator);
+        }
+        item->setToolTip(0, e.absPath);
     }
 
     if (parentItem)
         parentItem->setData(0, kLoadedRole, true);
+    m_tree->setUpdatesEnabled(true);
+}
+
+void FileExplorer::populateDirectoryAsync(const QString &parentAbsPath, const QString &dirPath, quint64 gen,
+                                          const QString &selectAfter)
+{
+    const bool showExcl = m_showExcluded;
+    const bool compact = m_compactFolders;
+    auto *watcher = new QFutureWatcher<QVector<ScannedEntry>>(this);
+    connect(watcher, &QFutureWatcher<QVector<ScannedEntry>>::finished, this,
+            [this, watcher, parentAbsPath, dirPath, gen, selectAfter] {
+                const QVector<ScannedEntry> entries = watcher->result();
+                watcher->deleteLater();
+                // #24: scarta risultati di scansioni superate (cambio cartella o nuovo refresh)
+                if (gen != m_treeGen)
+                    return;
+
+                QTreeWidgetItem *parentItem = nullptr;
+                if (!parentAbsPath.isEmpty()) {
+                    parentItem = findItemByPath(parentAbsPath);
+                    if (!parentItem)
+                        return;
+                } else if (dirPath != m_rootPath) {
+                    return;
+                }
+
+                watchDir(dirPath);
+                applyEntriesToParent(parentItem, entries);
+
+                if (!m_wantedExpanded.isEmpty()) {
+                    const int count = parentItem ? parentItem->childCount() : m_tree->topLevelItemCount();
+                    for (int i = 0; i < count; ++i) {
+                        QTreeWidgetItem *ch = parentItem ? parentItem->child(i) : m_tree->topLevelItem(i);
+                        applyExpanded(ch, m_wantedExpanded);
+                    }
+                }
+                if (!selectAfter.isEmpty()) {
+                    if (QTreeWidgetItem *sel = findItemByPath(selectAfter))
+                        m_tree->setCurrentItem(sel);
+                }
+                if (parentAbsPath.isEmpty())
+                    emit refreshFinished();
+            });
+    watcher->setFuture(QtConcurrent::run(&m_scanPool, [dirPath, showExcl, compact] {
+        return scanDirectoryWorker(dirPath, showExcl, compact);
+    }));
+}
+
+void FileExplorer::refresh()
+{
+    if (m_rootPath.isEmpty())
+        return;
+    const QStringList expanded = expandedRelativePaths();
+    for (const QString &e : expanded)
+        m_wantedExpanded.insert(e);
+    const QString selected = currentSelectedPath();
+
+    // #24: scansione, accorpamento e ordinamento naturale 100% asincroni su worker thread!
+    const quint64 gen = ++m_treeGen;
+    populateDirectoryAsync({}, m_rootPath, gen, selected);
 }
 
 void FileExplorer::onItemExpanded(QTreeWidgetItem *item)
 {
     if (!item || !item->data(0, kIsDirRole).toBool() || item->data(0, kLoadedRole).toBool())
         return;
-    populateDirectory(item, item->data(0, kPathRole).toString());
+    item->setData(0, kLoadedRole, true);
+    const QString path = item->data(0, kPathRole).toString();
+    populateDirectoryAsync(path, path, m_treeGen);
 }
 
 QString FileExplorer::selectedDirectory() const
@@ -666,7 +742,8 @@ void FileExplorer::restoreExpandedPaths(const QStringList &relPaths)
 {
     if (m_rootPath.isEmpty() || relPaths.isEmpty())
         return;
-    const QSet<QString> wanted(relPaths.begin(), relPaths.end());
+    for (const QString &r : relPaths)
+        m_wantedExpanded.insert(r);
     for (int i = 0; i < m_tree->topLevelItemCount(); ++i)
-        applyExpanded(m_tree->topLevelItem(i), wanted);
+        applyExpanded(m_tree->topLevelItem(i), m_wantedExpanded);
 }

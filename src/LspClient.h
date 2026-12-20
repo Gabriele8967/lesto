@@ -37,6 +37,7 @@ public:
     QString languageId() const { return m_langId; }
     QString rootDir() const { return m_rootDir; }
     LspPositionCodec::Encoding positionEncoding() const { return m_encoding; }
+    QByteArray recentStderr() const { return m_stderrBuf; }
 
     static QString filePathToUri(const QString &absPath);
     static QString uriToFilePath(const QString &uri);
@@ -59,6 +60,7 @@ signals:
     void hoverReady(const QString &absPath, quint64 rev, const QString &text, const QPoint &globalPos);
     void definitionReady(const QString &targetAbsPath, int line1Based, int byteCol0Based);
     void serverExited(int exitCode);
+    void protocolError(const QString &reason);
 
 private:
     struct PendingRequest {
@@ -74,6 +76,7 @@ private:
     void sendNotification(const QString &method, const QJsonObject &params);
     void writeMessage(const QJsonObject &obj);
     void onStdoutReady();
+    void onStderrReady();
     void handleMessage(const QJsonObject &msg);
     void handleResponse(int id, const QJsonValue &result);
     void handleNotification(const QString &method, const QJsonObject &params);
@@ -83,6 +86,7 @@ private:
     QString m_rootDir;
     QProcess *m_proc = nullptr;
     QByteArray m_readBuf;
+    QByteArray m_stderrBuf;
     int m_nextId = 1;
     bool m_initialized = false;
     LspPositionCodec::Encoding m_encoding = LspPositionCodec::Encoding::Utf16;

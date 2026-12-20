@@ -88,11 +88,12 @@ private slots:
             }
             return false;
         };
+        QVERIFY(spinUntil([&] { return treeHasText("src/automi"); }, 3000)); // ramo a figlio singolo accorpato (asincrono)!
         QVERIFY(!treeHasText("target"));
-        QVERIFY(treeHasText("src/automi")); // ramo a figlio singolo accorpato!
         win.fileExplorer()->setShowExcluded(true);
-        QVERIFY(treeHasText("target"));
+        QVERIFY(spinUntil([&] { return treeHasText("target"); }, 3000));
         win.fileExplorer()->setShowExcluded(false);
+        QVERIFY(spinUntil([&] { return !treeHasText("target"); }, 3000));
 
         // 3. Creazione file con cartelle intermedie tramite '+'
         QString created = win.fileExplorer()->createPath("docs/note/appunti.txt");

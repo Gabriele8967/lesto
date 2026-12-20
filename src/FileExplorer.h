@@ -5,8 +5,10 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
 #include <QTreeWidget>
+#include <QVector>
 #include <QWidget>
 
 class QLabel;
@@ -41,6 +43,7 @@ class FileExplorer : public QWidget {
     Q_OBJECT
 public:
     explicit FileExplorer(QWidget *parent = nullptr);
+    ~FileExplorer() override;
 
     void setRootPath(const QString &dirPath);
     QString rootPath() const { return m_rootPath; }
@@ -75,9 +78,19 @@ signals:
     void pathRenamed(const QString &oldAbsPath, const QString &newAbsPath);
     void pathDeleted(const QString &absPath);
     void openTerminalRequested(const QString &dirPath);
+    void refreshFinished();
 
 private:
-    void populateDirectory(QTreeWidgetItem *parentItem, const QString &dirPath);
+    struct ScannedEntry {
+        QString label;
+        QString absPath;
+        bool isDir = false;
+    };
+    static QVector<ScannedEntry> scanDirectoryWorker(const QString &dirPath, bool showExcluded, bool compactFolders);
+    void populateDirectoryAsync(const QString &parentAbsPath, const QString &dirPath, quint64 gen,
+                                const QString &selectAfter = {});
+    void applyEntriesToParent(QTreeWidgetItem *parentItem, const QVector<ScannedEntry> &entries);
+    QTreeWidgetItem *findItemByPath(const QString &absPath) const;
     void onItemExpanded(QTreeWidgetItem *item);
     void onContextMenu(const QPoint &pos);
     void promptNewFile(const QString &baseDir);
@@ -93,6 +106,9 @@ private:
     QString m_rootPath;
     bool m_showExcluded = false;
     bool m_compactFolders = true;
+    quint64 m_treeGen = 0;
+    QThreadPool m_scanPool;
+    QSet<QString> m_wantedExpanded;
 
     QLabel *m_titleLabel = nullptr;
     QLabel *m_dropBanner = nullptr;

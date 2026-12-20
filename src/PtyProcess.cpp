@@ -13,6 +13,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -51,6 +52,11 @@ public:
         ::fcntl(master, F_SETFD, FD_CLOEXEC);
         ::fcntl(slave, F_SETFD, FD_CLOEXEC);
 
+        // #21: pipe FD_CLOEXEC per sincronizzare setsid() del figlio prima che il padre torni,
+        // eliminando la corsa pre-setsid in kill(-pgid, SIGKILL)!
+        int syncPipe[2] = {-1, -1};
+        const bool hasSyncPipe = (::pipe2(syncPipe, O_CLOEXEC) == 0);
+
         const QByteArray progBytes = resolvedProg.toLocal8Bit();
         const QByteArray cwdBytes = workingDir.isEmpty() ? QByteArray() : QDir(workingDir).absolutePath().toLocal8Bit();
         std::vector<QByteArray> argStorage;
@@ -72,13 +78,25 @@ public:
         if (pid < 0) {
             ::close(master);
             ::close(slave);
+            if (hasSyncPipe) {
+                ::close(syncPipe[0]);
+                ::close(syncPipe[1]);
+            }
             errOut = QObject::tr("Impossibile avviare il processo (fork fallita).");
             return false;
         }
 
         if (pid == 0) {
+            if (hasSyncPipe)
+                ::close(syncPipe[0]);
             ::setsid();
             ::ioctl(slave, TIOCSCTTY, 0);
+            if (hasSyncPipe) {
+                const char ready = 1;
+                const ssize_t wr = ::write(syncPipe[1], &ready, 1);
+                Q_UNUSED(wr);
+                ::close(syncPipe[1]);
+            }
             ::dup2(slave, STDIN_FILENO);
             ::dup2(slave, STDOUT_FILENO);
             ::dup2(slave, STDERR_FILENO);
@@ -110,6 +128,13 @@ public:
         }
 
         ::close(slave);
+        if (hasSyncPipe) {
+            ::close(syncPipe[1]);
+            char ready = 0;
+            while (::read(syncPipe[0], &ready, 1) < 0 && errno == EINTR) {
+            }
+            ::close(syncPipe[0]);
+        }
         const int flags = ::fcntl(master, F_GETFL, 0);
         if (flags >= 0)
             ::fcntl(master, F_SETFL, flags | O_NONBLOCK);
@@ -173,14 +198,37 @@ public:
 
     void forceKillSync()
     {
-        killTimer.stop();
-        reapTimer.stop();
+        // #21: chiude masterFd PRIMA di raccogliere il figlio, invia SIGKILL sia al gruppo sia al leader
+        // e limita waitpid a <= 50 ms con thread reaper staccato in ripiego (mai blocco GUI!).
+        closeResources();
         if (pgid > 0)
             ::kill(-pgid, SIGKILL);
+        if (leaderPid > 0)
+            ::kill(leaderPid, SIGKILL);
         if (leaderPid > 0 && !leaderReaped) {
             int st = 0;
-            if (::waitpid(leaderPid, &st, 0) > 0)
-                leaderReaped = true;
+            bool reaped = false;
+            for (int attempt = 0; attempt < 10; ++attempt) {
+                const pid_t r = ::waitpid(leaderPid, &st, WNOHANG);
+                if (r > 0 || (r < 0 && errno == ECHILD)) {
+                    reaped = true;
+                    break;
+                }
+                ::usleep(5000);
+            }
+            if (!reaped) {
+                const pid_t pidCopy = leaderPid;
+                const pid_t pgidCopy = pgid;
+                std::thread([pidCopy, pgidCopy] {
+                    if (pgidCopy > 0)
+                        ::kill(-pgidCopy, SIGKILL);
+                    ::kill(pidCopy, SIGKILL);
+                    int s = 0;
+                    while (::waitpid(pidCopy, &s, 0) < 0 && errno == EINTR) {
+                    }
+                }).detach();
+            }
+            leaderReaped = true;
         }
         active = false;
         stopping = true;

@@ -5,9 +5,11 @@
 #include "GitClient.h"
 #include "GitPanel.h"
 #include "LatexEditor.h"
+#include "LspClient.h"
 #include "MainWindow.h"
 #include "PdfView.h"
 #include "PreviewController.h"
+#include "PtyProcess.h"
 #include "RunController.h"
 #include "SessionManager.h"
 
@@ -916,6 +918,106 @@ private slots:
         win.preview()->requestFull();
         QVERIFY(spinUntil([&] { return fullDone; }, 15000));
         QVERIFY2(fullRes.ok, qPrintable("F5 dopo salvataggio capitolo fallito: " + fullRes.failure + "\n" + fullRes.log));
+    }
+
+    // #21: Distruzione immediata di PtyProcess subito dopo start() (corsa pre-setsid)
+    // NON deve mai bloccare il thread grafico in waitpid!
+    void pty21_immediateDestroyDoesNotHangGui()
+    {
+        QElapsedTimer timer;
+        timer.start();
+        for (int i = 0; i < 20; ++i) {
+            auto pty = std::make_unique<PtyProcess>();
+            QVERIFY(pty->start(QStringLiteral("/bin/sleep"), {QStringLiteral("1.5")}, QDir::currentPath()));
+            // Distruzione immediata senza attendere setsid() nel figlio!
+            pty.reset();
+        }
+        const qint64 elapsedMs = timer.elapsed();
+        QVERIFY2(elapsedMs < 1200,
+                 qPrintable(QStringLiteral("La distruzione immediata di PtyProcess ha bloccato la GUI per %1 ms!").arg(elapsedMs)));
+    }
+
+    // #23: Un server LSP prolisso su stderr (> 64 KiB) non deve andare in deadlock,
+    // e un header stdout malformato (> 16 KiB senza \r\n\r\n) deve chiudere pulitamente il server!
+    void lsp23_verboseStderrAndInvalidHeaderBounded()
+    {
+        QTemporaryDir dir;
+        // A) Mock LSP che scrive 200 KiB su stderr prima di rispondere a initialize
+        const QString noisyScript = dir.path() + "/noisy_lsp.py";
+        writeBytes(noisyScript,
+                   "import json, sys\n"
+                   "sys.stderr.write('X' * (200 * 1024) + '\\n')\n"
+                   "sys.stderr.flush()\n"
+                   "buf = b''\n"
+                   "while True:\n"
+                   "    ch = sys.stdin.buffer.read(1)\n"
+                   "    if not ch: break\n"
+                   "    buf += ch\n"
+                   "    if b'\\r\\n\\r\\n' in buf:\n"
+                   "        hdr, rest = buf.split(b'\\r\\n\\r\\n', 1)\n"
+                   "        cl = 0\n"
+                   "        for l in hdr.split(b'\\r\\n'):\n"
+                   "            if l.lower().startswith(b'content-length:'):\n"
+                   "                cl = int(l.split(b':')[1].strip())\n"
+                   "        body = rest + sys.stdin.buffer.read(cl - len(rest))\n"
+                   "        msg = json.loads(body)\n"
+                   "        if msg.get('method') == 'initialize':\n"
+                   "            resp = json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'capabilities':{}}}).encode()\n"
+                   "            sys.stdout.buffer.write(f'Content-Length: {len(resp)}\\r\\n\\r\\n'.encode() + resp)\n"
+                   "            sys.stdout.buffer.flush()\n"
+                   "        buf = b''\n");
+
+        {
+            LspClient client(QStringLiteral("python"), dir.path());
+            QVERIFY(client.start(QStringLiteral("python3"), {noisyScript}));
+            QVERIFY2(spinUntil([&] { return client.isInitialized(); }, 3000),
+                     "Server LSP con 200 KiB su stderr andato in deadlock (stderr non drenato)!");
+            QVERIFY2(client.recentStderr().size() <= 64 * 1024,
+                     qPrintable(QStringLiteral("Buffer stderr LSP supera 64 KiB: %1").arg(client.recentStderr().size())));
+            client.shutdown();
+        }
+
+        // B) Mock LSP che scrive 32 KiB di header malformato su stdout senza \r\n\r\n
+        const QString badHdrScript = dir.path() + "/badhdr_lsp.py";
+        writeBytes(badHdrScript,
+                   "import sys, time\n"
+                   "sys.stdout.buffer.write(b'BOGUS-HEADER:' + b'A' * (32 * 1024))\n"
+                   "sys.stdout.buffer.flush()\n"
+                   "time.sleep(5)\n");
+        {
+            LspClient client(QStringLiteral("python"), dir.path());
+            QVERIFY(client.start(QStringLiteral("python3"), {badHdrScript}));
+            QVERIFY2(spinUntil([&] { return !client.isRunning(); }, 2500),
+                     "LspClient non ha chiuso il server dopo header stdout > 16 KiB senza terminatore!");
+        }
+    }
+
+    // #24: FileExplorer::setRootPath/refresh su una cartella con 2500 file deve essere asincrono (non blocca la GUI)!
+    void explorer24_largeTreeRefreshNonBlocking()
+    {
+        QTemporaryDir dir;
+        for (int i = 0; i < 2500; ++i) {
+            const QString p = dir.path() + QStringLiteral("/file_%1.txt").arg(i, 4, 10, QLatin1Char('0'));
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.close();
+        }
+
+        FileExplorer explorer;
+        QElapsedTimer t;
+        t.start();
+        explorer.setRootPath(dir.path());
+        const qint64 syncMs = t.elapsed();
+        const int immediateCount = explorer.tree()->topLevelItemCount();
+
+        QVERIFY2(immediateCount == 0,
+                 qPrintable(QStringLiteral("FileExplorer ha popolato %1 elementi in modo sincrono sul thread grafico (%2 ms)!")
+                                .arg(immediateCount)
+                                .arg(syncMs)));
+        QVERIFY2(syncMs < 20, qPrintable(QStringLiteral("setRootPath() ha bloccato la GUI per %1 ms!").arg(syncMs)));
+        QVERIFY2(spinUntil([&] { return explorer.tree()->topLevelItemCount() == 2500; }, 5000),
+                 qPrintable(QStringLiteral("Popolamento asincrono incompleto: %1/2500")
+                                .arg(explorer.tree()->topLevelItemCount())));
     }
 };
 

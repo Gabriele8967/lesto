@@ -74,8 +74,12 @@ bool LspClient::start(const QString &program, const QStringList &args)
     m_proc->setProgram(program);
     m_proc->setArguments(args);
     m_proc->setProcessChannelMode(QProcess::SeparateChannels);
+    m_readBuf.clear();
+    m_stderrBuf.clear();
 
     connect(m_proc, &QProcess::readyReadStandardOutput, this, &LspClient::onStdoutReady);
+    // #23: drena sempre stderr in un buffer circolare <= 64 KiB (previene deadlock pipe e OOM!)
+    connect(m_proc, &QProcess::readyReadStandardError, this, &LspClient::onStderrReady);
     connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
         if (err == QProcess::FailedToStart) {
             m_initialized = false;
@@ -229,33 +233,71 @@ void LspClient::writeMessage(const QJsonObject &obj)
     m_proc->write(payload);
 }
 
+void LspClient::onStderrReady()
+{
+    if (!m_proc)
+        return;
+    static constexpr int kMaxStderrBytes = 64 * 1024;
+    const QByteArray chunk = m_proc->readAllStandardError();
+    if (chunk.isEmpty())
+        return;
+    if (chunk.size() >= kMaxStderrBytes) {
+        m_stderrBuf = chunk.right(kMaxStderrBytes);
+    } else {
+        m_stderrBuf.append(chunk);
+        if (m_stderrBuf.size() > kMaxStderrBytes)
+            m_stderrBuf = m_stderrBuf.right(kMaxStderrBytes);
+    }
+}
+
 void LspClient::onStdoutReady()
 {
     if (!m_proc)
         return;
+    static constexpr int kMaxHeaderBytes = 16 * 1024;
+    static constexpr qint64 kMaxBodyBytes = 16 * 1024 * 1024;
+
     m_readBuf.append(m_proc->readAllStandardOutput());
     for (;;) {
         const int sep = m_readBuf.indexOf("\r\n\r\n");
-        if (sep < 0)
+        if (sep < 0) {
+            // #23: limita dimensione header stdout a 16 KiB per prevenire accumulo infinito su output malformato
+            if (m_readBuf.size() > kMaxHeaderBytes) {
+                m_readBuf.clear();
+                emit protocolError(tr("Header LSP superiore a 16 KiB senza terminatore."));
+                shutdown();
+            }
             return;
+        }
+        if (sep > kMaxHeaderBytes) {
+            m_readBuf.clear();
+            emit protocolError(tr("Header LSP superiore a 16 KiB."));
+            shutdown();
+            return;
+        }
         const QByteArray hdr = m_readBuf.left(sep);
-        int contentLen = -1;
+        bool foundLen = false;
+        bool parseOk = false;
+        qint64 contentLen = -1;
         for (const QByteArray &line : hdr.split('\n')) {
             const QByteArray low = line.toLower();
             if (low.startsWith("content-length:")) {
-                contentLen = low.mid(15).trimmed().toInt();
+                foundLen = true;
+                contentLen = low.mid(15).trimmed().toLongLong(&parseOk);
                 break;
             }
         }
-        if (contentLen < 0) {
-            m_readBuf.remove(0, sep + 4);
-            continue;
+        if (!foundLen || !parseOk || contentLen < 0 || contentLen > kMaxBodyBytes) {
+            m_readBuf.clear();
+            emit protocolError(tr("Content-Length LSP non valido o superiore a 16 MiB."));
+            shutdown();
+            return;
         }
-        const int bodyStart = sep + 4;
+        const qint64 bodyStart = sep + 4;
         if (m_readBuf.size() < bodyStart + contentLen)
             return; // attendi il resto del messaggio
-        const QByteArray body = m_readBuf.mid(bodyStart, contentLen);
-        m_readBuf.remove(0, bodyStart + contentLen);
+        const QByteArray body = m_readBuf.mid(int(bodyStart), int(contentLen));
+        m_readBuf.remove(0, int(bodyStart + contentLen));
 
         QJsonParseError pe;
         const QJsonDocument doc = QJsonDocument::fromJson(body, &pe);
