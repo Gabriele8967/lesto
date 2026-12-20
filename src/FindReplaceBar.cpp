@@ -1,6 +1,8 @@
 #include "FindReplaceBar.h"
 
 #include "LatexEditor.h"
+#include "PdfDocumentTab.h"
+#include "PdfView.h"
 #include "ThemeManager.h"
 
 #include <QApplication>
@@ -1415,6 +1417,9 @@ EditMenuController::EditMenuController(QMenu *edit, Callbacks cb, QObject *paren
     m_copyAct = edit->addAction(tr("Copia"), this, [this, focusLineEdit] {
         if (QLineEdit *le = focusLineEdit()) {
             le->copy();
+        } else if (PdfDocumentTab *pdfTab = m_cb.activePdfTab ? m_cb.activePdfTab() : nullptr) {
+            if (pdfTab->pdfView())
+                pdfTab->pdfView()->copySelection();
         } else if (LatexEditor *ed = m_cb.activeEditor()) {
             ed->copy();
         }
@@ -1494,6 +1499,7 @@ void EditMenuController::refreshEnabledState()
     const bool clipHasText = QApplication::clipboard() && !QApplication::clipboard()->text().isEmpty();
     QLineEdit *le = qobject_cast<QLineEdit *>(QApplication::focusWidget());
     LatexEditor *ed = m_cb.activeEditor();
+    PdfDocumentTab *pdfTab = m_cb.activePdfTab ? m_cb.activePdfTab() : nullptr;
     const bool ready = ed && m_cb.isActiveReady();
     const bool edWritable = ready && !ed->isReadOnly();
 
@@ -1505,6 +1511,13 @@ void EditMenuController::refreshEnabledState()
         m_copyAct->setEnabled(le->hasSelectedText());
         m_pasteAct->setEnabled(w && clipHasText);
         m_selectAllAct->setEnabled(!le->text().isEmpty());
+    } else if (pdfTab) {
+        m_undoAct->setEnabled(false);
+        m_redoAct->setEnabled(false);
+        m_cutAct->setEnabled(false);
+        m_copyAct->setEnabled(pdfTab->pdfView() && pdfTab->pdfView()->hasSelection());
+        m_pasteAct->setEnabled(false);
+        m_selectAllAct->setEnabled(false);
     } else {
         m_undoAct->setEnabled(edWritable && ed->isUndoAvailable());
         m_redoAct->setEnabled(edWritable && ed->isRedoAvailable());
@@ -1514,10 +1527,11 @@ void EditMenuController::refreshEnabledState()
         m_selectAllAct->setEnabled(ready && ed->length() > 0);
     }
 
-    m_findAct->setEnabled(ready);
-    m_findNextAct->setEnabled(ready);
-    m_findPrevAct->setEnabled(ready);
-    m_gotoLineAct->setEnabled(ready);
+    const bool canFindOrGoto = ready || (pdfTab != nullptr);
+    m_findAct->setEnabled(canFindOrGoto);
+    m_findNextAct->setEnabled(canFindOrGoto);
+    m_findPrevAct->setEnabled(canFindOrGoto);
+    m_gotoLineAct->setEnabled(canFindOrGoto);
     m_replaceAct->setEnabled(edWritable);
     m_commentAct->setEnabled(edWritable);
 }

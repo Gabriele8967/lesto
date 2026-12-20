@@ -3,6 +3,8 @@
 #include <QAbstractScrollArea>
 #include <QHash>
 #include <QImage>
+#include <QList>
+#include <QPolygonF>
 #include <QSet>
 #include <QSizeF>
 #include <QThread>
@@ -15,7 +17,12 @@
 
 class QPdfDocument;
 
-// Lavoratore che apre i PDF e disegna le pagine fuori dal thread grafico.
+struct PdfSearchHit {
+    int page = 0; // 0-based
+    QVector<QRectF> rects; // coordinate PDF in punti
+};
+
+// Lavoratore che apre i PDF, disegna le pagine, cerca testo ed estrae selezioni fuori dal thread grafico.
 class PdfRenderWorker : public QObject {
     Q_OBJECT
 public:
@@ -23,13 +30,17 @@ public:
     ~PdfRenderWorker() override;
 
 public slots:
-    void open(int docId, const QString &path);
+    void open(int docId, const QString &path, const QString &password = {});
     void render(int docId, int page, QSize pixelSize, quint64 generation);
+    void search(int docId, quint64 searchGen, const QString &query, std::shared_ptr<std::atomic<bool>> cancelFlag);
+    void selectText(int docId, quint64 selGen, int page, QPointF startPt, QPointF endPt);
     void close(int docId);
 
 signals:
-    void opened(int docId, const QVector<QSizeF> &pointSizes, const QString &error, double ms);
+    void opened(int docId, const QVector<QSizeF> &pointSizes, const QString &error, bool passwordRequired, double ms);
     void rendered(int docId, int page, const QImage &image, quint64 generation, double ms);
+    void searchCompleted(int docId, quint64 searchGen, const QVector<PdfSearchHit> &hits);
+    void textSelected(int docId, quint64 selGen, int page, const QString &text, const QList<QPolygonF> &bounds);
 
 private:
     QHash<int, QPdfDocument *> m_docs;
@@ -47,7 +58,13 @@ public:
     ~PdfView() override;
 
     // Carica il PDF di una revisione. editedAt: istante dell'ultimo tasto (per le misure).
-    void showRevision(const QString &pdfPath, quint64 rev, double editedAt, quint64 targetGen = 0);
+    void showRevision(const QString &pdfPath,
+                      quint64 rev,
+                      double editedAt,
+                      quint64 targetGen = 0,
+                      const QString &password = {});
+    // Imposta posizione iniziale (da sessione) prima del primo swap del documento.
+    void setInitialView(int page0, double zoom, bool fitWidth);
     // #19: invalida il PDF corrente al cambio documento principale così un errore immediato su B
     // non mostra il PDF di A come "Ultima versione valida".
     void clearDocument();
@@ -58,6 +75,22 @@ public:
     // Opzione pagina invertita (bianca di default anche in modalità scura).
     void setInvertPages(bool invert);
     bool invertPages() const { return m_invertPages; }
+
+    // Abilita selezione testo col mouse (per schede PDF standalone).
+    void setTextSelectionEnabled(bool enabled) { m_textSelectionEnabled = enabled; }
+    bool hasSelection() const { return !m_selectedText.isEmpty(); }
+    QString selectedText() const { return m_selectedText; }
+    void copySelection();
+    void clearSelection();
+
+    // Ricerca testo asincrona nel PDF (Ctrl+F / F3 / Shift+F3).
+    void searchText(const QString &query);
+    void nextSearchMatch();
+    void prevSearchMatch();
+    void clearSearch();
+    int searchMatchCount() const { return m_searchHits.size(); }
+    int searchCurrentIndex() const { return m_searchIndex; }
+    bool isSearching() const { return m_searching; }
 
     // Aggiorna i colori della cornice dal tema corrente.
     void applyTheme();
@@ -74,9 +107,11 @@ public:
     int pageCount() const { return int(m_cur.sizes.size()); }
     int currentPage() const;        // 0-based, pagina in alto nella vista
     double zoomFactor() const;      // 1.0 = 100%
-    bool fitWidth() const { return m_fitWidth; }
+    bool fitWidth() const { return m_fitMode == FitMode::FitWidth; }
+    bool fitPage() const { return m_fitMode == FitMode::FitPage; }
     void setZoomFactor(double z);
     void setFitWidth();
+    void setFitPage();
     void scrollToPage(int page, double fraction = 0);
     qint64 cachedImageBytes() const;
 
@@ -87,6 +122,11 @@ signals:
     // La revisione è visibile sullo schermo (emesso dopo il disegno).
     void revisionShown(quint64 rev, double editedAt, double shownAt);
     void loadFailed(quint64 rev, const QString &error);
+    void passwordRequired(quint64 rev);
+    void currentPageChanged(int page0, int totalPages);
+    void zoomChanged(double zoomFactor);
+    void searchResultsChanged(int currentIndex, int totalCount);
+    void selectionChanged(bool hasSelection);
     // SyncTeX inverse: Ctrl+clic su una pagina (page 1-based, x/y in punti tipografici dall'angolo in alto a sinistra).
     void syncTexClicked(int page1Based, double xPt, double yPt);
 
@@ -97,8 +137,12 @@ protected:
     void wheelEvent(QWheelEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
+    void mouseMoveEvent(QMouseEvent *) override;
+    void mouseReleaseEvent(QMouseEvent *) override;
 
 private:
+    enum class FitMode { Custom, FitWidth, FitPage };
+
     struct Doc {
         int id = 0;
         quint64 targetGen = 0;
@@ -109,10 +153,19 @@ private:
         QVector<QSizeF> sizes; // punti tipografici
         QHash<int, QImage> images;
         QHash<int, QSize> inflight; // pagina → dimensione richiesta
+
+        // Cache O(1)/O(log N) per layout su PDF con centinaia di pagine
+        double layoutScale = -1.0;
+        double maxPageWidthPt = 0.0;
+        double totalHeight = 0.0;
+        QVector<double> pageTops;
     };
 
-    void onOpened(int docId, const QVector<QSizeF> &sizes, const QString &error, double ms);
+    void onOpened(int docId, const QVector<QSizeF> &sizes, const QString &error, bool passwordNeeded, double ms);
     void onRendered(int docId, int page, const QImage &image, quint64 generation, double ms);
+    void onSearchCompleted(int docId, quint64 searchGen, const QVector<PdfSearchHit> &hits);
+    void onTextSelected(int docId, quint64 selGen, int page, const QString &text, const QList<QPolygonF> &bounds);
+    void ensureLayoutCache(const Doc &doc) const;
     void updateLayout();
     void requestPages(Doc &doc, bool prefetch);
     QPair<int, int> visibleRange(const Doc &doc, int scrollY) const;
@@ -122,9 +175,14 @@ private:
     double contentWidth(const Doc &doc) const;
     double scale() const { return m_scale; }
     void applyFitWidth(const Doc &doc);
+    void applyFitPage(const Doc &doc);
     void maybeSwap();
     void evict();
     void bumpGeneration();
+    void scrollToSearchHit(int index);
+    void requestSelectionAt(int page, QPointF startPt, QPointF endPt);
+    bool pointToPagePt(const QPointF &viewportPos, int &outPage, QPointF &outPt) const;
+    void emitPageIfChanged();
     QPair<int, double> anchor() const;
     int scrollYFor(const Doc &doc, int page, double fraction) const;
 
@@ -136,12 +194,39 @@ private:
     std::optional<Doc> m_next;
     int m_nextId = 1;
     double m_scale = 96.0 / 72.0; // pixel logici per punto
-    bool m_fitWidth = true;
+    FitMode m_fitMode = FitMode::FitWidth;
     bool m_invertPages = false;
     QString m_placeholder;
     std::optional<quint64> m_justSwapped;
     double m_swapEditedAt = 0;
     double m_renderMsForSwap = 0;
+
+    // Ripristino posizione iniziale (da sessione)
+    bool m_hasInitialView = false;
+    int m_initialPage = 0;
+    double m_initialZoom = 1.0;
+    bool m_initialFitWidth = true;
+    int m_lastEmittedPage = -1;
+    int m_lastEmittedTotal = -1;
+
+    // Ricerca asincrona nel PDF
+    quint64 m_searchGen = 0;
+    std::shared_ptr<std::atomic<bool>> m_searchCancel;
+    QString m_searchQuery;
+    bool m_searching = false;
+    QVector<PdfSearchHit> m_searchHits;
+    int m_searchIndex = -1;
+
+    // Selezione testo (Qt PDF 6.4)
+    bool m_textSelectionEnabled = false;
+    bool m_selecting = false;
+    int m_selPage = -1;
+    QPointF m_selStartPt;
+    QPointF m_selEndPt;
+    quint64 m_selGen = 0;
+    QString m_selectedText;
+    QList<QPolygonF> m_selectedBounds;
+    QTimer m_selThrottle;
 
     // SyncTeX evidenziazione temporanea + precedenza scorrimento manuale
     int m_highlightPage = -1; // 0-based

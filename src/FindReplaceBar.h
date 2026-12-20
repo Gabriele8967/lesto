@@ -14,6 +14,7 @@
 #include <memory>
 
 class LatexEditor;
+class PdfDocumentTab;
 class QLabel;
 class QLineEdit;
 class QMenu;
@@ -189,6 +190,7 @@ class EditMenuController : public QObject {
 public:
     struct Callbacks {
         std::function<LatexEditor *()> activeEditor;
+        std::function<PdfDocumentTab *()> activePdfTab;
         std::function<bool()> isActiveReady;
         std::function<void(bool replaceMode)> openFind;
         std::function<void()> findNext;

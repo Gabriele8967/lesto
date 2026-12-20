@@ -2,6 +2,7 @@
 
 #include "LanguageProfile.h"
 #include "LatexEditor.h"
+#include "PdfDocumentTab.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -510,6 +511,58 @@ DocumentId DocumentController::newUntitled(ProjectId ownerProjectId,
     return rec->id;
 }
 
+QWidget *DocumentRecord::tabWidget() const
+{
+    return editor ? static_cast<QWidget *>(editor.data()) : customWidget.data();
+}
+
+DocumentKind DocumentController::detectFileKind(const QString &absPath, qint64 *sizeOut)
+{
+    const QFileInfo fi(absPath);
+    if (sizeOut)
+        *sizeOut = fi.exists() ? fi.size() : -1;
+
+    const bool hasPdfExt = fi.suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0;
+    QFile f(absPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        // File illeggibile (permessi negati): lascialo gestire dal percorso Text -> LoadFailed (#3)
+        return DocumentKind::Text;
+    }
+    const QByteArray head = f.read(8192);
+    f.close();
+
+    // 1) PDF riconosciuto dal contenuto ("%PDF-" nei primi 1024 byte, Spec PDF §7.5.1),
+    //    oppure estensione .pdf (così i PDF corrotti/troncati mostrano comunque il messaggio chiaro del visualizzatore).
+    const QByteArray prefix1k = head.left(1024);
+    if (prefix1k.contains("%PDF-") || hasPdfExt)
+        return DocumentKind::Pdf;
+
+    if (head.isEmpty())
+        return DocumentKind::Text;
+
+    // 2) UTF-16 con BOM valido è un file di testo, NON binario!
+    if (head.size() >= 2) {
+        const unsigned char b0 = static_cast<unsigned char>(head[0]);
+        const unsigned char b1 = static_cast<unsigned char>(head[1]);
+        if ((b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF))
+            return DocumentKind::Text;
+    }
+
+    // 3) Presenza di byte NUL o alta percentuale di byte di controllo non stampabili -> binario
+    int ctrlCount = 0;
+    for (int i = 0; i < head.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(head[i]);
+        if (c == 0x00)
+            return DocumentKind::Binary;
+        if (c < 0x09 || (c >= 0x0E && c <= 0x1F) || c == 0x7F)
+            ++ctrlCount;
+    }
+    if (head.size() >= 32 && ctrlCount * 10 > head.size() * 3)
+        return DocumentKind::Binary;
+
+    return DocumentKind::Text;
+}
+
 DocumentId DocumentController::openFile(ProjectId ownerProjectId,
                                         const QString &ownerProjectDir,
                                         const QString &path,
@@ -534,16 +587,61 @@ DocumentId DocumentController::openFile(ProjectId ownerProjectId,
                     rec->editor->goToLine(targetLine, targetCol);
                 else
                     rec->editor->setFocus();
+            } else if (rec->customWidget) {
+                rec->customWidget->setFocus();
             }
         }
         return existing;
+    }
+
+    qint64 detectedSize = -1;
+    const DocumentKind kind = detectFileKind(canon, &detectedSize);
+
+    // File PDF o binari: scheda dedicata (mai caricati come testo modificabile, nessuna bozza!)
+    if (kind == DocumentKind::Pdf || kind == DocumentKind::Binary) {
+        if (reuseDocId != 0) {
+            if (DocumentRecord *cand = record(reuseDocId);
+                cand && cand->kind == DocumentKind::Text && cand->editor && !cand->editor->isModified() &&
+                !cand->hasRecoveredDraft && cand->loadState != LoadState::Loading) {
+                closeDocument(reuseDocId, true);
+            }
+        }
+        auto *rec = new DocumentRecord;
+        rec->id = m_nextId++;
+        rec->ownerProjectId = ownerProjectId;
+        rec->ownerProjectDir = ownerProjectDir;
+        rec->kind = kind;
+        rec->forceReadOnly = true;
+        rec->filePath = canon;
+        rec->isPreview = preview;
+        rec->loadState = LoadState::Ready;
+        rec->languageId = (kind == DocumentKind::Pdf) ? QStringLiteral("pdf") : QStringLiteral("binary");
+
+        if (kind == DocumentKind::Pdf) {
+            auto *pdfTab = new PdfDocumentTab(canon);
+            rec->customWidget = pdfTab;
+        } else {
+            auto *binW = new BinaryFilePlaceholder(canon, detectedSize);
+            const DocumentId docId = rec->id;
+            connect(binW, &BinaryFilePlaceholder::openAsReadOnlyTextRequested, this,
+                    [this, docId] { openBinaryAsReadOnlyText(docId); });
+            rec->customWidget = binW;
+        }
+
+        m_records.insert(rec->id, rec);
+        m_widgetToId.insert(rec->customWidget, rec->id);
+        m_order.push_back(rec->id);
+        emit documentCreated(rec->id, nullptr);
+        emit documentTitleChanged(rec->id);
+        emit documentReady(rec->id, 0, 0);
+        return rec->id;
     }
 
     DocumentRecord *rec = nullptr;
     bool reused = false;
     if (reuseDocId != 0) {
         rec = record(reuseDocId);
-        if (rec && rec->editor) {
+        if (rec && rec->kind == DocumentKind::Text && rec->editor) {
             reused = true;
             if (!rec->filePath.isEmpty())
                 unwatchFile(rec->filePath);
@@ -565,6 +663,8 @@ DocumentId DocumentController::openFile(ProjectId ownerProjectId,
 
     rec->ownerProjectId = ownerProjectId;
     rec->ownerProjectDir = ownerProjectDir;
+    rec->kind = DocumentKind::Text;
+    rec->forceReadOnly = false;
     rec->isBuiltinSample = false;
     rec->filePath = canon;
     rec->conflictRecoveryTitle.clear();
@@ -694,7 +794,7 @@ void DocumentController::startAsyncRead(DocumentId id,
         r->hasFormatMeta = true;
         r->decodeLossy = out.decoded.lossy;
 
-        if (out.decoded.lossy) {
+        if (out.decoded.lossy && !r->forceReadOnly) {
             // I4 (#8): byte non UTF-8 validi -> sola lettura + banner scelta codifica!
             r->loadState = LoadState::Ready;
             r->editor->setText(toDisplayText(out.decoded));
@@ -704,6 +804,20 @@ void DocumentController::startAsyncRead(DocumentId id,
             emit documentDecodeIssue(
                 id, tr("«%1» contiene byte non UTF-8: aperto in sola lettura per evitare corruzione.")
                         .arg(QFileInfo(expectedPath).fileName()));
+            emit documentTitleChanged(id);
+            emit documentLoadCompleted(id);
+            emit documentReady(id, targetLine, targetCol);
+            return;
+        }
+
+        if (r->forceReadOnly) {
+            // File binario aperto esplicitamente come testo in sola lettura (mai modificabile né salvabile)
+            r->decodeLossy = false;
+            r->editor->setReadOnly(true);
+            r->editor->setText(toDisplayText(out.decoded));
+            r->editor->setModified(false);
+            r->editor->setCursorPosition(0, 0);
+            r->loadState = LoadState::Ready;
             emit documentTitleChanged(id);
             emit documentLoadCompleted(id);
             emit documentReady(id, targetLine, targetCol);
@@ -988,10 +1102,42 @@ void DocumentController::promotePreview(DocumentId id)
     }
 }
 
+bool DocumentController::openBinaryAsReadOnlyText(DocumentId id)
+{
+    DocumentRecord *r = record(id);
+    if (!r || r->kind != DocumentKind::Binary || r->filePath.isEmpty())
+        return false;
+
+    QWidget *oldWidget = r->customWidget.data();
+    auto *ed = new LatexEditor;
+    ed->setLanguage(QStringLiteral("text"));
+    ed->setReadOnly(true);
+
+    if (oldWidget)
+        m_widgetToId.remove(oldWidget);
+    r->customWidget = nullptr;
+    r->editor = ed;
+    r->kind = DocumentKind::Text;
+    r->forceReadOnly = true;
+    r->languageId = QStringLiteral("text");
+    r->loadState = LoadState::Loading;
+    ++r->loadGen;
+    wireEditor(r);
+    m_widgetToId.insert(ed, id);
+
+    emit documentWidgetReplaced(id, oldWidget, ed);
+    if (oldWidget)
+        oldWidget->deleteLater();
+    emit documentTitleChanged(id);
+
+    startAsyncRead(id, r->ownerProjectDir, 0, 0);
+    return true;
+}
+
 void DocumentController::setLanguage(DocumentId id, const QString &langId, bool userChosen)
 {
     DocumentRecord *r = record(id);
-    if (!r || !r->editor)
+    if (!r || r->kind != DocumentKind::Text || !r->editor)
         return;
     r->languageId = langId.isEmpty() ? QStringLiteral("text") : langId;
     if (userChosen) {
@@ -1009,8 +1155,12 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
 {
     SaveResult res;
     DocumentRecord *r = record(id);
-    if (!r || !r->editor) {
-        res.error = tr("Documento non trovato.");
+    if (!r || r->kind != DocumentKind::Text || !r->editor) {
+        res.error = tr("Questo tipo di documento non può essere salvato come testo.");
+        return res;
+    }
+    if (r->forceReadOnly) {
+        res.error = tr("File binario aperto in sola lettura: il salvataggio è disabilitato.");
         return res;
     }
 
@@ -1194,7 +1344,7 @@ bool DocumentController::reloadFromDisk(DocumentId id)
 bool DocumentController::reopenWithEncoding(DocumentId id, TextEncoding enc, bool discardUnsavedConfirmed)
 {
     DocumentRecord *r = record(id);
-    if (!r || !r->editor || r->filePath.isEmpty())
+    if (!r || r->kind != DocumentKind::Text || r->forceReadOnly || !r->editor || r->filePath.isEmpty())
         return false;
     // N2 (c2.sh): NON scarta MAI modifiche non salvate o bozze recuperate senza conferma esplicita!
     if ((r->editor->isModified() || r->hasRecoveredDraft) && !discardUnsavedConfirmed)
@@ -1284,8 +1434,14 @@ bool DocumentController::onPathRenamed(const QString &oldPath, const QString &ne
         unwatchFile(prevPath);
         r->filePath = updated;
 
-        // N9: se la scheda era ancora in caricamento, incrementa generazione e riavvia lettura sul nuovo percorso!
-        if (r->loadState == LoadState::Loading) {
+        if (r->kind == DocumentKind::Pdf) {
+            if (auto *pdfTab = qobject_cast<PdfDocumentTab *>(r->customWidget.data()))
+                pdfTab->setFilePath(updated);
+        } else if (r->kind == DocumentKind::Binary) {
+            if (auto *binW = qobject_cast<BinaryFilePlaceholder *>(r->customWidget.data()))
+                binW->setFilePath(updated);
+        } else if (r->loadState == LoadState::Loading) {
+            // N9: se la scheda era ancora in caricamento, incrementa generazione e riavvia lettura sul nuovo percorso!
             ++r->loadGen;
             startAsyncRead(id, r->ownerProjectDir, 0, 0);
         } else {
@@ -1338,6 +1494,10 @@ void DocumentController::closeDocument(DocumentId id, bool discardDraft)
         m_widgetToId.remove(r->editor);
         delete r->editor;
     }
+    if (r->customWidget) {
+        m_widgetToId.remove(r->customWidget);
+        delete r->customWidget;
+    }
     delete r;
 }
 
@@ -1352,7 +1512,7 @@ void DocumentController::scheduleDraftAutosave()
 bool DocumentController::persistDraftFor(DocumentId id)
 {
     DocumentRecord *r = record(id);
-    if (!r || !r->editor)
+    if (!r || r->kind != DocumentKind::Text || r->forceReadOnly || !r->editor)
         return true;
     if (!r->editor->isModified() && !r->hasRecoveredDraft && !(r->filePath.isEmpty() && r->editor->length() > 0))
         return true;

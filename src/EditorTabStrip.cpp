@@ -35,7 +35,8 @@ DocumentId EditorTabStrip::activeDocId() const
 int EditorTabStrip::visualIndexOfDoc(DocumentId id) const
 {
     DocumentRecord *d = m_docs ? m_docs->record(id) : nullptr;
-    return (d && d->editor) ? indexOf(d->editor) : -1;
+    QWidget *w = d ? d->tabWidget() : nullptr;
+    return w ? indexOf(w) : -1;
 }
 
 QVector<DocumentId> EditorTabStrip::visualDocIds() const
@@ -51,13 +52,33 @@ QVector<DocumentId> EditorTabStrip::visualDocIds() const
 int EditorTabStrip::addDocumentTab(DocumentId id, bool activate)
 {
     DocumentRecord *d = m_docs ? m_docs->record(id) : nullptr;
-    if (!d || !d->editor)
+    QWidget *w = d ? d->tabWidget() : nullptr;
+    if (!d || !w)
         return -1;
-    const int idx = addTab(d->editor, tr("Senza nome %1").arg(d->id));
+    const int idx = addTab(w, tr("Senza nome %1").arg(d->id));
     updateDocumentTitle(id);
     if (activate)
         setCurrentIndex(idx);
     return idx;
+}
+
+void EditorTabStrip::replaceDocumentWidget(DocumentId id, QWidget *oldWidget, QWidget *newWidget)
+{
+    if (!oldWidget || !newWidget)
+        return;
+    const int idx = indexOf(oldWidget);
+    if (idx < 0)
+        return;
+    const bool wasCurrent = (currentIndex() == idx);
+    const QString txt = tabText(idx);
+    const QString tip = tabToolTip(idx);
+    QSignalBlocker b(this);
+    removeTab(idx);
+    insertTab(idx, newWidget, txt);
+    setTabToolTip(idx, tip);
+    if (wasCurrent)
+        setCurrentIndex(idx);
+    updateDocumentTitle(id);
 }
 
 void EditorTabStrip::removeDocumentTab(DocumentId id)
@@ -82,6 +103,8 @@ void EditorTabStrip::updateDocumentTitle(DocumentId id)
         title += tr(" (caricamento…)");
     else if (d->loadState == LoadState::LoadFailed)
         title += tr(" [non leggibile]");
+    if (d->kind == DocumentKind::Text && d->forceReadOnly)
+        title += tr(" [sola lettura]");
     if (d->editor && d->editor->isModified())
         title = QStringLiteral("● ") + title;
     setTabText(idx, title);
@@ -97,13 +120,15 @@ DocumentId EditorTabStrip::findReusableDocForOpen(bool preview) const
     if (preview) {
         for (DocumentId id : m_docs->allDocumentIds()) {
             const DocumentRecord *r = m_docs->record(id);
-            if (r && r->isPreview && r->editor && !r->editor->isModified() && r->loadState != LoadState::Loading)
+            if (r && r->isPreview && r->kind == DocumentKind::Text && r->editor && !r->editor->isModified() &&
+                r->loadState != LoadState::Loading)
                 return r->id;
         }
     }
     if (count() == 1) {
-        if (DocumentRecord *only = m_docs->record(docIdAt(0)); only && only->filePath.isEmpty() && only->editor &&
-            only->editor->length() == 0 && !only->editor->isModified() && !only->hasRecoveredDraft) {
+        if (DocumentRecord *only = m_docs->record(docIdAt(0)); only && only->kind == DocumentKind::Text &&
+            only->filePath.isEmpty() && only->editor && only->editor->length() == 0 && !only->editor->isModified() &&
+            !only->hasRecoveredDraft) {
             return only->id;
         }
     }

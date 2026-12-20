@@ -1,6 +1,7 @@
 #include "SessionCoordinator.h"
 
 #include "LatexEditor.h"
+#include "PdfDocumentTab.h"
 #include "ProjectContext.h"
 
 SessionCoordinator::SessionCoordinator(QString instanceId,
@@ -73,8 +74,13 @@ void SessionCoordinator::persistNow(const QVector<DocumentId> &visualOrderIds,
         ts.draftId = d->draftId;
         ts.languageId = d->languageId;
         ts.isPreview = d->isPreview;
-        if (d->editor)
+        if (d->editor) {
             d->editor->getCursorPosition(&ts.cursorLine, &ts.cursorCol);
+        } else if (auto *pdfTab = qobject_cast<PdfDocumentTab *>(d->customWidget.data())) {
+            ts.pdfPage = pdfTab->currentPage();
+            ts.pdfZoom = pdfTab->zoomFactor();
+            ts.pdfFitWidth = pdfTab->fitWidth();
+        }
         st.tabs.push_back(ts);
     }
 

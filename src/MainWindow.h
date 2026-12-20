@@ -23,6 +23,7 @@ class LatexCoordinator;
 class LatexEditor;
 class LspManager;
 class NotificationBanners;
+class PdfDocumentTab;
 class PdfPreviewPane;
 class PdfView;
 class QuickOpenDialog;
@@ -101,6 +102,7 @@ public:
     void applyTheme();
 
     LatexEditor *editor() const;
+    PdfDocumentTab *activePdfTab() const;
     FindReplaceBar *findReplaceBar() const { return m_findBar; }
     void openFindBar(bool replaceMode = false);
     void openGotoLineDialog();

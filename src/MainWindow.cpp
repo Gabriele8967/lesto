@@ -12,6 +12,7 @@
 #include "LatexEditor.h"
 #include "LspClient.h"
 #include "NotificationBanners.h"
+#include "PdfDocumentTab.h"
 #include "PdfPreviewPane.h"
 #include "PdfView.h"
 #include "QuickOpenDialog.h"
@@ -89,14 +90,25 @@ void MainWindow::wireCoordinators()
 {
     connect(m_docs, &DocumentController::documentCreated, this, [this](DocumentId id, LatexEditor *) {
         DocumentRecord *d = m_docs->record(id);
-        if (!d || !d->editor)
+        if (!d || !d->tabWidget())
             return;
         m_tabs->addDocumentTab(id, true);
-        if (m_editMenu)
-            d->editor->setAutoCloseEnabled(m_editMenu->isAutoCloseChecked());
-        m_runCoord->wireEditorLspSignals(d, [this](int line, int col) { syncTexForwardAt(line, col, false); });
+        if (d->editor) {
+            if (m_editMenu)
+                d->editor->setAutoCloseEnabled(m_editMenu->isAutoCloseChecked());
+            m_runCoord->wireEditorLspSignals(d, [this](int line, int col) { syncTexForwardAt(line, col, false); });
+        } else if (auto *pdfTab = qobject_cast<PdfDocumentTab *>(d->customWidget.data())) {
+            connect(pdfTab, &PdfDocumentTab::viewStateChanged, m_session, &SessionCoordinator::schedulePersist);
+        }
         m_session->recordMru(id);
     });
+
+    connect(m_docs, &DocumentController::documentWidgetReplaced, this,
+            [this](DocumentId id, QWidget *oldWidget, QWidget *newWidget) {
+                m_tabs->replaceDocumentWidget(id, oldWidget, newWidget);
+                if (DocumentRecord *d = m_docs->record(id); d && d->editor && id == m_tabs->activeDocId())
+                    activateReadyDocument(d, false);
+            });
 
     connect(m_docs, &DocumentController::documentReused, this, [this](DocumentId id) {
         m_tabs->updateDocumentTitle(id);
@@ -519,10 +531,17 @@ void MainWindow::buildMenus()
     m_editMenu = new EditMenuController(
         edit,
         {[this] { return editor(); },
+         [this] { return activePdfTab(); },
          [this] { return activeTab() && activeTab()->loadState == LoadState::Ready; },
          [this](bool rep) { openFindBar(rep); },
-         [this] { if (LatexEditor *ed = editor()) { ensureFindBar()->attachEditor(ed); m_findBar->findNext(); } },
-         [this] { if (LatexEditor *ed = editor()) { ensureFindBar()->attachEditor(ed); m_findBar->findPrevious(); } },
+         [this] {
+             if (PdfDocumentTab *pt = activePdfTab()) { pt->findNext(); return; }
+             if (LatexEditor *ed = editor()) { ensureFindBar()->attachEditor(ed); m_findBar->findNext(); }
+         },
+         [this] {
+             if (PdfDocumentTab *pt = activePdfTab()) { pt->findPrevious(); return; }
+             if (LatexEditor *ed = editor()) { ensureFindBar()->attachEditor(ed); m_findBar->findPrevious(); }
+         },
          [this] { openGotoLineDialog(); },
          [this] { openQuickOpen(); },
          [this] {
@@ -588,6 +607,8 @@ void MainWindow::buildMenus()
     m_invertPdfAction->setCheckable(true);
     connect(m_invertPdfAction, &QAction::toggled, this, [this](bool on) {
         m_pdfPane->setInvertPagesChecked(on);
+        if (PdfDocumentTab *pt = activePdfTab())
+            pt->setInvertPages(on);
         QSettings().setValue(QStringLiteral("pdf/invertPages"), on);
     });
 
@@ -702,6 +723,8 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
     for (const TabSessionState &ts : prev.tabs) {
         if (!ts.filePath.isEmpty() && QFileInfo::exists(ts.filePath)) {
             openFile(ts.filePath, m_project->isTrusted(), ts.isPreview, ts.cursorLine + 1, ts.cursorCol);
+            if (PdfDocumentTab *pt = activePdfTab(); pt && (ts.pdfPage > 0 || !ts.pdfFitWidth))
+                pt->setInitialView(ts.pdfPage, ts.pdfZoom, ts.pdfFitWidth);
             openedAny = true;
         }
     }
@@ -759,6 +782,8 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         activateReadyDocument(d, false);
         if (d->editor)
             d->editor->setFocus();
+        else if (d->customWidget)
+            d->customWidget->setFocus();
         emit fileOpened();
     }
     m_session->schedulePersist();
@@ -789,8 +814,12 @@ void MainWindow::activateReadyDocument(DocumentRecord *d, bool interactiveAmbigu
     updateTopBar();
     updateBannersForDoc(d);
     updateLatexVisibilityForCurrentTab();
-    if (m_findBar)
-        m_findBar->attachEditor(d->editor.data());
+    if (m_findBar) {
+        if (d->editor)
+            m_findBar->attachEditor(d->editor.data());
+        else
+            m_findBar->closeBar();
+    }
     if (m_editMenu)
         m_editMenu->refreshEnabledState();
     if (d->loadState != LoadState::Ready || !d->editor)
@@ -861,6 +890,23 @@ void MainWindow::resizeEvent(QResizeEvent *e)
 void MainWindow::updateTopBar()
 {
     DocumentRecord *d = activeTab();
+    const bool nonText = d && d->kind != DocumentKind::Text;
+    if (nonText) {
+        m_langBtn->setText(d->kind == DocumentKind::Pdf ? tr("PDF") : tr("Binario"));
+        m_langBtn->setEnabled(false);
+        m_runAction->setText(tr("Esegui"));
+        m_runAction->setEnabled(false);
+        if (m_runBtn) {
+            m_runBtn->setText(m_runAction->text());
+            m_runBtn->setEnabled(false);
+        }
+        m_banners->hideToolWarning();
+        return;
+    }
+    m_langBtn->setEnabled(true);
+    m_runAction->setEnabled(true);
+    if (m_runBtn)
+        m_runBtn->setEnabled(true);
     const LanguageProfile *p = LanguageRegistry::instance().findById(d ? d->languageId : QStringLiteral("text"));
     m_langBtn->setText((p ? p->label : tr("Testo semplice")) + QStringLiteral(" ▾"));
 
@@ -933,6 +979,8 @@ bool MainWindow::saveTab(int index, bool saveAs)
 {
     const DocumentId id = m_tabs->docIdAt(index);
     if (id == 0)
+        return false;
+    if (const DocumentRecord *r = m_docs->record(id); !r || r->kind != DocumentKind::Text || r->forceReadOnly)
         return false;
     QString statusMsg;
     const bool ok = DocumentDialogs::saveInteractive(this, m_docs, id, projectDir(), saveAs, m_dialogHooks, &statusMsg);
@@ -1042,12 +1090,20 @@ FindReplaceBar *MainWindow::ensureFindBar()
 
 void MainWindow::openFindBar(bool replaceMode)
 {
+    if (PdfDocumentTab *pt = activePdfTab()) {
+        pt->openSearchBar();
+        return;
+    }
     if (DocumentRecord *d = activeTab(); d && d->loadState == LoadState::Ready && d->editor)
         ensureFindBar()->openForEditor(d->editor.data(), replaceMode && !d->editor->isReadOnly());
 }
 
 void MainWindow::openGotoLineDialog()
 {
+    if (PdfDocumentTab *pt = activePdfTab()) {
+        pt->focusPageJump();
+        return;
+    }
     if (DocumentRecord *d = activeTab(); d && d->loadState == LoadState::Ready && d->editor)
         GotoLineDialog(d->editor.data(), this).exec();
 }
@@ -1068,6 +1124,8 @@ void MainWindow::openQuickOpen()
 
 void MainWindow::openLanguageSelector()
 {
+    if (const DocumentRecord *cur = activeTab(); cur && cur->kind != DocumentKind::Text)
+        return;
     if (!m_langPopup) {
         m_langPopup = new LanguageSelectorPopup(this);
         connect(m_langPopup, &LanguageSelectorPopup::languageSelected, this, [this](const QString &id) {
@@ -1237,6 +1295,7 @@ EditorTab *MainWindow::activeTab() { return m_docs->record(m_tabs->activeDocId()
 const EditorTab *MainWindow::activeTab() const { return m_docs->record(m_tabs->activeDocId()); }
 EditorTab *MainWindow::tabAt(int index) { return m_docs->record(m_tabs->docIdAt(index)); }
 LatexEditor *MainWindow::editor() const { return activeTab() ? activeTab()->editor.data() : nullptr; }
+PdfDocumentTab *MainWindow::activePdfTab() const { return activeTab() ? qobject_cast<PdfDocumentTab *>(activeTab()->customWidget.data()) : nullptr; }
 bool MainWindow::fileLoaded() const { return activeTab() && !activeTab()->filePath.isEmpty() && activeTab()->loadState == LoadState::Ready; }
 PdfView *MainWindow::pdfView() const { return m_pdfPane->pdfView(); }
 FileExplorer *MainWindow::fileExplorer() const { return m_sidebar->explorer(); }

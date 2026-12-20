@@ -59,6 +59,7 @@ add_library(lesto_core STATIC
   src/LspClient.cpp
   src/MainWindow.cpp
   src/NotificationBanners.cpp
+  src/PdfDocumentTab.cpp
   src/PdfPreviewPane.cpp
   src/PdfView.cpp
   src/PreviewController.cpp

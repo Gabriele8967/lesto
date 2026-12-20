@@ -12,6 +12,9 @@ struct TabSessionState {
     int cursorLine = 0;
     int cursorCol = 0;
     bool isPreview = false;
+    int pdfPage = 0;
+    double pdfZoom = 1.0;
+    bool pdfFitWidth = true;
 };
 
 struct ProjectSessionState {

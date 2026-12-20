@@ -25,6 +25,7 @@ using ProjectId = quint64;  // 0 = Scratch / file esterno; > 0 = progetto aperto
 enum class TextEncoding { Utf8, Utf16LE, Utf16BE, Windows1252, Latin1 };
 enum class EolStyle { LF, CRLF, CR, Mixed };
 enum class LoadState { Unloaded, Loading, Ready, LoadFailed };
+enum class DocumentKind { Text, Pdf, Binary };
 
 struct DiskVersion {
     quint64 dev = 0;
@@ -56,7 +57,9 @@ struct DocumentRecord {
     DocumentId id = 0;
     ProjectId ownerProjectId = 0;
     QString ownerProjectDir;  // radice canonica del progetto proprietario (vuota se scratch/esterno)
+    DocumentKind kind = DocumentKind::Text;
     bool isBuiltinSample = false;
+    bool forceReadOnly = false; // true per file binari aperti esplicitamente in sola lettura
 
     QString filePath;         // percorso canonico assoluto (vuoto se foglio senza nome o copia di recupero)
     QString draftId;          // ID bozza locale nell'istanza corrente
@@ -66,6 +69,9 @@ struct DocumentRecord {
 
     QString languageId;
     QPointer<LatexEditor> editor;
+    QPointer<QWidget> customWidget; // PdfDocumentTab* per PDF, BinaryFilePlaceholder* per binari
+
+    QWidget *tabWidget() const;
 
     LoadState loadState = LoadState::Unloaded;
     quint64 loadGen = 0;
@@ -133,6 +139,11 @@ public:
     static QString eolToName(EolStyle eol);
     static std::optional<EolStyle> eolFromName(const QString &name);
     static QString appendDefaultExtensionIfMissing(const QString &path, const QString &languageId);
+    // Riconosce PDF (da magic "%PDF-" o estensione .pdf) e altri file binari leggendo solo i primi 8 KB.
+    static DocumentKind detectFileKind(const QString &absPath, qint64 *sizeOut = nullptr);
+
+    // Converte una scheda binaria in vista testo in sola lettura (mai salvabile, nessuna bozza).
+    bool openBinaryAsReadOnlyText(DocumentId id);
 
     // Creazione / apertura / recupero.
     DocumentId newUntitled(ProjectId ownerProjectId,
@@ -217,6 +228,7 @@ public:
 signals:
     void documentCreated(DocumentId id, LatexEditor *editor);
     void documentReused(DocumentId id);
+    void documentWidgetReplaced(DocumentId id, QWidget *oldWidget, QWidget *newWidget);
     void documentClosing(DocumentId id, const QString &oldPath, const QString &langId, ProjectId ownerProjectId);
     void documentLoadCompleted(DocumentId id);
     void documentReady(DocumentId id, int targetLine, int targetCol);

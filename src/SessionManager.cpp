@@ -202,6 +202,9 @@ static ProjectSessionState parseSessionJsonFile(const QString &filePath, const Q
         t.cursorLine = o.value(QStringLiteral("cursorLine")).toInt(0);
         t.cursorCol = o.value(QStringLiteral("cursorCol")).toInt(0);
         t.isPreview = o.value(QStringLiteral("isPreview")).toBool(false);
+        t.pdfPage = o.value(QStringLiteral("pdfPage")).toInt(0);
+        t.pdfZoom = o.value(QStringLiteral("pdfZoom")).toDouble(1.0);
+        t.pdfFitWidth = o.value(QStringLiteral("pdfFitWidth")).toBool(true);
         st.tabs.push_back(t);
     }
     return st;
@@ -243,6 +246,11 @@ void SessionManager::saveProjectSession(const ProjectSessionState &state, const 
         o.insert(QStringLiteral("cursorLine"), t.cursorLine);
         o.insert(QStringLiteral("cursorCol"), t.cursorCol);
         o.insert(QStringLiteral("isPreview"), t.isPreview);
+        if (t.languageId == QLatin1String("pdf") || t.pdfPage > 0 || !t.pdfFitWidth) {
+            o.insert(QStringLiteral("pdfPage"), t.pdfPage);
+            o.insert(QStringLiteral("pdfZoom"), t.pdfZoom);
+            o.insert(QStringLiteral("pdfFitWidth"), t.pdfFitWidth);
+        }
         tabs.append(o);
     }
     root.insert(QStringLiteral("tabs"), tabs);

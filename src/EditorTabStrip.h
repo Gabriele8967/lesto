@@ -19,6 +19,7 @@ public:
     QVector<DocumentId> visualDocIds() const;
 
     int addDocumentTab(DocumentId id, bool activate);
+    void replaceDocumentWidget(DocumentId id, QWidget *oldWidget, QWidget *newWidget);
     void removeDocumentTab(DocumentId id);
     void updateDocumentTitle(DocumentId id);
 
