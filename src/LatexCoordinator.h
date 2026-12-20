@@ -8,6 +8,7 @@
 #include <QString>
 
 #include <functional>
+#include <optional>
 
 class PdfView;
 class ProjectContext;
@@ -46,9 +47,13 @@ public:
 
     void configureProjectForDoc(DocumentRecord *doc, bool interactiveAmbiguity = true);
     void chooseMainDocumentInteractive(DocumentRecord *doc);
+    void notifyActiveSourceEdited(DocumentRecord *doc);
     void setRememberedMain(const QString &chapterRelPath, const QString &mainRelPath);
     void loadBibKeysForDoc(DocumentRecord *doc);
     QHash<QString, QByteArray> openLatexOverlays() const;
+    quint64 currentTargetRev() const { return m_targetSourceRev; }
+    bool hasPendingExport() const { return m_pendingExport.has_value(); }
+    void cancelPendingExport() { m_pendingExport.reset(); }
 
     bool isSyncTexMapStale() const;
     void syncTexForwardAt(int line1Based, int col0Based, bool isAutomatic = false);
@@ -92,6 +97,17 @@ private:
     bool m_errorIsWarning = false;
     double m_lastVisibleMs = -1;
     quint64 m_lastShownRev = 0;
-    bool m_exportRequested = false;
+    quint64 m_targetSourceRev = 0; // #19: revisione monotona dell'insieme sorgenti del target corrente
+
+    // N5: ogni esportazione è legata a (requestId, targetGen, projectDir, mainRelPath)
+    struct PendingExport {
+        quint64 requestId = 0;
+        quint64 targetGen = 0;
+        QString projectDir;
+        QString mainRelPath;
+        quint64 requestedRev = 0;
+    };
+    std::optional<PendingExport> m_pendingExport;
+    quint64 m_nextExportId = 1;
     QString m_exportPathOverride;
 };

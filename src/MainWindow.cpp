@@ -121,12 +121,12 @@ void MainWindow::wireCoordinators()
         }
     });
 
-    connect(m_docs, &DocumentController::documentEdited, this, [this](DocumentId id, quint64 rev) {
+    connect(m_docs, &DocumentController::documentEdited, this, [this](DocumentId id, quint64) {
         DocumentRecord *rec = m_docs->record(id);
         if (!rec || !rec->editor || id != m_tabs->activeDocId() || rec->loadState != LoadState::Ready)
             return;
         if (rec->editor->isLatex()) {
-            m_latex->preview()->notifyEdit(rev);
+            m_latex->notifyActiveSourceEdited(rec);
             m_pdfPane->setSyncStaleVisible(m_latex->isSyncTexMapStale());
         } else {
             m_runCoord->scheduleLspDidChange();
@@ -810,7 +810,7 @@ void MainWindow::activateReadyDocument(DocumentRecord *d, bool interactiveAmbigu
     if (d->loadState != LoadState::Ready || !d->editor)
         return;
     if (d->editor->isLatex()) {
-        if (isProjectTrusted() || d->isBuiltinSample || m_project->isScratch())
+        if (d->filePath.isEmpty() || isProjectTrusted() || d->isBuiltinSample || m_project->isScratch())
             m_latex->configureProjectForDoc(d, interactiveAmbiguity);
     } else {
         m_runCoord->ensureLspForDoc(d);
@@ -1128,8 +1128,12 @@ void MainWindow::onRunOrCompile()
     if (!d || !d->editor)
         return;
     if (d->editor->isLatex()) {
-        if (!d->isBuiltinSample && !isProjectTrusted() && !m_project->isScratch() && !askProjectTrustInteractive())
+        if (!d->filePath.isEmpty() && !d->isBuiltinSample && !isProjectTrusted() && !m_project->isScratch() &&
+            !askProjectTrustInteractive())
             return;
+        // N8 (d2.sh / c3.sh): abilita e configura il target privato per fogli LaTeX scratch / senza progetto!
+        if (d->filePath.isEmpty() || m_project->isScratch())
+            m_latex->configureProjectForDoc(d, false);
         m_latex->preview()->requestFull();
         return;
     }
@@ -1142,9 +1146,10 @@ void MainWindow::setTrusted(bool trusted)
     if (trusted && !m_project->isScratch())
         m_project->grantTrust(true);
     const bool isTrusted = isProjectTrusted();
-    const bool sampleActive = activeTab() && activeTab()->isBuiltinSample;
-    m_latex->preview()->setEnabled(isTrusted || sampleActive);
-    m_banners->setTrustBannerVisible(!m_project->isScratch() && !isTrusted && !sampleActive);
+    const bool sampleOrScratch =
+        activeTab() && (activeTab()->isBuiltinSample || activeTab()->filePath.isEmpty() || m_project->isScratch());
+    m_latex->preview()->setEnabled(isTrusted || sampleOrScratch);
+    m_banners->setTrustBannerVisible(!m_project->isScratch() && !isTrusted && !sampleOrScratch);
     if (isTrusted && !m_project->isScratch()) {
         const QString dir = m_project->canonicalRoot();
         m_sidebar->gitPanel()->setProjectContext(m_project->id(), dir, true);
@@ -1245,26 +1250,10 @@ QString MainWindow::gitButtonText() const { return m_gitBtn ? m_gitBtn->text() :
 void MainWindow::setAutoSaveBeforeRunForTest(bool on) { m_runCoord->setAutoSaveBeforeRunForTest(on); }
 void MainWindow::setSaveAsHooksForTest(std::function<QString(const QString &)> pickPath,
                                        std::function<bool(const QString &)> confirmOverwrite)
-{
-    m_dialogHooks.saveAsPick = std::move(pickPath);
-    m_dialogHooks.saveAsConfirmOverwrite = std::move(confirmOverwrite);
-}
-void MainWindow::setEncodingDiscardConfirmHookForTest(std::function<bool()> confirm)
-{
-    m_dialogHooks.confirmEncodingDiscard = std::move(confirm);
-}
-void MainWindow::setConflictActionHookForTest(std::function<int(const QString &, const QString &)> hook)
-{
-    m_dialogHooks.conflictAction = std::move(hook);
-}
-void MainWindow::setSimulatedDelay(int ms)
-{
-    m_latex->setSimulatedDelay(ms);
-    if (m_slowAction) {
-        QSignalBlocker b(m_slowAction);
-        m_slowAction->setChecked(ms > 0);
-    }
-}
+{ m_dialogHooks.saveAsPick = std::move(pickPath); m_dialogHooks.saveAsConfirmOverwrite = std::move(confirmOverwrite); }
+void MainWindow::setEncodingDiscardConfirmHookForTest(std::function<bool()> confirm) { m_dialogHooks.confirmEncodingDiscard = std::move(confirm); }
+void MainWindow::setConflictActionHookForTest(std::function<int(const QString &, const QString &)> hook) { m_dialogHooks.conflictAction = std::move(hook); }
+void MainWindow::setSimulatedDelay(int ms) { m_latex->setSimulatedDelay(ms); if (m_slowAction) { QSignalBlocker b(m_slowAction); m_slowAction->setChecked(ms > 0); } }
 void MainWindow::setExportPathForTest(const QString &path) { m_latex->setExportPathForTest(path); }
 void MainWindow::exportPdf() { m_latex->exportPdf(); }
 void MainWindow::syncTexForwardAt(int line1Based, int col0Based, bool isAutomatic) { m_latex->syncTexForwardAt(line1Based, col0Based, isAutomatic); }

@@ -1901,6 +1901,130 @@ private slots:
                  }, 5000),
                  qPrintable("Dopo la rimozione della spunta il diff non si è aggiornato:\n" + win.gitDiffView()->toPlainText()));
     }
+
+    // #19: (a) Due capitoli nello stesso main (capA rev alta -> capB rev bassa): la modifica su capB
+    // NON viene scartata; (b) cambiando main verso un file rotto, il PDF vecchio di A viene invalidato!
+    void latex19_multiChapterMonotonicRevAndStalePdfCleared()
+    {
+        QTemporaryDir proj;
+        const QString mainTex = proj.path() + "/tesi.tex";
+        const QString capA = proj.path() + "/capA.tex";
+        const QString capB = proj.path() + "/capB.tex";
+        const QString rotto = proj.path() + "/rotto.tex";
+        writeBytes(mainTex, "\\documentclass{article}\n\\begin{document}\n\\input{capA}\n\\input{capB}\n\\end{document}\n");
+        writeBytes(capA, "Capitolo A iniziale.\n");
+        writeBytes(capB, "Capitolo B iniziale.\n");
+        writeBytes(rotto, "\\documentclass{article}\n\\begin{document}\n\\undefinedcmdxyz{1\n\\end{document}\n");
+
+        MainWindow win;
+        win.resize(1200, 800);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), true);
+
+        // 1) Apre capA e fa 10 modifiche così la sua revisione supera ampiamente quella di capB
+        win.openFile(capA, true, false);
+        QVERIFY(spinUntil([&] { return win.fileLoaded(); }, 3000));
+        for (int i = 0; i < 10; ++i)
+            QTest::keyClicks(win.editor(), "x");
+        QVERIFY(win.editor()->revision() >= 10);
+        QVERIFY(spinUntil([&] { return win.pdfView()->hasDocument() && win.preview()->state() == PreviewController::State::Idle; }, 15000));
+        const quint64 revAfterA = win.pdfView()->displayedRevision();
+        QVERIFY(revAfterA >= 10);
+
+        // 2) Passa a capB (stesso main tesi.tex, revisione editor bassa = 1) e digita UNA modifica!
+        win.openFile(capB, true, false);
+        QVERIFY(spinUntil([&] { return win.fileLoaded(); }, 3000));
+        QVERIFY(win.editor()->revision() < revAfterA);
+        QTest::keyClicks(win.editor(), "CapitoloBMod19");
+        QVERIFY2(spinUntil([&] {
+                     return win.preview()->state() == PreviewController::State::Idle &&
+                            win.pdfView()->displayedRevision() > revAfterA && win.lastResult().ok;
+                 }, 15000),
+                 "La modifica su capB (revisione editor più bassa di capA sullo stesso main) è stata scartata!");
+
+        // 3) Cambia documento principale verso rotto.tex (che fallisce subito): il PDF di tesi.tex DEVE sparire!
+        win.openFile(rotto, true, false);
+        QVERIFY(spinUntil([&] { return win.fileLoaded(); }, 3000));
+        QVERIFY(spinUntil([&] {
+            return win.preview()->mainRelPath() == QLatin1String("rotto.tex") &&
+                   win.preview()->state() == PreviewController::State::Idle && !win.lastResult().ok;
+        }, 15000));
+        QVERIFY2(!win.pdfView()->hasDocument(),
+                 "Cambiando verso un documento LaTeX rotto è rimasto visibile il vecchio PDF del documento precedente!");
+        QVERIFY2(!win.statusText().contains(QLatin1String("Ultima versione valida")),
+                 qPrintable("Stato errato su documento rotto: " + win.statusText()));
+    }
+
+    // N5: Un'esportazione PDF chiesta su A NON deve mai essere soddisfatta dalla compilazione F5 di B!
+    void new5_exportCancelledOnTargetSwitch()
+    {
+        QTemporaryDir proj;
+        const QString fA = proj.path() + "/a.tex";
+        const QString fB = proj.path() + "/b.tex";
+        const QString outA = proj.path() + "/export_A.pdf";
+        writeBytes(fA, "\\documentclass{article}\n\\begin{document}\nDoc A\n\\end{document}\n");
+        writeBytes(fB, "\\documentclass{article}\n\\begin{document}\nDoc B\n\\end{document}\n");
+
+        MainWindow win;
+        win.resize(1200, 800);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), true);
+
+        win.openFile(fA, true, false);
+        QVERIFY(spinUntil([&] { return win.fileLoaded(); }, 3000));
+        win.setSimulatedDelay(1500);
+        win.setExportPathForTest(outA);
+        win.exportPdf();
+
+        // Prima che A consegni, passa subito a B, toglie il ritardo e lancia F5 (Full) su B!
+        win.openFile(fB, true, false);
+        QVERIFY(spinUntil([&] { return win.fileLoaded(); }, 3000));
+        win.setSimulatedDelay(0);
+        win.preview()->requestFull();
+        QVERIFY(spinUntil([&] {
+            return win.preview()->mainRelPath() == QLatin1String("b.tex") &&
+                   win.lastResult().kind == CompileResult::Full && win.lastResult().ok &&
+                   win.preview()->state() == PreviewController::State::Idle;
+        }, 20000));
+
+        QVERIFY2(!QFileInfo::exists(outA),
+                 "L'esportazione PDF richiesta per A è stata soddisfatta erroneamente dalla compilazione F5 di B!");
+    }
+
+    // N8 (d2.sh / c3.sh): Foglio LaTeX senza progetto (scratch) compila realmente con F5 producendo il PDF!
+    void new8_scratchLatexWithoutProjectCompilesWithF5()
+    {
+        MainWindow win;
+        win.resize(1200, 800);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+
+        // 1) Scrive sorgente LaTeX nel foglio vuoto senza progetto: viene proposto "latex"
+        win.editor()->setText("\\documentclass{article}\n\\begin{document}\nProva scratch N8\n\\end{document}\n");
+        QCOMPARE(win.activeTab()->proposedLanguageId, QStringLiteral("latex"));
+
+        // 2) Accetta LaTeX (come clic su "Usa LaTeX" in d2.sh o Ctrl+L in c3.sh)
+        win.setActiveTabLanguage(QStringLiteral("latex"));
+        QVERIFY(win.preview()->isEnabled());
+        QVERIFY(!win.statusText().contains(QLatin1String("disattivata")));
+
+        // 3) Preme F5 reale: deve produrre un PDF valido (Full)
+        QAction *runAct = nullptr;
+        for (QAction *a : win.findChildren<QAction *>())
+            if (a->shortcut() == QKeySequence(Qt::Key_F5)) { runAct = a; break; }
+        QVERIFY(runAct != nullptr);
+        runAct->trigger();
+
+        QVERIFY2(spinUntil([&] {
+                     return win.lastResult().ok && win.lastResult().kind == CompileResult::Full &&
+                            win.pdfView()->hasDocument() && QFileInfo::exists(win.lastResult().pdfPath);
+                 }, 20000),
+                 qPrintable("F5 su foglio LaTeX senza progetto non ha prodotto il PDF! Stato: " + win.statusText() +
+                            " errore: " + win.lastResult().failure));
+        QVERIFY(readBytes(win.lastResult().pdfPath).startsWith("%PDF-"));
+    }
 };
 
 int main(int argc, char **argv)

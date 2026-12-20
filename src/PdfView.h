@@ -48,6 +48,9 @@ public:
 
     // Carica il PDF di una revisione. editedAt: istante dell'ultimo tasto (per le misure).
     void showRevision(const QString &pdfPath, quint64 rev, double editedAt, quint64 targetGen = 0);
+    // #19: invalida il PDF corrente al cambio documento principale così un errore immediato su B
+    // non mostra il PDF di A come "Ultima versione valida".
+    void clearDocument();
 
     // Messaggio al centro quando non c'è ancora alcun PDF (per esempio il primo errore).
     void setPlaceholder(const QString &text);

@@ -166,10 +166,36 @@ void LatexCoordinator::setRememberedMain(const QString &chapterRelPath, const QS
     s.setValue(key, mainRelPath);
 }
 
+void LatexCoordinator::notifyActiveSourceEdited(DocumentRecord *doc)
+{
+    if (!doc || !doc->editor || !doc->editor->isLatex())
+        return;
+    const quint64 edRev = doc->editor->revision();
+    // #19: mantiene revisione monotona sul target corrente anche passando da capA (rev 30)
+    // a capB (rev 2) inclusi dallo stesso documento principale!
+    m_targetSourceRev = (edRev > m_targetSourceRev) ? edRev : (m_targetSourceRev + 1);
+    m_preview->notifyEdit(m_targetSourceRev);
+}
+
 void LatexCoordinator::configureProjectForDoc(DocumentRecord *doc, bool interactiveAmbiguity)
 {
     if (!doc || !doc->editor || !doc->editor->isLatex())
         return;
+
+    auto onTargetSwitched = [this](const QString &projDir, const QString &mainRel) {
+        // N5: annulla esplicitamente eventuale esportazione pendente del vecchio target!
+        m_pendingExport.reset();
+        // #19: invalida il PDF del vecchio target così un errore immediato sul nuovo target
+        // non mostra mai il vecchio PDF come "Ultima versione valida"!
+        if (m_pdf)
+            m_pdf->clearDocument();
+        m_displayedPdfPath.clear();
+        m_lastShownRev = 0;
+        m_lastFailed = false;
+        m_targetSourceRev = 0;
+        m_preview->setProject(projDir, mainRel);
+    };
+
     if (doc->filePath.isEmpty()) {
         const QString scratchDir =
             QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/lesto/scratch");
@@ -177,10 +203,15 @@ void LatexCoordinator::configureProjectForDoc(DocumentRecord *doc, bool interact
         const QString scratchRel = doc->draftId + QStringLiteral(".tex");
         const bool changed = (m_preview->projectDir() != scratchDir || m_preview->mainRelPath() != scratchRel);
         if (changed)
-            m_preview->setProject(scratchDir, scratchRel);
+            onTargetSwitched(scratchDir, scratchRel);
+        // N8 (d2.sh / c3.sh): abilita sempre il target privato del foglio scratch indipendentemente dalla fiducia!
         m_preview->setEnabled(true);
-        if (changed || !m_pdf || !m_pdf->hasDocument() || m_pdf->displayedRevision() != doc->editor->revision()) {
-            m_preview->notifyEdit(doc->editor->revision());
+        const quint64 edRev = doc->editor->revision();
+        if (changed)
+            m_targetSourceRev = edRev;
+        if (changed || !m_pdf || !m_pdf->hasDocument() || m_pdf->displayedRevision() != m_targetSourceRev) {
+            m_targetSourceRev = qMax(m_targetSourceRev, edRev);
+            m_preview->notifyEdit(m_targetSourceRev);
             m_preview->requestDraftNow();
         }
         return;
@@ -217,11 +248,15 @@ void LatexCoordinator::configureProjectForDoc(DocumentRecord *doc, bool interact
 
     const bool targetChanged = (m_preview->projectDir() != projDir || m_preview->mainRelPath() != chosenMain);
     if (targetChanged)
-        m_preview->setProject(projDir, chosenMain);
+        onTargetSwitched(projDir, chosenMain);
     m_preview->setEnabled(true);
     loadBibKeysForDoc(doc);
-    if (targetChanged || !m_pdf || !m_pdf->hasDocument() || m_pdf->displayedRevision() != doc->editor->revision()) {
-        m_preview->notifyEdit(doc->editor->revision());
+    const quint64 edRev = doc->editor->revision();
+    if (targetChanged)
+        m_targetSourceRev = edRev;
+    if (targetChanged || !m_pdf || !m_pdf->hasDocument() || m_pdf->displayedRevision() != m_targetSourceRev) {
+        m_targetSourceRev = qMax(m_targetSourceRev, edRev);
+        m_preview->notifyEdit(m_targetSourceRev);
         m_preview->requestDraftNow();
     }
 }
@@ -239,8 +274,16 @@ void LatexCoordinator::chooseMainDocumentInteractive(DocumentRecord *doc)
     const QString relMain = QDir::cleanPath(QDir(projDir).relativeFilePath(picked));
     const QString relChap = QDir::cleanPath(QDir(projDir).relativeFilePath(doc->filePath));
     setRememberedMain(relChap, relMain);
+    m_pendingExport.reset();
+    if (m_pdf)
+        m_pdf->clearDocument();
+    m_displayedPdfPath.clear();
+    m_lastShownRev = 0;
+    m_lastFailed = false;
+    m_targetSourceRev = doc->editor ? doc->editor->revision() : 0;
     m_preview->setProject(projDir, relMain);
     loadBibKeysForDoc(doc);
+    m_preview->notifyEdit(m_targetSourceRev);
     m_preview->requestDraftNow();
 }
 
@@ -249,7 +292,8 @@ bool LatexCoordinator::isSyncTexMapStale() const
     const DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
     if (!d || !d->editor || !d->editor->isLatex() || !m_pdf || !m_pdf->hasDocument())
         return false;
-    return m_pdf->displayedRevision() != d->editor->revision();
+    const quint64 expectedRev = (m_targetSourceRev > 0) ? m_targetSourceRev : d->editor->revision();
+    return m_pdf->displayedRevision() != expectedRev;
 }
 
 void LatexCoordinator::syncTexForwardAt(int line1Based, int col0Based, bool isAutomatic)
@@ -353,8 +397,13 @@ void LatexCoordinator::onCompileResult(const CompileResult &r)
             m_pdf->setPlaceholder(tr("Nessun PDF ancora prodotto.\n\n%1").arg(text));
     }
 
-    if (r.kind == CompileResult::Full && m_exportRequested)
-        finishExport(r);
+    // N5: soddisfa l'esportazione SOLO se il risultato Full appartiene esattamente allo stesso targetGen e documento!
+    if (r.kind == CompileResult::Full && m_pendingExport.has_value()) {
+        if (r.targetGen == m_pendingExport->targetGen && r.projectDir == m_pendingExport->projectDir &&
+            r.mainRelPath == m_pendingExport->mainRelPath) {
+            finishExport(r);
+        }
+    }
     emit statusChanged();
 }
 
@@ -388,7 +437,7 @@ LatexStatusView LatexCoordinator::statusSummary() const
     const quint64 shown = m_pdf ? m_pdf->displayedRevision() : 0;
     const bool hasPdf = m_pdf && m_pdf->hasDocument();
     const DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
-    const quint64 edRev = (d && d->editor) ? d->editor->revision() : 0;
+    const quint64 edRev = (m_targetSourceRev > 0) ? m_targetSourceRev : ((d && d->editor) ? d->editor->revision() : 0);
 
     QString text;
     if (!m_preview->isEnabled()) {
@@ -445,13 +494,24 @@ QString LatexCoordinator::detailsTooltip() const
 
 void LatexCoordinator::exportPdf()
 {
-    m_exportRequested = true;
+    DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+    if (d && d->editor && d->editor->isLatex() && (m_preview->projectDir().isEmpty() || !m_preview->isEnabled())) {
+        if (d->filePath.isEmpty() || d->isBuiltinSample || !m_project || m_project->isScratch() || m_project->isTrusted())
+            configureProjectForDoc(d, false);
+    }
+    PendingExport pe;
+    pe.requestId = m_nextExportId++;
+    pe.targetGen = m_preview->targetGen();
+    pe.projectDir = m_preview->projectDir();
+    pe.mainRelPath = m_preview->mainRelPath();
+    pe.requestedRev = m_targetSourceRev;
+    m_pendingExport = pe;
     m_preview->requestFull();
 }
 
 void LatexCoordinator::finishExport(const CompileResult &r)
 {
-    m_exportRequested = false;
+    m_pendingExport.reset();
     if (!r.ok) {
         if (m_exportPathOverride.isEmpty())
             QMessageBox::warning(m_host, tr("Esportazione non riuscita"),
@@ -475,8 +535,7 @@ void LatexCoordinator::finishExport(const CompileResult &r)
         QMessageBox::warning(m_host, tr("Esportazione non riuscita"), tr("Impossibile scrivere %1").arg(target));
         return;
     }
-    DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
-    const quint64 curRev = (d && d->editor) ? d->editor->revision() : 0;
+    const quint64 curRev = m_targetSourceRev;
     if (r.rev != curRev && m_exportPathOverride.isEmpty())
         QMessageBox::information(
             m_host, tr("PDF esportato"),

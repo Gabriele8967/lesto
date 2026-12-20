@@ -126,6 +126,23 @@ void PdfView::setPlaceholder(const QString &text)
     viewport()->update();
 }
 
+void PdfView::clearDocument()
+{
+    if (m_cur.id)
+        QMetaObject::invokeMethod(m_worker, "close", Qt::QueuedConnection, Q_ARG(int, m_cur.id));
+    if (m_next) {
+        QMetaObject::invokeMethod(m_worker, "close", Qt::QueuedConnection, Q_ARG(int, m_next->id));
+        m_next.reset();
+    }
+    m_cur = Doc{};
+    m_generation->fetch_add(1, std::memory_order_relaxed);
+    m_placeholder.clear();
+    m_highlightPdfRect = QRectF();
+    m_highlightPage = -1;
+    updateLayout();
+    viewport()->update();
+}
+
 void PdfView::showRevision(const QString &pdfPath, quint64 rev, double editedAt, quint64 targetGen)
 {
     // #19: targetGen == 0 (default) significa "stesso target corrente"; un targetGen più nuovo
