@@ -104,12 +104,22 @@ bool LspClient::start(const QString &program, const QStringList &args)
         QJsonObject generalCaps{
             {QStringLiteral("positionEncodings"), QJsonArray{QStringLiteral("utf-16"), QStringLiteral("utf-8")}},
         };
+        QJsonObject workspaceCaps{
+            {QStringLiteral("configuration"), true},
+            {QStringLiteral("workspaceFolders"), true},
+        };
+        const QString rootUri = filePathToUri(m_rootDir);
+        const QString rootName = QFileInfo(m_rootDir).fileName().isEmpty() ? m_rootDir : QFileInfo(m_rootDir).fileName();
         QJsonObject initParams{
             {QStringLiteral("processId"), qint64(QCoreApplication::applicationPid())},
-            {QStringLiteral("rootUri"), filePathToUri(m_rootDir)},
+            {QStringLiteral("rootUri"), rootUri},
             {QStringLiteral("rootPath"), m_rootDir},
+            {QStringLiteral("workspaceFolders"),
+             QJsonArray{QJsonObject{{QStringLiteral("uri"), rootUri}, {QStringLiteral("name"), rootName}}}},
             {QStringLiteral("capabilities"),
-             QJsonObject{{QStringLiteral("textDocument"), textDocCaps}, {QStringLiteral("general"), generalCaps}}},
+             QJsonObject{{QStringLiteral("textDocument"), textDocCaps},
+                         {QStringLiteral("workspace"), workspaceCaps},
+                         {QStringLiteral("general"), generalCaps}}},
         };
 
         // Spec §6: evita che Lesto e TexLab lancino due compilazioni sullo stesso evento!
@@ -263,11 +273,29 @@ void LspClient::handleMessage(const QJsonObject &msg)
     } else if (hasMethod && !hasId) {
         handleNotification(msg.value(QStringLiteral("method")).toString(), msg.value(QStringLiteral("params")).toObject());
     } else if (hasId && hasMethod) {
-        // Richiesta server -> client (es. workspace/configuration): rispondi pulitamente con null
+        // Richiesta server -> client (es. workspace/configuration): rispondi in modo conforme a LSP!
+        const QString method = msg.value(QStringLiteral("method")).toString();
+        QJsonValue reply = QJsonValue::Null;
+        if (method == QLatin1String("workspace/configuration")) {
+            const QJsonArray items = msg.value(QStringLiteral("params")).toObject().value(QStringLiteral("items")).toArray();
+            QJsonArray arr;
+            for (const QJsonValue &it : items) {
+                const QString section = it.toObject().value(QStringLiteral("section")).toString();
+                if (section == QLatin1String("texlab")) {
+                    arr.append(QJsonObject{
+                        {QStringLiteral("build"), QJsonObject{{QStringLiteral("onSave"), false}}},
+                        {QStringLiteral("chktex"),
+                         QJsonObject{{QStringLiteral("onOpenAndSave"), false}, {QStringLiteral("onEdit"), false}}}});
+                } else {
+                    arr.append(QJsonObject{});
+                }
+            }
+            reply = arr;
+        }
         writeMessage(QJsonObject{
             {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
             {QStringLiteral("id"), msg.value(QStringLiteral("id"))},
-            {QStringLiteral("result"), QJsonValue::Null},
+            {QStringLiteral("result"), reply},
         });
     }
 }
