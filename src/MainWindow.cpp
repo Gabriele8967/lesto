@@ -4,6 +4,7 @@
 #include "DiffView.h"
 #include "EditorTabStrip.h"
 #include "FileExplorer.h"
+#include "FindReplaceBar.h"
 #include "GitPanel.h"
 #include "LanguageProfile.h"
 #include "LanguageSelector.h"
@@ -25,7 +26,6 @@
 #include "WorkspaceSidebar.h"
 
 #include <QAction>
-#include <QActionGroup>
 #include <QCloseEvent>
 #include <QDir>
 #include <QFileDialog>
@@ -92,8 +92,8 @@ void MainWindow::wireCoordinators()
         if (!d || !d->editor)
             return;
         m_tabs->addDocumentTab(id, true);
-        if (m_autoCloseAction)
-            d->editor->setAutoCloseEnabled(m_autoCloseAction->isChecked());
+        if (m_editMenu)
+            d->editor->setAutoCloseEnabled(m_editMenu->isAutoCloseChecked());
         m_runCoord->wireEditorLspSignals(d, [this](int line, int col) { syncTexForwardAt(line, col, false); });
         m_session->recordMru(id);
     });
@@ -373,12 +373,18 @@ void MainWindow::buildUi()
     m_workSplit = new QSplitter(Qt::Horizontal);
     m_workSplit->setChildrenCollapsible(false);
 
+    m_editorArea = new QWidget;
+    m_editorAreaLayout = new QVBoxLayout(m_editorArea);
+    m_editorAreaLayout->setContentsMargins(0, 0, 0, 0);
+    m_editorAreaLayout->setSpacing(0);
+
     m_tabs = new EditorTabStrip(m_docs);
     connect(m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onCurrentTabChanged);
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &MainWindow::closeTab);
     connect(m_tabs, &EditorTabStrip::tabOrderChanged, m_session, &SessionCoordinator::schedulePersist);
     connect(m_tabs, &EditorTabStrip::previewPromoteRequested, this, &MainWindow::promotePreviewTab);
-    m_workSplit->addWidget(m_tabs);
+    m_editorAreaLayout->addWidget(m_tabs, 1);
+    m_workSplit->addWidget(m_editorArea);
 
     m_diffPane = new GitDiffPane;
     m_diffPane->hide();
@@ -389,7 +395,8 @@ void MainWindow::buildUi()
     m_workSplit->addWidget(m_diffPane);
 
     m_pdfPane = new PdfPreviewPane;
-    connect(m_pdfPane, &PdfPreviewPane::detailsRequested, this, &MainWindow::showDetails);
+    connect(m_pdfPane, &PdfPreviewPane::detailsRequested, this,
+            [this] { QMessageBox::information(this, tr("Dettagli compilazione"), m_latex->detailsTooltip()); });
     connect(m_pdfPane, &PdfPreviewPane::refreshSyncRequested, this, [this] { m_latex->preview()->requestDraftNow(); });
     connect(m_pdfPane, &PdfPreviewPane::invertPagesToggled, this, [this](bool on) {
         m_pdfPane->pdfView()->setInvertPages(on);
@@ -464,10 +471,6 @@ void MainWindow::buildUi()
     });
     statusBar()->addPermanentWidget(m_logButton);
 
-    connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_L), this), &QShortcut::activated, this,
-            &MainWindow::openLanguageSelector);
-    connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_P), this), &QShortcut::activated, this,
-            &MainWindow::openQuickOpen);
     connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Tab), this), &QShortcut::activated, this,
             [this] { switchTabMru(false); });
     connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab), this), &QShortcut::activated, this,
@@ -513,26 +516,26 @@ void MainWindow::buildMenus()
     file->addAction(tr("Esci"), this, &QWidget::close)->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Q));
 
     auto *edit = menuBar()->addMenu(tr("&Modifica"));
-    edit->addAction(tr("Cerca file (Ctrl+P)…"), this, &MainWindow::openQuickOpen);
-    edit->addAction(tr("Cerca nel progetto…"), this, [this] {
-        showSidebarView(SidebarView::Search);
-        m_sidebar->searchPanel()->focusSearchInput(editor() ? editor()->selectedText() : QString());
-    })->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F));
-    edit->addAction(tr("Cambia linguaggio…"), this, &MainWindow::openLanguageSelector);
-    edit->addSeparator();
-    edit->addAction(tr("Commenta / scommenta riga"), this, [this] {
-        if (LatexEditor *ed = editor())
-            ed->toggleComment();
-    })->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Slash));
-    m_autoCloseAction = edit->addAction(tr("Chiusura automatica parentesi e virgolette"));
-    m_autoCloseAction->setCheckable(true);
-    m_autoCloseAction->setChecked(QSettings().value(QStringLiteral("editor/autoClose"), true).toBool());
-    connect(m_autoCloseAction, &QAction::toggled, this, [this](bool on) {
-        QSettings().setValue(QStringLiteral("editor/autoClose"), on);
-        for (DocumentId id : m_docs->allDocumentIds())
-            if (DocumentRecord *d = m_docs->record(id); d && d->editor)
-                d->editor->setAutoCloseEnabled(on);
-    });
+    m_editMenu = new EditMenuController(
+        edit,
+        {[this] { return editor(); },
+         [this] { return activeTab() && activeTab()->loadState == LoadState::Ready; },
+         [this](bool rep) { openFindBar(rep); },
+         [this] { if (LatexEditor *ed = editor()) { ensureFindBar()->attachEditor(ed); m_findBar->findNext(); } },
+         [this] { if (LatexEditor *ed = editor()) { ensureFindBar()->attachEditor(ed); m_findBar->findPrevious(); } },
+         [this] { openGotoLineDialog(); },
+         [this] { openQuickOpen(); },
+         [this] {
+             showSidebarView(SidebarView::Search);
+             m_sidebar->searchPanel()->focusSearchInput(editor() ? editor()->selectedText() : QString());
+         },
+         [this] { openLanguageSelector(); },
+         [this](bool on) {
+             for (DocumentId id : m_docs->allDocumentIds())
+                 if (DocumentRecord *d = m_docs->record(id); d && d->editor)
+                     d->editor->setAutoCloseEnabled(on);
+         }},
+        this);
 
     auto *runMenu = menuBar()->addMenu(tr("&Esegui"));
     runMenu->addAction(tr("Esegui / Compila"), this, &MainWindow::onRunOrCompile)->setShortcut(Qt::Key_F5);
@@ -588,30 +591,7 @@ void MainWindow::buildMenus()
         QSettings().setValue(QStringLiteral("pdf/invertPages"), on);
     });
 
-    auto *themeMenu = view->addMenu(tr("Tema"));
-    m_themeGroup = new QActionGroup(this);
-    m_themeLightAction = themeMenu->addAction(tr("Chiaro"));
-    m_themeDarkAction = themeMenu->addAction(tr("Scuro"));
-    m_themeSystemAction = themeMenu->addAction(tr("Segui il sistema"));
-    for (QAction *a : {m_themeLightAction, m_themeDarkAction, m_themeSystemAction}) {
-        a->setCheckable(true);
-        m_themeGroup->addAction(a);
-    }
-    const auto curMode = ThemeManager::instance().mode();
-    m_themeLightAction->setChecked(curMode == ThemeManager::Mode::Light);
-    m_themeDarkAction->setChecked(curMode == ThemeManager::Mode::Dark);
-    m_themeSystemAction->setChecked(curMode == ThemeManager::Mode::System);
-    connect(m_themeLightAction, &QAction::triggered, this,
-            [] { ThemeManager::instance().setMode(ThemeManager::Mode::Light); });
-    connect(m_themeDarkAction, &QAction::triggered, this,
-            [] { ThemeManager::instance().setMode(ThemeManager::Mode::Dark); });
-    connect(m_themeSystemAction, &QAction::triggered, this,
-            [] { ThemeManager::instance().setMode(ThemeManager::Mode::System); });
-
-    view->addSeparator();
-    m_slowAction = view->addAction(tr("Simula macchina lenta (+1,5 s)"));
-    m_slowAction->setCheckable(true);
-    connect(m_slowAction, &QAction::toggled, this, [this](bool on) { setSimulatedDelay(on ? 1500 : 0); });
+    ThemeManager::instance().populateThemeMenu(view->addMenu(tr("Tema")));
 }
 
 void MainWindow::applyTheme()
@@ -621,6 +601,8 @@ void MainWindow::applyTheme()
     m_pdfPane->applyTheme();
     m_diffPane->applyTheme();
     m_bottomPanel->applyTheme();
+    if (m_findBar)
+        m_findBar->applyTheme();
     for (DocumentId id : m_docs->allDocumentIds())
         if (DocumentRecord *d = m_docs->record(id); d && d->editor)
             d->editor->applyTheme();
@@ -807,6 +789,10 @@ void MainWindow::activateReadyDocument(DocumentRecord *d, bool interactiveAmbigu
     updateTopBar();
     updateBannersForDoc(d);
     updateLatexVisibilityForCurrentTab();
+    if (m_findBar)
+        m_findBar->attachEditor(d->editor.data());
+    if (m_editMenu)
+        m_editMenu->refreshEnabledState();
     if (d->loadState != LoadState::Ready || !d->editor)
         return;
     if (d->editor->isLatex()) {
@@ -1045,6 +1031,27 @@ void MainWindow::setBottomPanelVisible(bool visible)
     }
 }
 
+FindReplaceBar *MainWindow::ensureFindBar()
+{
+    if (!m_findBar) {
+        m_findBar = new FindReplaceBar(m_editorArea);
+        m_editorAreaLayout->insertWidget(0, m_findBar);
+    }
+    return m_findBar;
+}
+
+void MainWindow::openFindBar(bool replaceMode)
+{
+    if (DocumentRecord *d = activeTab(); d && d->loadState == LoadState::Ready && d->editor)
+        ensureFindBar()->openForEditor(d->editor.data(), replaceMode && !d->editor->isReadOnly());
+}
+
+void MainWindow::openGotoLineDialog()
+{
+    if (DocumentRecord *d = activeTab(); d && d->loadState == LoadState::Ready && d->editor)
+        GotoLineDialog(d->editor.data(), this).exec();
+}
+
 void MainWindow::openQuickOpen()
 {
     const QString projDir = projectDir();
@@ -1192,18 +1199,13 @@ void MainWindow::refreshStatus()
     m_onSaveButton->setChecked(m_latex->preview()->mode() == PreviewController::Mode::OnSave);
 }
 
-void MainWindow::showDetails()
-{
-    QMessageBox::information(this, tr("Dettagli compilazione"), m_latex->detailsTooltip());
-}
-
 void MainWindow::setViewMode(ViewMode mode)
 {
     m_viewMode = mode;
     DocumentRecord *d = activeTab();
     const bool isLatex = d && d->editor && d->editor->isLatex();
     if (mode == ViewMode::Split) {
-        m_tabs->show();
+        m_editorArea->show();
         m_pdfPane->setVisible(isLatex);
         if (isLatex) {
             const int half = qMax(width() / 2, 400);
@@ -1211,10 +1213,10 @@ void MainWindow::setViewMode(ViewMode mode)
         }
     } else if (mode == ViewMode::SourceOnly || !isLatex) {
         m_viewMode = ViewMode::SourceOnly;
-        m_tabs->show();
+        m_editorArea->show();
         m_pdfPane->hide();
     } else {
-        m_tabs->hide();
+        m_editorArea->hide();
         m_pdfPane->show();
     }
     enforceSmallScreenRule();
@@ -1259,7 +1261,7 @@ void MainWindow::setSaveAsHooksForTest(std::function<QString(const QString &)> p
 { m_dialogHooks.saveAsPick = std::move(pickPath); m_dialogHooks.saveAsConfirmOverwrite = std::move(confirmOverwrite); }
 void MainWindow::setEncodingDiscardConfirmHookForTest(std::function<bool()> confirm) { m_dialogHooks.confirmEncodingDiscard = std::move(confirm); }
 void MainWindow::setConflictActionHookForTest(std::function<int(const QString &, const QString &)> hook) { m_dialogHooks.conflictAction = std::move(hook); }
-void MainWindow::setSimulatedDelay(int ms) { m_latex->setSimulatedDelay(ms); if (m_slowAction) { QSignalBlocker b(m_slowAction); m_slowAction->setChecked(ms > 0); } }
+void MainWindow::setSimulatedDelay(int ms) { m_latex->setSimulatedDelay(ms); }
 void MainWindow::setExportPathForTest(const QString &path) { m_latex->setExportPathForTest(path); }
 void MainWindow::exportPdf() { m_latex->exportPdf(); }
 void MainWindow::syncTexForwardAt(int line1Based, int col0Based, bool isAutomatic) { m_latex->syncTexForwardAt(line1Based, col0Based, isAutomatic); }

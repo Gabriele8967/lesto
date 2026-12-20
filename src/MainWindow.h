@@ -12,8 +12,10 @@
 
 class BottomPanel;
 class DiffView;
+class EditMenuController;
 class EditorTabStrip;
 class FileExplorer;
+class FindReplaceBar;
 class GitDiffPane;
 class GitPanel;
 class LanguageSelectorPopup;
@@ -31,12 +33,12 @@ class SyncTexRunner;
 class WorkspaceRunCoordinator;
 class WorkspaceSidebar;
 
-class QActionGroup;
 class QLabel;
 class QMenu;
 class QPlainTextEdit;
 class QSplitter;
 class QToolButton;
+class QVBoxLayout;
 
 // Nessuno stato duplicato: ogni scheda corrisponde direttamente al DocumentRecord
 // posseduto da DocumentController (docs/ARCHITETTURA.md §2–§3).
@@ -99,6 +101,9 @@ public:
     void applyTheme();
 
     LatexEditor *editor() const;
+    FindReplaceBar *findReplaceBar() const { return m_findBar; }
+    void openFindBar(bool replaceMode = false);
+    void openGotoLineDialog();
     PdfView *pdfView() const;
     PreviewController *preview() const;
     FileExplorer *fileExplorer() const;
@@ -150,9 +155,9 @@ private:
     void enforceSmallScreenRule();
     void openQuickOpen();
     void openLanguageSelector();
+    FindReplaceBar *ensureFindBar();
     void onRunOrCompile();
     void refreshStatus();
-    void showDetails();
     void setTrusted(bool trusted);
     void toggleSingleView();
     void updateLatexVisibilityForCurrentTab();
@@ -172,6 +177,10 @@ private:
     NotificationBanners *m_banners = nullptr;
     BottomPanel *m_bottomPanel = nullptr;
 
+    QWidget *m_editorArea = nullptr;
+    QVBoxLayout *m_editorAreaLayout = nullptr;
+    FindReplaceBar *m_findBar = nullptr;
+    EditMenuController *m_editMenu = nullptr;
     EditorTabStrip *m_tabs = nullptr;
     GitDiffPane *m_diffPane = nullptr;
     PdfPreviewPane *m_pdfPane = nullptr;
@@ -189,16 +198,10 @@ private:
     QToolButton *m_onSaveButton = nullptr;
     QToolButton *m_logButton = nullptr;
 
-    QAction *m_slowAction = nullptr;
     QAction *m_invertPdfAction = nullptr;
-    QAction *m_autoCloseAction = nullptr;
     QAction *m_sidebarAction = nullptr;
     QAction *m_bottomPanelAction = nullptr;
     QAction *m_stopAction = nullptr;
-    QActionGroup *m_themeGroup = nullptr;
-    QAction *m_themeLightAction = nullptr;
-    QAction *m_themeDarkAction = nullptr;
-    QAction *m_themeSystemAction = nullptr;
 
     QuickOpenDialog *m_quickOpen = nullptr;
     LanguageSelectorPopup *m_langPopup = nullptr;

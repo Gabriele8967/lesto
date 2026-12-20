@@ -1,9 +1,13 @@
 #include "ThemeManager.h"
 
+#include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QFile>
+#include <QMenu>
 #include <QProcess>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QStyleFactory>
 
 #include <cmath>
@@ -507,4 +511,29 @@ void ThemeManager::applyToApplication()
                             .arg(p.bg.name());         // %12
 
     app->setStyleSheet(qss);
+}
+
+void ThemeManager::populateThemeMenu(QMenu *themeMenu)
+{
+    if (!themeMenu)
+        return;
+    auto *group = new QActionGroup(themeMenu);
+    QAction *lightAct = themeMenu->addAction(tr("Chiaro"));
+    QAction *darkAct = themeMenu->addAction(tr("Scuro"));
+    QAction *sysAct = themeMenu->addAction(tr("Segui il sistema"));
+    for (QAction *a : {lightAct, darkAct, sysAct}) {
+        a->setCheckable(true);
+        group->addAction(a);
+    }
+    auto sync = [this, lightAct, darkAct, sysAct] {
+        QSignalBlocker b1(lightAct), b2(darkAct), b3(sysAct);
+        lightAct->setChecked(m_mode == Mode::Light);
+        darkAct->setChecked(m_mode == Mode::Dark);
+        sysAct->setChecked(m_mode == Mode::System);
+    };
+    sync();
+    connect(lightAct, &QAction::triggered, this, [this] { setMode(Mode::Light); });
+    connect(darkAct, &QAction::triggered, this, [this] { setMode(Mode::Dark); });
+    connect(sysAct, &QAction::triggered, this, [this] { setMode(Mode::System); });
+    connect(this, &ThemeManager::themeChanged, themeMenu, [sync](bool) { sync(); });
 }

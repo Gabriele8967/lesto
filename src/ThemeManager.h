@@ -7,6 +7,8 @@
 
 #include <array>
 
+class QMenu;
+
 struct ThemePalette {
     bool isDark = false;
 
@@ -90,6 +92,9 @@ public:
 
     // Applica QPalette + stylesheet globale a QApplication.
     void applyToApplication();
+
+    // Popola il sottomenu "Tema" (Chiaro / Scuro / Segui il sistema) sincronizzato con la modalità corrente.
+    void populateThemeMenu(QMenu *themeMenu);
 
 signals:
     void themeChanged(bool isDark);

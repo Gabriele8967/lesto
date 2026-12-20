@@ -76,6 +76,17 @@ public:
     void clearErrors();
     void goToLine(int line, int col = 0); // 1-based line, 0-based col
 
+    // Supporto Trova / Sostituisci (evidenziazione virtualizzata sulla sola viewport + 1 undo su Sostituisci tutto).
+    QPair<int, int> visibleByteRange(int marginLines = 40) const;
+    void setFindHighlights(const QVector<QPair<int, int>> &ranges, int currentStart = -1, int currentLen = 0);
+    void clearFindHighlights();
+    bool hasFindHighlights() const { return m_hasFindHighlights; }
+    int findHighlightCountForTest() const { return m_visibleFindHighlightCount; }
+    void selectByteRange(int start, int length);
+    QPair<int, int> selectionByteRange() const;
+    void replaceByteRange(int start, int length, const QByteArray &utf8);
+    int replaceAllByteRanges(const QVector<QPair<int, int>> &ranges, const QVector<QByteArray> &replacements);
+
     // Stato del completamento, per i test.
     bool completionVisible() const;
     QStringList completionItems() const;
@@ -95,10 +106,13 @@ signals:
     void lspCompletionRequested(quint64 rev, int cursorPos, int line0, int byteCol);
     void ctrlClicked(int line1Based, int byteCol0Based);
     void hoverRequested(int line0, int byteCol, const QPoint &globalPos);
+    void viewportChanged();
 
 protected:
+    bool event(QEvent *e) override;
     void keyPressEvent(QKeyEvent *e) override;
     void paintEvent(QPaintEvent *e) override;
+    void resizeEvent(QResizeEvent *e) override;
     void focusOutEvent(QFocusEvent *e) override;
     void mousePressEvent(QMouseEvent *e) override;
     bool focusNextPrevChild(bool next) override;
@@ -171,6 +185,10 @@ private:
     bool m_internalEdit = false;
 
     QVector<EditorDiagnostic> m_diagnostics;
+    bool m_hasFindHighlights = false;
+    int m_findClearFrom = 0;
+    int m_findClearTo = 0;
+    int m_visibleFindHighlightCount = 0;
 
     // misure
     double m_keyTime = -1;

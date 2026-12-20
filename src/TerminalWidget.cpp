@@ -436,6 +436,51 @@ protected:
         QAbstractScrollArea::mouseReleaseEvent(e);
     }
 
+    bool event(QEvent *e) override
+    {
+        if (e->type() == QEvent::ShortcutOverride) {
+            auto *ke = static_cast<QKeyEvent *>(e);
+            const auto mods = ke->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
+            const int key = ke->key();
+            // Non lasciare che le scorciatoie del menu Modifica / File rubino tasti al terminale:
+            // Ctrl+C (SIGINT), Ctrl+Z (SIGTSTP), Ctrl+F, Ctrl+G, Ctrl+H, Ctrl+A, Ctrl+X, Ctrl+V,
+            // Ctrl+Y, Ctrl+D, Ctrl+R, Ctrl+U, Ctrl+W, Ctrl+K, Ctrl+E, F3/Shift+F3 restano nel terminale.
+            // Restano invece globali i comandi IDE di navigazione/pannelli: Ctrl+J, Ctrl+B, Ctrl+L,
+            // Ctrl+P, Ctrl+Q, F5, Shift+F5, Ctrl+Shift+F, Ctrl+Shift+G.
+            if (mods == Qt::ControlModifier) {
+                switch (key) {
+                case Qt::Key_C:
+                case Qt::Key_Z:
+                case Qt::Key_Y:
+                case Qt::Key_X:
+                case Qt::Key_V:
+                case Qt::Key_A:
+                case Qt::Key_F:
+                case Qt::Key_G:
+                case Qt::Key_H:
+                case Qt::Key_D:
+                case Qt::Key_R:
+                case Qt::Key_U:
+                case Qt::Key_W:
+                case Qt::Key_K:
+                case Qt::Key_E:
+                    e->accept();
+                    return true;
+                default:
+                    break;
+                }
+            }
+            if ((mods == (Qt::ControlModifier | Qt::ShiftModifier) &&
+                 (key == Qt::Key_C || key == Qt::Key_V || key == Qt::Key_Z)) ||
+                ((mods == Qt::NoModifier || mods == Qt::ShiftModifier) && key == Qt::Key_F3) ||
+                (mods == Qt::NoModifier && key == Qt::Key_Escape)) {
+                e->accept();
+                return true;
+            }
+        }
+        return QAbstractScrollArea::event(e);
+    }
+
     void keyPressEvent(QKeyEvent *e) override
     {
         const auto mods = e->modifiers();

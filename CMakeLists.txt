@@ -30,6 +30,11 @@ if(NOT LIBVTERM_INCLUDE_DIR OR NOT LIBVTERM_LIBRARY)
   message(FATAL_ERROR "libvterm non trovato (pacchetto libvterm-dev)")
 endif()
 
+# PCRE2-8 opzionale (presente con libglib2.0-dev / qt6-base-dev su Ubuntu 24.04):
+# consente ricerca regex UTF-8 JIT con limiti rigorosi su backtracking/profondità.
+find_path(PCRE2_INCLUDE_DIR pcre2.h HINTS /usr/include)
+find_library(PCRE2_LIBRARY NAMES pcre2-8)
+
 add_library(lesto_core STATIC
   src/AutoIndent.cpp
   src/BottomPanel.cpp
@@ -40,6 +45,7 @@ add_library(lesto_core STATIC
   src/DocumentDialogs.cpp
   src/EditorTabStrip.cpp
   src/FileExplorer.cpp
+  src/FindReplaceBar.cpp
   src/GitClient.cpp
   src/GitPanel.cpp
   src/LanguageDetector.cpp
@@ -74,6 +80,11 @@ add_library(lesto_core STATIC
 target_include_directories(lesto_core PUBLIC src ${QSCINTILLA_INCLUDE_DIR} ${LIBVTERM_INCLUDE_DIR})
 target_link_libraries(lesto_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Pdf ${QSCINTILLA_LIBRARY} ${LIBVTERM_LIBRARY})
+if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
+  target_include_directories(lesto_core PRIVATE ${PCRE2_INCLUDE_DIR})
+  target_link_libraries(lesto_core PRIVATE ${PCRE2_LIBRARY})
+  target_compile_definitions(lesto_core PRIVATE LESTO_HAVE_PCRE2=1)
+endif()
 target_compile_options(lesto_core PRIVATE -Wall -Wextra)
 
 add_executable(lesto src/main.cpp)

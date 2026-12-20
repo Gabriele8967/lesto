@@ -25,6 +25,8 @@
 namespace {
 constexpr int kErrorIndicator = 8;
 constexpr int kWarningIndicator = 9;
+constexpr int kFindAllIndicator = 10;
+constexpr int kFindCurrentIndicator = 11;
 constexpr int kErrorMarker = 1;
 constexpr int kWarningMarker = 2;
 
@@ -141,11 +143,16 @@ LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
             QKeyCombination(Qt::ControlModifier, Qt::Key_Q).toCombined(),
             QKeyCombination(Qt::ControlModifier, Qt::Key_E).toCombined(),
             QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_E).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_F).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_G).toCombined(),
+            QKeyCombination(Qt::ControlModifier, Qt::Key_H).toCombined(),
             QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_F).toCombined(),
             QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_G).toCombined(),
             QKeyCombination(Qt::ControlModifier, Qt::Key_Tab).toCombined(),
             QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_Tab).toCombined(),
             QKeyCombination(Qt::ControlModifier | Qt::ShiftModifier, Qt::Key_Backtab).toCombined(),
+            int(Qt::Key_F3),
+            QKeyCombination(Qt::ShiftModifier, Qt::Key_F3).toCombined(),
             int(Qt::Key_F5),
             QKeyCombination(Qt::ShiftModifier, Qt::Key_F5).toCombined(),
             int(Qt::Key_F6),
@@ -165,7 +172,7 @@ LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
         }
     }
     // Pulisce anche la tabella interna Scintilla per i tasti Ctrl+lettera/simbolo di Lesto
-    for (int ch : {'L', 'D', 'T', 'U', 'P', 'B', 'J', 'N', 'O', 'S', 'W', 'Q', 'E', '/', '\\'}) {
+    for (int ch : {'L', 'D', 'T', 'U', 'P', 'B', 'J', 'N', 'O', 'S', 'W', 'Q', 'E', 'F', 'G', 'H', '/', '\\'}) {
         sci(SCI_CLEARCMDKEY, (SCMOD_CTRL << 16) | ch);
         sci(SCI_CLEARCMDKEY, ((SCMOD_CTRL | SCMOD_SHIFT) << 16) | ch);
     }
@@ -174,6 +181,10 @@ LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
 
     indicatorDefine(QsciScintilla::SquiggleIndicator, kErrorIndicator);
     indicatorDefine(QsciScintilla::SquiggleIndicator, kWarningIndicator);
+    indicatorDefine(QsciScintilla::StraightBoxIndicator, kFindAllIndicator);
+    indicatorDefine(QsciScintilla::StraightBoxIndicator, kFindCurrentIndicator);
+    sci(SCI_INDICSETUNDER, kFindAllIndicator, 1);
+    sci(SCI_INDICSETUNDER, kFindCurrentIndicator, 1);
     markerDefine(QsciScintilla::RightTriangle, kErrorMarker);
     markerDefine(QsciScintilla::Circle, kWarningMarker);
 
@@ -324,6 +335,17 @@ void LatexEditor::applyTheme()
 
     setIndicatorForegroundColor(p.errorFg, kErrorIndicator);
     setIndicatorForegroundColor(p.warningFg, kWarningIndicator);
+    // Indicatori Trova: contrasto chiaro e scuro su tutte le occorrenze + occorrenza corrente
+    const QColor findAllCol = p.isDark ? QColor("#e3b341") : QColor("#eab308");
+    const QColor findCurCol = p.isDark ? QColor("#f97316") : QColor("#ea580c");
+    setIndicatorForegroundColor(findAllCol, kFindAllIndicator);
+    setIndicatorOutlineColor(findAllCol, kFindAllIndicator);
+    sci(SCI_INDICSETALPHA, kFindAllIndicator, p.isDark ? 75 : 85);
+    sci(SCI_INDICSETOUTLINEALPHA, kFindAllIndicator, p.isDark ? 160 : 185);
+    setIndicatorForegroundColor(findCurCol, kFindCurrentIndicator);
+    setIndicatorOutlineColor(findCurCol, kFindCurrentIndicator);
+    sci(SCI_INDICSETALPHA, kFindCurrentIndicator, p.isDark ? 125 : 135);
+    sci(SCI_INDICSETOUTLINEALPHA, kFindCurrentIndicator, 230);
     setMarkerBackgroundColor(p.errorFg, kErrorMarker);
     setMarkerForegroundColor(p.errorFg, kErrorMarker);
     setMarkerBackgroundColor(p.warningFg, kWarningMarker);
@@ -443,6 +465,27 @@ void LatexEditor::triggerCompletion()
 }
 
 // ------------------------------------------------------------------ eventi
+
+bool LatexEditor::event(QEvent *e)
+{
+    if (e->type() == QEvent::ShortcutOverride) {
+        auto *ke = static_cast<QKeyEvent *>(e);
+        const auto mods = ke->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier | Qt::AltModifier | Qt::MetaModifier);
+        const int key = ke->key();
+        // Le scorciatoie di editing nativo (Annulla/Ripeti/Taglia/Copia/Incolla/Seleziona tutto)
+        // vanno sempre direttamente all'editor quando ha il focus (nessun doppio undo né blocco).
+        const bool isNativeEdit =
+            (mods == Qt::ControlModifier &&
+             (key == Qt::Key_Z || key == Qt::Key_Y || key == Qt::Key_X || key == Qt::Key_C ||
+              key == Qt::Key_V || key == Qt::Key_A)) ||
+            (mods == (Qt::ControlModifier | Qt::ShiftModifier) && key == Qt::Key_Z);
+        if (isNativeEdit) {
+            e->accept();
+            return true;
+        }
+    }
+    return QsciScintilla::event(e);
+}
 
 void LatexEditor::keyPressEvent(QKeyEvent *e)
 {
@@ -817,6 +860,8 @@ void LatexEditor::onModified(int pos, int type, const char *, int length, int, i
 
 void LatexEditor::onUpdateUi(int updated)
 {
+    if (m_hasFindHighlights && (updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL)))
+        emit viewportChanged();
     if (!(updated & SC_UPDATE_SELECTION) || m_fields.empty())
         return;
     const int pos = cursorPosition();
@@ -826,6 +871,13 @@ void LatexEditor::onUpdateUi(int updated)
             return;
         }
     }
+}
+
+void LatexEditor::resizeEvent(QResizeEvent *e)
+{
+    QsciScintilla::resizeEvent(e);
+    if (m_hasFindHighlights)
+        emit viewportChanged();
 }
 
 std::vector<int> LatexEditor::navOrder() const
@@ -1392,6 +1444,151 @@ void LatexEditor::goToLine(int line, int col)
         return;
     const int l = qBound(0, line - 1, qMax(0, lines() - 1));
     setCursorPosition(l, qMax(0, col));
+    sci(SCI_ENSUREVISIBLEENFORCEPOLICY, l);
+    sci(SCI_VERTICALCENTRECARET);
     ensureLineVisible(l);
     setFocus();
+}
+
+QPair<int, int> LatexEditor::visibleByteRange(int marginLines) const
+{
+    const int docLen = int(sci(SCI_GETLENGTH));
+    if (docLen <= 0)
+        return {0, 0};
+    const int firstVis = int(sci(SCI_GETFIRSTVISIBLELINE));
+    const int onScreen = qMax(1, int(sci(SCI_LINESONSCREEN)));
+    const int totalLines = qMax(1, lines());
+    const int startLine = qMax(0, int(sci(SCI_DOCLINEFROMVISIBLE, firstVis)) - marginLines);
+    const int endVis = firstVis + onScreen + marginLines;
+    const int endLine = qBound(startLine, int(sci(SCI_DOCLINEFROMVISIBLE, endVis)), totalLines - 1);
+    const int startByte = int(sci(SCI_POSITIONFROMLINE, startLine));
+    const int endByte = int(sci(SCI_GETLINEENDPOSITION, endLine));
+    return {qBound(0, startByte, docLen), qBound(startByte, endByte, docLen)};
+}
+
+void LatexEditor::setFindHighlights(const QVector<QPair<int, int>> &ranges, int currentStart, int currentLen)
+{
+    const int docLen = int(sci(SCI_GETLENGTH));
+    // Pulisce in modo mirato solo la finestra precedente (evita scansione di 10 MB su Scintilla)
+    if (m_findClearTo > m_findClearFrom) {
+        const int a = qBound(0, m_findClearFrom, docLen);
+        const int b = qBound(a, m_findClearTo, docLen);
+        if (b > a) {
+            sci(SCI_SETINDICATORCURRENT, kFindAllIndicator);
+            sci(SCI_INDICATORCLEARRANGE, a, b - a);
+            sci(SCI_SETINDICATORCURRENT, kFindCurrentIndicator);
+            sci(SCI_INDICATORCLEARRANGE, a, b - a);
+        }
+    }
+
+    int minPos = docLen;
+    int maxPos = 0;
+    int applied = 0;
+    sci(SCI_SETINDICATORCURRENT, kFindAllIndicator);
+    for (const auto &r : ranges) {
+        if (r.second <= 0 || r.first < 0 || r.first >= docLen)
+            continue;
+        const int len = qMin(r.second, docLen - r.first);
+        sci(SCI_INDICATORFILLRANGE, r.first, len);
+        minPos = qMin(minPos, r.first);
+        maxPos = qMax(maxPos, r.first + len);
+        ++applied;
+    }
+
+    if (currentStart >= 0 && currentLen > 0 && currentStart < docLen) {
+        const int len = qMin(currentLen, docLen - currentStart);
+        sci(SCI_SETINDICATORCURRENT, kFindCurrentIndicator);
+        sci(SCI_INDICATORFILLRANGE, currentStart, len);
+        minPos = qMin(minPos, currentStart);
+        maxPos = qMax(maxPos, currentStart + len);
+    }
+
+    m_hasFindHighlights = (applied > 0 || (currentStart >= 0 && currentLen > 0));
+    m_visibleFindHighlightCount = applied;
+    if (maxPos > minPos) {
+        m_findClearFrom = minPos;
+        m_findClearTo = maxPos;
+    } else {
+        m_findClearFrom = 0;
+        m_findClearTo = 0;
+    }
+}
+
+void LatexEditor::clearFindHighlights()
+{
+    const int docLen = int(sci(SCI_GETLENGTH));
+    if (m_hasFindHighlights && docLen > 0) {
+        sci(SCI_SETINDICATORCURRENT, kFindAllIndicator);
+        sci(SCI_INDICATORCLEARRANGE, 0, docLen);
+        sci(SCI_SETINDICATORCURRENT, kFindCurrentIndicator);
+        sci(SCI_INDICATORCLEARRANGE, 0, docLen);
+    }
+    m_hasFindHighlights = false;
+    m_findClearFrom = 0;
+    m_findClearTo = 0;
+    m_visibleFindHighlightCount = 0;
+}
+
+void LatexEditor::selectByteRange(int start, int length)
+{
+    const int docLen = int(sci(SCI_GETLENGTH));
+    const int a = qBound(0, start, docLen);
+    const int b = qBound(a, start + qMax(0, length), docLen);
+    const int line = int(sci(SCI_LINEFROMPOSITION, a));
+    sci(SCI_ENSUREVISIBLEENFORCEPOLICY, line);
+    sci(SCI_SETSEL, a, b);
+    sci(SCI_SCROLLCARET);
+}
+
+QPair<int, int> LatexEditor::selectionByteRange() const
+{
+    const int s = int(sci(SCI_GETSELECTIONSTART));
+    const int e = int(sci(SCI_GETSELECTIONEND));
+    return {qMin(s, e), qMax(s, e)};
+}
+
+void LatexEditor::replaceByteRange(int start, int length, const QByteArray &utf8)
+{
+    if (isReadOnly())
+        return;
+    const int docLen = int(sci(SCI_GETLENGTH));
+    const int a = qBound(0, start, docLen);
+    const int b = qBound(a, start + qMax(0, length), docLen);
+    beginUndoAction();
+    sci(SCI_SETTARGETSTART, a);
+    sci(SCI_SETTARGETEND, b);
+    SendScintilla(SCI_REPLACETARGET, static_cast<unsigned long>(utf8.size()), utf8.constData());
+    sci(SCI_SETSEL, a, a + int(utf8.size()));
+    endUndoAction();
+}
+
+int LatexEditor::replaceAllByteRanges(const QVector<QPair<int, int>> &ranges, const QVector<QByteArray> &replacements)
+{
+    if (isReadOnly() || ranges.isEmpty() || ranges.size() != replacements.size())
+        return 0;
+    const int docLen = int(sci(SCI_GETLENGTH));
+    // Ordina in ordine decrescente per sostituire dal fondo senza spostare gli offset precedenti
+    QVector<int> order(ranges.size());
+    for (int i = 0; i < ranges.size(); ++i)
+        order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&ranges](int lhs, int rhs) { return ranges[lhs].first > ranges[rhs].first; });
+
+    int count = 0;
+    beginUndoAction();
+    int lastStart = docLen + 1;
+    for (int idx : order) {
+        const int a = ranges[idx].first;
+        const int len = ranges[idx].second;
+        if (a < 0 || len < 0 || a + len > docLen || a + len > lastStart)
+            continue;
+        const QByteArray &rep = replacements[idx];
+        sci(SCI_SETTARGETSTART, a);
+        sci(SCI_SETTARGETEND, a + len);
+        SendScintilla(SCI_REPLACETARGET, static_cast<unsigned long>(rep.size()), rep.constData());
+        lastStart = a;
+        ++count;
+    }
+    endUndoAction();
+    return count;
 }
