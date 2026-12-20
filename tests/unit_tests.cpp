@@ -1,10 +1,17 @@
 #include "CompletionIndex.h"
+#include "DiffView.h"
+#include "FileExplorer.h"
+#include "LanguageProfile.h"
 #include "LatexContext.h"
 #include "LogParser.h"
 #include "ProjectMirror.h"
+#include "QuickOpenDialog.h"
+#include "ThemeManager.h"
 
 #include <QDir>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -18,8 +25,8 @@ private slots:
         auto c = LatexContext::detect("Sia \\fra");
         QCOMPARE(c.kind, Kind::Command);
         QCOMPARE(c.prefix, QString("\\fra"));
-        QCOMPARE(LatexContext::detect("a capo \\\\fr").kind, Kind::None); // "\\" è un a capo
-        QCOMPARE(LatexContext::detect("\\f").kind, Kind::None);           // serve almeno due lettere
+        QCOMPARE(LatexContext::detect("a capo \\\\fr").kind, Kind::None);
+        QCOMPARE(LatexContext::detect("\\f").kind, Kind::None);
     }
     void detectArguments()
     {
@@ -70,7 +77,6 @@ private slots:
         QCOMPARE(idx.commands("\\cit", false).front()->trigger, QString("\\cite"));
         QCOMPARE(idx.commands("\\sum", true).front()->trigger, QString("\\sum"));
         QCOMPARE(idx.environments("ite").front()->trigger, QString("itemize"));
-        // in modalità testo i simboli matematici scendono sotto i comandi di testo
         auto t = idx.commands("\\te", false);
         QVERIFY(!t.front()->mathOnly);
     }
@@ -135,12 +141,123 @@ private slots:
         QCOMPARE(read("cap/uno.tex"), QByteArray("capitolo"));
         QCOMPARE(read("main.aux"), QByteArray("<assente>"));
         QCOMPARE(read(".git/HEAD"), QByteArray("<assente>"));
-        // Secondo giro senza modifiche: nessuna copia.
         QCOMPARE(m.sync({{"main.tex", "bozza"}}).copied, 0);
-        // Un file rimosso dal progetto sparisce dalla copia.
         QFile::remove(proj.path() + "/cap/uno.tex");
         QCOMPARE(m.sync({{"main.tex", "bozza"}}).removed, 1);
         QCOMPARE(read("cap/uno.tex"), QByteArray("<assente>"));
+    }
+
+    // Verifica WCAG 2.1 >= 4.5:1 per tutti i colori di testo in tema Chiaro e Scuro.
+    void themeContrastWcag()
+    {
+        for (bool dark : {false, true}) {
+            const ThemePalette p = ThemeManager::makePalette(dark);
+            const char *mode = dark ? "dark" : "light";
+            auto check = [&](const char *name, const QColor &fg, const QColor &bg) {
+                const double r = ThemeManager::contrastRatio(fg, bg);
+                QVERIFY2(r >= 4.5, qPrintable(QStringLiteral("[%1] %2 contrast %3 < 4.5 (%4 on %5)")
+                                                  .arg(mode, name)
+                                                  .arg(r, 0, 'f', 2)
+                                                  .arg(fg.name(), bg.name())));
+            };
+            // Interfaccia
+            check("fg/bg", p.fg, p.bg);
+            check("fg/panelBg", p.fg, p.panelBg);
+            check("fg/surfaceBg", p.fg, p.surfaceBg);
+            check("fgMuted/bg", p.fgMuted, p.bg);
+            check("fgMuted/panelBg", p.fgMuted, p.panelBg);
+            check("fgMuted/surfaceBg", p.fgMuted, p.surfaceBg);
+            check("marginFg/marginBg", p.marginFg, p.marginBg);
+            check("accentFg/accentBg", p.accentFg, p.accentBg);
+            check("accentText/bg", p.accentText, p.bg);
+            check("accentText/panelBg", p.accentText, p.panelBg);
+            check("accentText/surfaceBg", p.accentText, p.surfaceBg);
+            check("selectionFg/selectionBg", p.selectionFg, p.selectionBg);
+            check("fg/caretLine", p.fg, p.caretLine);
+            check("errorFg/bg", p.errorFg, p.bg);
+            check("errorFg/panelBg", p.errorFg, p.panelBg);
+            check("warningFg/bg", p.warningFg, p.bg);
+            check("warningFg/panelBg", p.warningFg, p.panelBg);
+            check("successFg/bg", p.successFg, p.bg);
+            check("successFg/surfaceBg", p.successFg, p.surfaceBg);
+            check("infoBanner", p.infoBannerFg, p.infoBannerBg);
+            check("diffAdd", p.diffAddFg, p.diffAddBg);
+            check("diffDel", p.diffDelFg, p.diffDelBg);
+            check("diffHunk", p.diffHunkFg, p.diffHunkBg);
+            check("pdfFrame", p.pdfFrameFg, p.pdfFrameBg);
+
+            // Sintassi su sfondo editor e caretLine
+            check("synKeyword", p.synKeyword, p.bg);
+            check("synType", p.synType, p.bg);
+            check("synString", p.synString, p.bg);
+            check("synComment", p.synComment, p.bg);
+            check("synNumber", p.synNumber, p.bg);
+            check("synFunction", p.synFunction, p.bg);
+            check("synOperator", p.synOperator, p.bg);
+            check("synPreproc", p.synPreproc, p.bg);
+            check("synLatexCmd", p.synLatexCmd, p.bg);
+            check("synLatexGroup", p.synLatexGroup, p.bg);
+            check("synLatexSymbol", p.synLatexSymbol, p.bg);
+
+            // Terminale + tutti i 16 colori ANSI
+            check("termFg/termBg", p.termFg, p.termBg);
+            for (int i = 0; i < 16; ++i)
+                check(qPrintable(QStringLiteral("termAnsi[%1]").arg(i)), p.termAnsi[i], p.termBg);
+        }
+    }
+
+    void languageProfileJsonAndVars()
+    {
+        const QByteArray json = R"({
+            "id": "ruby_custom",
+            "label": "Ruby Custom",
+            "extensions": [".rb", "rake"],
+            "highlight": "ruby",
+            "keywords": ["def", "end"],
+            "run": [{"program": "ruby", "args": ["-w", "{file}"], "cwd": "{fileDir}"}],
+            "languageServer": {"program": "ruby-lsp", "args": []}
+        })";
+        LanguageProfile lp;
+        QString err;
+        QVERIFY(LanguageRegistry::parseProfileJson(QJsonDocument::fromJson(json).object(), lp, &err));
+        QCOMPARE(lp.id, QString("ruby_custom"));
+        QCOMPARE(lp.extensions, QStringList({".rb", ".rake"}));
+        QCOMPARE(lp.runSteps.size(), 1);
+        QCOMPARE(lp.languageServer.program, QString("ruby-lsp"));
+
+        const QHash<QString, QString> vars{
+            {"file", "/tmp/mio progetto/a.rb"},
+            {"fileDir", "/tmp/mio progetto"}
+        };
+        const QStringList args = LanguageRegistry::substituteArgs(lp.runSteps.first().args, vars);
+        QCOMPARE(args, QStringList({"-w", "/tmp/mio progetto/a.rb"}));
+    }
+
+    void naturalSortAndQuickOpen()
+    {
+        QVERIFY(FileExplorer::naturalCompare("cap2.tex", "cap10.tex") < 0);
+        QVERIFY(FileExplorer::naturalCompare("file1.c", "file2.c") < 0);
+        QVERIFY(FileExplorer::isExcludedDirName("target"));
+        QVERIFY(FileExplorer::isExcludedDirName(".venv"));
+        QVERIFY(FileExplorer::isExcludedDirName("node_modules"));
+        QVERIFY(!FileExplorer::isExcludedDirName("src"));
+
+        QVERIFY(QuickOpenDialog::matchScore("src/automi/dfa.c", "dfa") >
+                QuickOpenDialog::matchScore("src/automi/altro_dfa_test.c", "dfa"));
+        QVERIFY(QuickOpenDialog::matchScore("src/automi/dfa.c", "aut dfa") > 0);
+        QVERIFY(QuickOpenDialog::matchScore("src/automi/dfa.c", "xyz") < 0);
+    }
+
+    void lineDiff()
+    {
+        const auto d = DiffView::computeLineDiff("a\nb\nc", "a\nB\nc\nd");
+        bool sawRemB = false, sawAddB = false, sawAddD = false;
+        for (const auto &l : d) {
+            if (l.kind == DiffLine::Removed && l.text == "-b") sawRemB = true;
+            if (l.kind == DiffLine::Added && l.text == "+B") sawAddB = true;
+            if (l.kind == DiffLine::Added && l.text == "+d") sawAddD = true;
+        }
+        QVERIFY(sawRemB && sawAddB && sawAddD);
     }
 };
 

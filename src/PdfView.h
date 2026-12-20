@@ -6,6 +6,7 @@
 #include <QSet>
 #include <QSizeF>
 #include <QThread>
+#include <QTimer>
 #include <QVector>
 
 #include <atomic>
@@ -38,6 +39,7 @@ private:
 // Visualizzatore PDF: mantiene la pagina vecchia finché la nuova è pronta,
 // disegna prima le pagine visibili e poi al massimo una per lato, conserva
 // posizione e zoom tra una revisione e l'altra, con un limite di memoria per le immagini.
+// Supporta tema scuro sulla cornice, inversione opzionale della pagina PDF e SyncTeX.
 class PdfView : public QAbstractScrollArea {
     Q_OBJECT
 public:
@@ -49,6 +51,19 @@ public:
 
     // Messaggio al centro quando non c'è ancora alcun PDF (per esempio il primo errore).
     void setPlaceholder(const QString &text);
+
+    // Opzione pagina invertita (bianca di default anche in modalità scura).
+    void setInvertPages(bool invert);
+    bool invertPages() const { return m_invertPages; }
+
+    // Aggiorna i colori della cornice dal tema corrente.
+    void applyTheme();
+
+    // SyncTeX forward: scorre alla pagina e punto (coordinate PDF in pt, 1-based page) e evidenzia.
+    // Rispetta la precedenza dello scorrimento manuale recente.
+    void highlightPdfRect(int page1Based, const QRectF &pdfPointRect, bool forceScroll = true);
+    void resetManualScrollFlag() { m_manualScrollRecently = false; }
+    bool manualScrollActive() const { return m_manualScrollRecently; }
 
     quint64 displayedRevision() const { return m_cur.rev; }
     std::optional<quint64> pendingRevision() const;
@@ -69,6 +84,8 @@ signals:
     // La revisione è visibile sullo schermo (emesso dopo il disegno).
     void revisionShown(quint64 rev, double editedAt, double shownAt);
     void loadFailed(quint64 rev, const QString &error);
+    // SyncTeX inverse: Ctrl+clic su una pagina (page 1-based, x/y in punti tipografici dall'angolo in alto a sinistra).
+    void syncTexClicked(int page1Based, double xPt, double yPt);
 
 protected:
     void paintEvent(QPaintEvent *) override;
@@ -76,6 +93,7 @@ protected:
     void scrollContentsBy(int dx, int dy) override;
     void wheelEvent(QWheelEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
+    void mousePressEvent(QMouseEvent *) override;
 
 private:
     struct Doc {
@@ -115,11 +133,19 @@ private:
     int m_nextId = 1;
     double m_scale = 96.0 / 72.0; // pixel logici per punto
     bool m_fitWidth = true;
+    bool m_invertPages = false;
     QString m_placeholder;
-    // revisione appena sostituita, da notificare al prossimo disegno
     std::optional<quint64> m_justSwapped;
     double m_swapEditedAt = 0;
     double m_renderMsForSwap = 0;
+
+    // SyncTeX evidenziazione temporanea + precedenza scorrimento manuale
+    int m_highlightPage = -1; // 0-based
+    QRectF m_highlightPdfRect;
+    QTimer m_highlightTimer;
+    bool m_programmaticScroll = false;
+    bool m_manualScrollRecently = false;
+    QTimer m_manualScrollTimer;
 
     static constexpr int kGap = 12;
     static constexpr qint64 kMemoryBudget = 96ll * 1024 * 1024;

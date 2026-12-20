@@ -1,10 +1,12 @@
 #include "PdfView.h"
 
 #include "Clock.h"
+#include "ThemeManager.h"
 #include "TimingLog.h"
 
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPdfDocument>
 #include <QScrollBar>
@@ -45,7 +47,6 @@ void PdfRenderWorker::open(int docId, const QString &path)
 
 void PdfRenderWorker::render(int docId, int page, QSize pixelSize, quint64 generation)
 {
-    // Richiesta superata da un cambio di zoom: non serve più.
     if (generation < m_generation->load())
         return;
     QPdfDocument *doc = m_docs.value(docId);
@@ -73,6 +74,17 @@ PdfView::PdfView(QWidget *parent)
     verticalScrollBar()->setSingleStep(40);
     horizontalScrollBar()->setSingleStep(40);
 
+    m_highlightTimer.setSingleShot(true);
+    connect(&m_highlightTimer, &QTimer::timeout, this, [this] {
+        m_highlightPage = -1;
+        viewport()->update();
+    });
+
+    m_manualScrollTimer.setSingleShot(true);
+    connect(&m_manualScrollTimer, &QTimer::timeout, this, [this] { m_manualScrollRecently = false; });
+
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &PdfView::applyTheme);
+
     m_worker = new PdfRenderWorker(m_generation);
     m_worker->moveToThread(&m_thread);
     connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
@@ -86,6 +98,19 @@ PdfView::~PdfView()
 {
     m_thread.quit();
     m_thread.wait();
+}
+
+void PdfView::applyTheme()
+{
+    viewport()->update();
+}
+
+void PdfView::setInvertPages(bool invert)
+{
+    if (m_invertPages == invert)
+        return;
+    m_invertPages = invert;
+    viewport()->update();
 }
 
 std::optional<quint64> PdfView::pendingRevision() const
@@ -103,13 +128,11 @@ void PdfView::setPlaceholder(const QString &text)
 
 void PdfView::showRevision(const QString &pdfPath, quint64 rev, double editedAt)
 {
-    // Una revisione più vecchia di quella mostrata (o in arrivo) non deve sovrascriverla.
     if (m_cur.id && rev < m_cur.rev)
         return;
     if (m_next && rev < m_next->rev)
         return;
     if (m_next) {
-        // La revisione in attesa è superata: la abbandoniamo.
         QMetaObject::invokeMethod(m_worker, "close", Qt::QueuedConnection, Q_ARG(int, m_next->id));
     }
     Doc d;
@@ -197,7 +220,7 @@ void PdfView::maybeSwap()
     for (int p = first; p <= last; ++p) {
         auto it = m_next->images.constFind(p);
         if (it == m_next->images.constEnd() || it->size() != pixelSizeFor(*m_next, p))
-            return; // la vecchia pagina resta finché la nuova non è pronta
+            return;
     }
     const int oldId = m_cur.id;
     m_cur = std::move(*m_next);
@@ -206,7 +229,9 @@ void PdfView::maybeSwap()
         QMetaObject::invokeMethod(m_worker, "close", Qt::QueuedConnection, Q_ARG(int, oldId));
     m_placeholder.clear();
     updateLayout();
+    m_programmaticScroll = true;
     verticalScrollBar()->setValue(y);
+    m_programmaticScroll = false;
     m_justSwapped = m_cur.rev;
     m_swapEditedAt = m_cur.editedAt;
     requestPages(m_cur, true);
@@ -282,7 +307,6 @@ void PdfView::requestPages(Doc &doc, bool prefetch)
         last = qMin(int(doc.sizes.size()) - 1, last + 1);
     }
     const quint64 gen = m_generation->load();
-    // Prima le pagine visibili, poi quelle vicine.
     QVector<int> order;
     auto [vf, vl] = visibleRange(doc, y);
     for (int p = vf; p <= vl; ++p)
@@ -308,7 +332,6 @@ void PdfView::evict()
     if (cachedImageBytes() <= kMemoryBudget)
         return;
     auto [first, last] = visibleRange(m_cur, verticalScrollBar()->value());
-    // Rimuove prima le pagine più lontane da quelle visibili.
     QList<int> pages = m_cur.images.keys();
     std::sort(pages.begin(), pages.end(), [&](int a, int b) {
         auto dist = [&](int p) { return p < first ? first - p : p > last ? p - last : 0; };
@@ -396,7 +419,9 @@ void PdfView::setZoomFactor(double z)
     m_scale = z * 96.0 / 72.0;
     bumpGeneration();
     updateLayout();
+    m_programmaticScroll = true;
     verticalScrollBar()->setValue(scrollYFor(m_cur, page, frac));
+    m_programmaticScroll = false;
     requestPages(m_cur, true);
     if (m_next)
         requestPages(*m_next, false);
@@ -409,14 +434,38 @@ void PdfView::setFitWidth()
     m_fitWidth = true;
     applyFitWidth(m_cur.id ? m_cur : (m_next ? *m_next : m_cur));
     updateLayout();
+    m_programmaticScroll = true;
     verticalScrollBar()->setValue(scrollYFor(m_cur, page, frac));
+    m_programmaticScroll = false;
     requestPages(m_cur, true);
     viewport()->update();
 }
 
 void PdfView::scrollToPage(int page, double fraction)
 {
+    m_programmaticScroll = true;
     verticalScrollBar()->setValue(scrollYFor(m_cur, page, fraction));
+    m_programmaticScroll = false;
+}
+
+void PdfView::highlightPdfRect(int page1Based, const QRectF &pdfPointRect, bool forceScroll)
+{
+    const int page0 = page1Based - 1;
+    if (!m_cur.id || page0 < 0 || page0 >= m_cur.sizes.size())
+        return;
+    m_highlightPage = page0;
+    m_highlightPdfRect = pdfPointRect;
+    m_highlightTimer.start(2200);
+    // Lo scorrimento manuale ha precedenza sul movimento automatico (spec §6).
+    if (forceScroll || !m_manualScrollRecently) {
+        const QRectF pr = pageRect(m_cur, page0);
+        const double targetY = pr.top() + pdfPointRect.top() * m_scale - viewport()->height() * 0.3;
+        m_programmaticScroll = true;
+        verticalScrollBar()->setValue(qMax(0, int(std::lround(targetY))));
+        m_programmaticScroll = false;
+        requestPages(m_cur, true);
+    }
+    viewport()->update();
 }
 
 void PdfView::resizeEvent(QResizeEvent *e)
@@ -426,13 +475,20 @@ void PdfView::resizeEvent(QResizeEvent *e)
     if (m_fitWidth && m_cur.id)
         applyFitWidth(m_cur);
     updateLayout();
-    if (m_cur.id)
+    if (m_cur.id) {
+        m_programmaticScroll = true;
         verticalScrollBar()->setValue(scrollYFor(m_cur, page, frac));
+        m_programmaticScroll = false;
+    }
     requestPages(m_cur, true);
 }
 
-void PdfView::scrollContentsBy(int, int)
+void PdfView::scrollContentsBy(int dx, int dy)
 {
+    if (!m_programmaticScroll && (dx != 0 || dy != 0)) {
+        m_manualScrollRecently = true;
+        m_manualScrollTimer.start(2500);
+    }
     requestPages(m_cur, true);
     viewport()->update();
 }
@@ -445,6 +501,8 @@ void PdfView::wheelEvent(QWheelEvent *e)
         e->accept();
         return;
     }
+    m_manualScrollRecently = true;
+    m_manualScrollTimer.start(2500);
     QAbstractScrollArea::wheelEvent(e);
 }
 
@@ -467,12 +525,32 @@ void PdfView::keyPressEvent(QKeyEvent *e)
     QAbstractScrollArea::keyPressEvent(e);
 }
 
+void PdfView::mousePressEvent(QMouseEvent *e)
+{
+    if ((e->modifiers() & Qt::ControlModifier) && e->button() == Qt::LeftButton && m_cur.id) {
+        const double cx = e->position().x() + horizontalScrollBar()->value();
+        const double cy = e->position().y() + verticalScrollBar()->value();
+        for (int i = 0; i < m_cur.sizes.size(); ++i) {
+            const QRectF r = pageRect(m_cur, i);
+            if (r.contains(cx, cy)) {
+                const double xPt = (cx - r.left()) / m_scale;
+                const double yPt = (cy - r.top()) / m_scale;
+                emit syncTexClicked(i + 1, xPt, yPt);
+                e->accept();
+                return;
+            }
+        }
+    }
+    QAbstractScrollArea::mousePressEvent(e);
+}
+
 void PdfView::paintEvent(QPaintEvent *)
 {
+    const ThemePalette &pal = ThemeManager::instance().palette();
     QPainter p(viewport());
-    p.fillRect(viewport()->rect(), QColor(0x5a, 0x5d, 0x63));
+    p.fillRect(viewport()->rect(), pal.pdfFrameBg);
     if (!m_cur.id) {
-        p.setPen(QColor(0xf0, 0xf0, 0xf0));
+        p.setPen(pal.pdfFrameFg);
         const QString text = m_placeholder.isEmpty() ? tr("Il PDF comparirà qui dopo la prima compilazione.")
                                                      : m_placeholder;
         p.drawText(viewport()->rect().adjusted(24, 24, -24, -24), Qt::AlignCenter | Qt::TextWordWrap, text);
@@ -486,9 +564,27 @@ void PdfView::paintEvent(QPaintEvent *)
         QRectF r = pageRect(m_cur, i).translated(-sx, -sy);
         auto it = m_cur.images.constFind(i);
         if (it != m_cur.images.constEnd()) {
-            p.drawImage(r, *it);
+            if (m_invertPages) {
+                QImage inv = *it;
+                inv.invertPixels(QImage::InvertRgb);
+                p.drawImage(r, inv);
+            } else {
+                p.drawImage(r, *it);
+            }
         } else {
-            p.fillRect(r, Qt::white);
+            p.fillRect(r, m_invertPages ? QColor("#181b20") : Qt::white);
+        }
+        // Evidenziazione SyncTeX forward
+        if (i == m_highlightPage && !m_highlightPdfRect.isNull()) {
+            QRectF hr(r.left() + m_highlightPdfRect.left() * m_scale,
+                      r.top() + m_highlightPdfRect.top() * m_scale,
+                      qMax(24.0, m_highlightPdfRect.width() * m_scale),
+                      qMax(14.0, m_highlightPdfRect.height() * m_scale));
+            QColor fill = pal.accentBg;
+            fill.setAlpha(75);
+            p.fillRect(hr, fill);
+            p.setPen(QPen(pal.accentBg, 2));
+            p.drawRect(hr);
         }
     }
     if (m_justSwapped) {

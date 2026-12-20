@@ -1,21 +1,27 @@
 #include "LatexEditor.h"
 
 #include "Clock.h"
+#include "CodeLexer.h"
+#include "ThemeManager.h"
 #include "TimingLog.h"
-
-#include <Qsci/qscilexertex.h>
 
 #include <QFontDatabase>
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QMouseEvent>
+#include <QRegularExpression>
 #include <QScrollBar>
+#include <QSet>
+#include <QToolTip>
 
 #include <algorithm>
 #include <set>
 
 namespace {
 constexpr int kErrorIndicator = 8;
+constexpr int kWarningIndicator = 9;
 constexpr int kErrorMarker = 1;
+constexpr int kWarningMarker = 2;
 
 QString snippetPreview(const QString &snippet)
 {
@@ -36,6 +42,11 @@ QString snippetPreview(const QString &snippet)
     }
     return out.simplified();
 }
+
+bool isIdentChar(QChar c)
+{
+    return c.isLetterOrNumber() || c == '_';
+}
 } // namespace
 
 // ------------------------------------------------------------------ popup
@@ -48,14 +59,22 @@ CompletionPopup::CompletionPopup(LatexEditor *editor) : QListWidget(editor->view
     setSelectionMode(QAbstractItemView::SingleSelection);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setFrameShape(QFrame::Box);
-    setStyleSheet("QListWidget { background: #ffffff; border: 1px solid #9aa0a6; }"
-                  "QListWidget::item { padding: 2px 6px; color: #202124; }"
-                  "QListWidget::item:selected { background: #1a73e8; color: white; }");
+    applyTheme();
     hide();
     connect(this, &QListWidget::itemClicked, this, [this](QListWidgetItem *it) {
         setCurrentItem(it);
         m_editor->acceptCompletion();
     });
+}
+
+void CompletionPopup::applyTheme()
+{
+    const ThemePalette &p = ThemeManager::instance().palette();
+    setStyleSheet(QStringLiteral(
+                      "QListWidget { background: %1; border: 1px solid %2; color: %3; }"
+                      "QListWidget::item { padding: 2px 6px; color: %3; }"
+                      "QListWidget::item:selected { background: %4; color: %5; }")
+                      .arg(p.surfaceBg.name(), p.border.name(), p.fg.name(), p.accentBg.name(), p.accentFg.name()));
 }
 
 void CompletionPopup::paintEvent(QPaintEvent *e)
@@ -74,42 +93,137 @@ void CompletionPopup::paintEvent(QPaintEvent *e)
 LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
 {
     setUtf8(true);
-    QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    mono.setPointSize(11);
-    auto *lexer = new QsciLexerTeX(this);
-    lexer->setDefaultFont(mono);
-    lexer->setFont(mono);
-    setLexer(lexer);
-    setFont(mono);
+    m_monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    m_monoFont.setPointSize(11);
+    setFont(m_monoFont);
 
     setMarginType(0, QsciScintilla::NumberMargin);
     setMarginWidth(0, QStringLiteral("00000"));
-    setMarginWidth(1, 12);
+    setMarginWidth(1, 14);
     setMarginSensitivity(1, false);
-    setWrapMode(QsciScintilla::WrapWord);
-    setWrapIndentMode(QsciScintilla::WrapIndentSame);
     setCaretLineVisible(true);
-    setCaretLineBackgroundColor(QColor(0xf3, 0xf6, 0xfb));
     setBraceMatching(QsciScintilla::SloppyBraceMatch);
     setAutoIndent(true);
     setIndentationsUseTabs(false);
-    setIndentationWidth(2);
-    setTabWidth(2);
     setAutoCompletionSource(QsciScintilla::AcsNone);
     setEolMode(QsciScintilla::EolUnix);
     setScrollWidthTracking(true);
 
     indicatorDefine(QsciScintilla::SquiggleIndicator, kErrorIndicator);
-    setIndicatorForegroundColor(QColor(0xd9, 0x30, 0x25), kErrorIndicator);
+    indicatorDefine(QsciScintilla::SquiggleIndicator, kWarningIndicator);
     markerDefine(QsciScintilla::RightTriangle, kErrorMarker);
-    setMarkerBackgroundColor(QColor(0xd9, 0x30, 0x25), kErrorMarker);
-    setMarkerForegroundColor(QColor(0xd9, 0x30, 0x25), kErrorMarker);
+    markerDefine(QsciScintilla::Circle, kWarningMarker);
 
     m_popup = new CompletionPopup(this);
 
+    setLanguage(QStringLiteral("latex"));
+
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &LatexEditor::applyTheme);
     connect(this, &QsciScintillaBase::SCN_MODIFIED, this, &LatexEditor::onModified);
     connect(this, &QsciScintillaBase::SCN_UPDATEUI, this, &LatexEditor::onUpdateUi);
     connect(this, &QsciScintilla::textChanged, this, [this] { emit revisionChanged(++m_rev); });
+
+    // Dwell per diagnostica / hover LSP
+    sci(SCI_SETMOUSEDWELLTIME, 450);
+    connect(this, &QsciScintillaBase::SCN_DWELLSTART, this, [this](int pos, int x, int y) {
+        if (pos < 0)
+            return;
+        const int line0 = int(sci(SCI_LINEFROMPOSITION, pos));
+        const int lineStart = int(sci(SCI_POSITIONFROMLINE, line0));
+        const int byteCol = pos - lineStart;
+        QStringList msgs;
+        for (const EditorDiagnostic &d : m_diagnostics) {
+            if (d.line == line0 + 1)
+                msgs << d.message;
+        }
+        if (!msgs.isEmpty()) {
+            QToolTip::showText(viewport()->mapToGlobal(QPoint(x, y)), msgs.join('\n'), this);
+            return;
+        }
+        emit hoverRequested(line0, byteCol, viewport()->mapToGlobal(QPoint(x, y)));
+    });
+    connect(this, &QsciScintillaBase::SCN_DWELLEND, this, [](int, int, int) { QToolTip::hideText(); });
+}
+
+void LatexEditor::setLanguage(const QString &langId)
+{
+    const LanguageProfile *prof = LanguageRegistry::instance().findById(langId);
+    if (!prof)
+        prof = LanguageRegistry::instance().findById(QStringLiteral("text"));
+    m_langId = prof ? prof->id : QStringLiteral("text");
+    m_isLatex = prof && prof->isLatex;
+
+    QsciLexer *oldLexer = lexer();
+    QsciLexer *newLexer = prof ? CodeLexer::createForProfile(*prof, this) : nullptr;
+    setLexer(newLexer);
+    delete oldLexer;
+
+    // Impostazioni di indentazione e a capo per il linguaggio
+    const bool proseLike = m_isLatex || m_langId == QLatin1String("markdown") || m_langId == QLatin1String("text");
+    setWrapMode(proseLike ? QsciScintilla::WrapWord : QsciScintilla::WrapNone);
+    setWrapIndentMode(QsciScintilla::WrapIndentSame);
+
+    if (m_langId == QLatin1String("go")) {
+        setIndentationsUseTabs(true);
+        setIndentationWidth(4);
+        setTabWidth(4);
+    } else if (m_isLatex || m_langId == QLatin1String("json") || m_langId == QLatin1String("yaml") ||
+               m_langId == QLatin1String("html") || m_langId == QLatin1String("css") || m_langId == QLatin1String("ruby")) {
+        setIndentationsUseTabs(false);
+        setIndentationWidth(2);
+        setTabWidth(2);
+    } else {
+        setIndentationsUseTabs(false);
+        setIndentationWidth(4);
+        setTabWidth(4);
+    }
+
+    hidePopup();
+    endSnippet();
+    applyTheme();
+}
+
+void LatexEditor::applyTheme()
+{
+    const ThemePalette &p = ThemeManager::instance().palette();
+    if (QsciLexer *lx = lexer()) {
+        CodeLexer::applyTheme(lx, p, m_monoFont);
+    }
+    setFont(m_monoFont);
+    setPaper(p.bg);
+    setColor(p.fg);
+    setMarginsBackgroundColor(p.marginBg);
+    setMarginsForegroundColor(p.marginFg);
+    setMarginsFont(m_monoFont);
+    setCaretForegroundColor(p.fg);
+    setCaretLineBackgroundColor(p.caretLine);
+    setSelectionBackgroundColor(p.selectionBg);
+    setSelectionForegroundColor(p.selectionFg);
+    setMatchedBraceBackgroundColor(p.surfaceBg);
+    setMatchedBraceForegroundColor(p.accentText);
+    setUnmatchedBraceBackgroundColor(p.diffDelBg);
+    setUnmatchedBraceForegroundColor(p.errorFg);
+    setFoldMarginColors(p.marginBg, p.marginBg);
+
+    setIndicatorForegroundColor(p.errorFg, kErrorIndicator);
+    setIndicatorForegroundColor(p.warningFg, kWarningIndicator);
+    setMarkerBackgroundColor(p.errorFg, kErrorMarker);
+    setMarkerForegroundColor(p.errorFg, kErrorMarker);
+    setMarkerBackgroundColor(p.warningFg, kWarningMarker);
+    setMarkerForegroundColor(p.warningFg, kWarningMarker);
+
+    // Colora anche lo stile default di Scintilla per file senza lexer (Testo semplice)
+    sci(SCI_STYLESETBACK, STYLE_DEFAULT, p.bg.red() | (p.bg.green() << 8) | (p.bg.blue() << 16));
+    sci(SCI_STYLESETFORE, STYLE_DEFAULT, p.fg.red() | (p.fg.green() << 8) | (p.fg.blue() << 16));
+    if (!lexer()) {
+        sci(SCI_STYLECLEARALL);
+    }
+    sci(SCI_STYLESETBACK, STYLE_LINENUMBER, p.marginBg.red() | (p.marginBg.green() << 8) | (p.marginBg.blue() << 16));
+    sci(SCI_STYLESETFORE, STYLE_LINENUMBER, p.marginFg.red() | (p.marginFg.green() << 8) | (p.marginFg.blue() << 16));
+
+    if (m_popup)
+        m_popup->applyTheme();
+    viewport()->update();
 }
 
 QByteArray LatexEditor::utf8Text() const
@@ -124,6 +238,14 @@ QByteArray LatexEditor::utf8Text() const
 int LatexEditor::cursorPosition() const
 {
     return int(sci(SCI_GETCURRENTPOS));
+}
+
+void LatexEditor::currentLineColUtf8(int &line0, int &byteCol) const
+{
+    const int pos = cursorPosition();
+    line0 = int(sci(SCI_LINEFROMPOSITION, pos));
+    const int lineStart = int(sci(SCI_POSITIONFROMLINE, line0));
+    byteCol = pos - lineStart;
 }
 
 QString LatexEditor::range(int a, int b) const
@@ -160,10 +282,47 @@ QString LatexEditor::lineIndent() const
     return l.left(i);
 }
 
+QString LatexEditor::wordPrefixBeforeCursor() const
+{
+    const QString before = lineBeforeCursor();
+    int i = before.size();
+    while (i > 0 && isIdentChar(before.at(i - 1)))
+        --i;
+    return before.mid(i);
+}
+
+QStringList LatexEditor::localDocumentWords() const
+{
+    if (m_docWordsRev != m_rev) {
+        static const QRegularExpression wordRe(QStringLiteral("\\b[A-Za-z_][A-Za-z0-9_]{2,}\\b"));
+        QSet<QString> seen;
+        QStringList out;
+        // Limita la scansione ai primi 200 KB per restare istantaneo anche su file grandi.
+        const QString src = text().left(200000);
+        for (auto it = wordRe.globalMatch(src); it.hasNext();) {
+            const QString w = it.next().captured(0);
+            if (!seen.contains(w)) {
+                seen.insert(w);
+                out << w;
+                if (out.size() >= 600)
+                    break;
+            }
+        }
+        const_cast<LatexEditor *>(this)->m_docWords = out;
+        const_cast<LatexEditor *>(this)->m_docWordsRev = m_rev;
+    }
+    return m_docWords;
+}
+
 void LatexEditor::resetLatencies()
 {
     m_keyLatencies.clear();
     m_completionLatencies.clear();
+}
+
+void LatexEditor::triggerCompletion()
+{
+    updatePopup(true);
 }
 
 // ------------------------------------------------------------------ eventi
@@ -172,6 +331,14 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
 {
     const int key = e->key();
     const Qt::KeyboardModifiers mods = e->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+
+    // Ctrl+Spazio: attiva suggerimenti esplicitamente
+    if (key == Qt::Key_Space && (e->modifiers() & Qt::ControlModifier)) {
+        m_keyTime = Clock::nowMs();
+        updatePopup(true);
+        return;
+    }
+
     const bool printable = !e->text().isEmpty() && e->text().at(0).isPrint() && !mods;
     const bool editing = printable || key == Qt::Key_Backspace || key == Qt::Key_Delete || key == Qt::Key_Return ||
                          key == Qt::Key_Enter || key == Qt::Key_Tab || key == Qt::Key_Backtab;
@@ -209,6 +376,10 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
             return;
         case Qt::Key_Return:
         case Qt::Key_Enter:
+            if (!m_isLatex && !mods) {
+                acceptCompletion();
+                return;
+            }
             hidePopup();
             break;
         default:
@@ -230,7 +401,7 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
             return;
         }
         if (handleMirroredEdit(e)) {
-            updatePopup();
+            updatePopup(false);
             return;
         }
     }
@@ -238,8 +409,7 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
     QsciScintilla::keyPressEvent(e);
 
     if (printable || key == Qt::Key_Backspace || key == Qt::Key_Delete) {
-        // '{' apre l'elenco solo dopo \ref, \cite, \begin; uno spazio o '}' lo chiude.
-        updatePopup();
+        updatePopup(false);
     } else if (m_popup->isVisible() && key != Qt::Key_Shift && key != Qt::Key_Control && key != Qt::Key_Alt) {
         hidePopup();
     }
@@ -265,6 +435,13 @@ void LatexEditor::focusOutEvent(QFocusEvent *e)
 void LatexEditor::mousePressEvent(QMouseEvent *e)
 {
     hidePopup();
+    if ((e->modifiers() & Qt::ControlModifier) && e->button() == Qt::LeftButton) {
+        QsciScintilla::mousePressEvent(e);
+        int line0 = 0, byteCol = 0;
+        currentLineColUtf8(line0, byteCol);
+        emit ctrlClicked(line0 + 1, byteCol);
+        return;
+    }
     QsciScintilla::mousePressEvent(e);
 }
 
@@ -280,7 +457,7 @@ void LatexEditor::onModified(int pos, int type, const char *, int length, int, i
     if (m_fields.empty())
         return;
     if ((type & (SC_PERFORMED_UNDO | SC_PERFORMED_REDO)) && !m_internalEdit) {
-        m_fields.clear(); // un annullamento chiude il modello
+        m_fields.clear();
         return;
     }
     if (type & SC_MOD_INSERTTEXT) {
@@ -338,7 +515,6 @@ void LatexEditor::selectField(int navIndex)
         return;
     }
     if (navIndex >= int(order.size())) {
-        // oltre l'ultimo campo: fine del modello
         int end = 0;
         for (const Field &f : m_fields)
             if (f.number == -1)
@@ -410,7 +586,7 @@ bool LatexEditor::handleMirroredEdit(QKeyEvent *e)
     if (e->key() == Qt::Key_Backspace) {
         if (ca == cb) {
             if (ca == 0)
-                return true; // non si esce dal campo cancellando
+                return true;
             ca = int(sci(SCI_POSITIONBEFORE, primary.start + ca)) - primary.start;
         }
     } else if (e->key() == Qt::Key_Delete) {
@@ -430,7 +606,6 @@ bool LatexEditor::handleMirroredEdit(QKeyEvent *e)
     }
     const QByteArray updated = current.left(ca) + insert + current.mid(cb);
 
-    // Aggiorna tutte le copie in un'unica operazione annullabile, dalla più lontana.
     std::vector<int> targets;
     for (int i = 0; i < int(m_fields.size()); ++i)
         if (m_fields[i].number == number)
@@ -501,26 +676,60 @@ QStringList LatexEditor::completionItems() const
     return out;
 }
 
+int LatexEditor::completionCurrentRow() const
+{
+    return m_popup->currentRow();
+}
+
 void LatexEditor::hidePopup()
 {
     m_popup->hide();
     m_items.clear();
     m_completionKeyTime = -1;
+    m_popupCursorPos = -1;
 }
 
-void LatexEditor::updatePopup()
+void LatexEditor::refreshPopupGeometryAndShow(int prefixBytes)
 {
-    // Nessuna selezione estesa: il completamento lavora sul cursore.
+    const int pos = cursorPosition();
+    const int startPos = qMax(0, pos - prefixBytes);
+    const int x = int(sci(SCI_POINTXFROMPOSITION, 0, startPos));
+    const int y = int(sci(SCI_POINTYFROMPOSITION, 0, pos));
+    const int lineH = int(sci(SCI_TEXTHEIGHT, sci(SCI_LINEFROMPOSITION, pos)));
+    const int rowH = qMax(18, m_popup->sizeHintForRow(0));
+    const int rows = qMin(8, m_popup->count());
+    const int w = qMin(viewport()->width() - 8, qMax(320, m_popup->sizeHintForColumn(0) + 24));
+    const int h = rows * rowH + 2 * m_popup->frameWidth() + 2;
+    int px = qBound(4, x, qMax(4, viewport()->width() - w - 4));
+    int py = y + lineH;
+    if (py + h > viewport()->height() && y - h > 0)
+        py = y - h;
+    m_popup->setGeometry(px, py, w, h);
+    m_popup->show();
+    m_popup->raise();
+    m_popup->viewport()->update();
+    if (m_keyTime >= 0)
+        m_completionKeyTime = m_keyTime;
+}
+
+void LatexEditor::updatePopup(bool explicitTrigger)
+{
     if (sci(SCI_GETCURRENTPOS) != sci(SCI_GETANCHOR)) {
         hidePopup();
         return;
     }
+    if (!m_isLatex) {
+        updateCodePopup(explicitTrigger);
+        return;
+    }
+
     m_ctx = LatexContext::detect(lineBeforeCursor());
     if (m_ctx.kind == LatexContext::Kind::None) {
         hidePopup();
         return;
     }
     const int pos = cursorPosition();
+    m_popupCursorPos = pos;
     std::vector<Item> items;
     QStringList labels;
     bool math = false;
@@ -529,15 +738,14 @@ void LatexEditor::updatePopup()
     case LatexContext::Kind::Command: {
         math = LatexContext::isMathMode(range(qMax(0, pos - 4000), pos));
         for (const CompletionEntry *e : index.commands(m_ctx.prefix, math))
-            items.push_back({m_ctx.kind, e, {}});
-        // Comando già completo e senza argomenti: niente elenco.
+            items.push_back({m_ctx.kind, e, {}, {}, {}, false, false});
         if (items.size() == 1 && items[0].entry->trigger == m_ctx.prefix && items[0].entry->snippet == m_ctx.prefix)
             items.clear();
         break;
     }
     case LatexContext::Kind::Environment:
         for (const CompletionEntry *e : index.environments(m_ctx.prefix))
-            items.push_back({m_ctx.kind, e, {}});
+            items.push_back({m_ctx.kind, e, {}, {}, {}, false, false});
         break;
     case LatexContext::Kind::Label:
         if (m_labelsRev != m_rev) {
@@ -545,6 +753,9 @@ void LatexEditor::updatePopup()
             m_labelsRev = m_rev;
         }
         labels = m_labels;
+        for (const QString &pl : m_projectLabels)
+            if (!labels.contains(pl))
+                labels << pl;
         [[fallthrough]];
     case LatexContext::Kind::Citation: {
         const QStringList &source = m_ctx.kind == LatexContext::Kind::Label ? labels : m_bibKeys;
@@ -556,7 +767,7 @@ void LatexEditor::updatePopup()
                 contains << v;
         }
         for (const QString &v : starts + contains)
-            items.push_back({m_ctx.kind, nullptr, v});
+            items.push_back({m_ctx.kind, nullptr, v, {}, {}, false, false});
         if (items.size() > 60)
             items.resize(60);
         break;
@@ -564,6 +775,12 @@ void LatexEditor::updatePopup()
     case LatexContext::Kind::None:
         break;
     }
+
+    // Richiede anche completamento LSP asincrono (es. TexLab per etichette/citazioni/comandi)
+    int line0 = 0, byteCol = 0;
+    currentLineColUtf8(line0, byteCol);
+    emit lspCompletionRequested(m_rev, pos, line0, byteCol);
+
     if (items.empty()) {
         hidePopup();
         return;
@@ -588,26 +805,127 @@ void LatexEditor::updatePopup()
     }
     m_popup->setCurrentRow(0);
     m_popup->setUpdatesEnabled(true);
+    refreshPopupGeometryAndShow(int(m_ctx.prefix.toUtf8().size()));
+}
 
-    // Posizione: sotto l'inizio del prefisso, dentro la vista.
-    const int startPos = pos - int(m_ctx.prefix.toUtf8().size());
-    const int x = int(sci(SCI_POINTXFROMPOSITION, 0, startPos));
-    const int y = int(sci(SCI_POINTYFROMPOSITION, 0, pos));
-    const int lineH = int(sci(SCI_TEXTHEIGHT, sci(SCI_LINEFROMPOSITION, pos)));
-    const int rowH = qMax(18, m_popup->sizeHintForRow(0));
-    const int rows = qMin(8, m_popup->count());
-    const int w = qMin(viewport()->width() - 8, qMax(320, m_popup->sizeHintForColumn(0) + 24));
-    const int h = rows * rowH + 2 * m_popup->frameWidth() + 2;
-    int px = qBound(4, x, qMax(4, viewport()->width() - w - 4));
-    int py = y + lineH;
-    if (py + h > viewport()->height() && y - h > 0)
-        py = y - h;
-    m_popup->setGeometry(px, py, w, h);
-    m_popup->show();
-    m_popup->raise();
-    m_popup->viewport()->update();
-    if (m_keyTime >= 0)
-        m_completionKeyTime = m_keyTime;
+void LatexEditor::updateCodePopup(bool explicitTrigger)
+{
+    m_codePrefix = wordPrefixBeforeCursor();
+    const QString before = lineBeforeCursor();
+    const bool memberTrigger = before.endsWith('.') || before.endsWith("::") || before.endsWith("->");
+    if (!explicitTrigger && !memberTrigger && m_codePrefix.size() < 2) {
+        hidePopup();
+        return;
+    }
+
+    const int pos = cursorPosition();
+    m_popupCursorPos = pos;
+
+    // Richiede completamenti LSP asincroni subito
+    int line0 = 0, byteCol = 0;
+    currentLineColUtf8(line0, byteCol);
+    emit lspCompletionRequested(m_rev, pos, line0, byteCol);
+
+    // Primo elenco immediato da parole chiave + tipi + parole locali del documento
+    std::vector<Item> items;
+    QSet<QString> seen;
+    auto consider = [&](const QString &w, const QString &detail) {
+        if (w.isEmpty() || w == m_codePrefix || seen.contains(w))
+            return;
+        if (!m_codePrefix.isEmpty() && !w.startsWith(m_codePrefix, Qt::CaseInsensitive))
+            return;
+        seen.insert(w);
+        items.push_back({LatexContext::Kind::None, nullptr, w, w, detail, true, false});
+    };
+
+    if (!memberTrigger) {
+        if (const LanguageProfile *prof = LanguageRegistry::instance().findById(m_langId)) {
+            for (const QString &k : prof->keywords)
+                consider(k, tr("parola chiave"));
+            for (const QString &t : prof->types)
+                consider(t, tr("tipo"));
+        }
+        for (const QString &w : localDocumentWords())
+            consider(w, tr("locale"));
+    }
+
+    if (items.size() > 50)
+        items.resize(50);
+
+    if (items.empty()) {
+        // Mantiene aperto solo se arriveranno risposte LSP su trigger esplicito/membro
+        if (!explicitTrigger && !memberTrigger)
+            hidePopup();
+        else
+            m_items.clear();
+        return;
+    }
+
+    m_items = std::move(items);
+    m_popup->setUpdatesEnabled(false);
+    m_popup->clear();
+    for (const Item &it : m_items) {
+        QString label = it.value;
+        if (!it.detail.isEmpty())
+            label += QStringLiteral("   ") + it.detail;
+        m_popup->addItem(label);
+    }
+    m_popup->setCurrentRow(0);
+    m_popup->setUpdatesEnabled(true);
+    refreshPopupGeometryAndShow(int(m_codePrefix.toUtf8().size()));
+}
+
+void LatexEditor::mergeLspCompletions(quint64 rev, int expectedCursorPos, const QVector<LspCompletionItem> &lspItems)
+{
+    // Regola §6 / §7: le risposte tardive vengono ignorate se il cursore ha cambiato contesto o testo.
+    if (rev != m_rev || cursorPosition() != expectedCursorPos || lspItems.isEmpty())
+        return;
+
+    const QString prefix = m_isLatex ? m_ctx.prefix : m_codePrefix;
+    const int selectedRow = m_popup->isVisible() ? m_popup->currentRow() : 0;
+
+    QSet<QString> existing;
+    for (const Item &it : m_items)
+        existing.insert(it.entry ? it.entry->trigger : it.value);
+
+    int added = 0;
+    for (const LspCompletionItem &li : lspItems) {
+        QString key = li.label;
+        if (key.isEmpty())
+            continue;
+        if (!prefix.isEmpty() && !key.startsWith(prefix, Qt::CaseInsensitive) &&
+            !(m_isLatex && prefix.startsWith('\\') && ('\\' + key).startsWith(prefix, Qt::CaseInsensitive)))
+            continue;
+        if (existing.contains(key))
+            continue;
+        existing.insert(key);
+        Item it;
+        it.isCode = !m_isLatex;
+        it.kind = m_isLatex ? m_ctx.kind : LatexContext::Kind::None;
+        it.value = key;
+        it.insertText = li.insertText.isEmpty() ? key : li.insertText;
+        it.detail = li.detail.isEmpty() ? tr("LSP") : li.detail;
+        it.fromLsp = true;
+        m_items.push_back(it);
+        QString rowText = it.value;
+        if (!it.detail.isEmpty())
+            rowText += QStringLiteral("   ") + it.detail;
+        m_popup->addItem(rowText);
+        if (++added >= 40)
+            break;
+    }
+
+    if (added == 0)
+        return;
+
+    // Non spostare mai la selezione corrente se il popup era già visibile!
+    if (m_popup->isVisible()) {
+        if (selectedRow >= 0 && selectedRow < m_popup->count())
+            m_popup->setCurrentRow(selectedRow);
+    } else {
+        m_popup->setCurrentRow(0);
+        refreshPopupGeometryAndShow(int(prefix.toUtf8().size()));
+    }
 }
 
 void LatexEditor::acceptCompletion()
@@ -619,24 +937,42 @@ void LatexEditor::acceptCompletion()
     }
     const Item item = m_items[row];
     const LatexContext::Completion ctx = m_ctx;
+    const QString codePrefix = m_codePrefix;
     hidePopup();
     const int pos = cursorPosition();
+
+    if (item.isCode) {
+        const int from = pos - int(codePrefix.toUtf8().size());
+        const QString textToInsert = item.insertText.isEmpty() ? item.value : item.insertText;
+        m_internalEdit = true;
+        beginUndoAction();
+        replaceRange(from, pos, textToInsert);
+        endUndoAction();
+        m_internalEdit = false;
+        sci(SCI_GOTOPOS, from + int(textToInsert.toUtf8().size()));
+        return;
+    }
+
     const int from = pos - int(ctx.prefix.toUtf8().size());
 
     switch (item.kind) {
     case LatexContext::Kind::Command: {
-        const bool math = LatexContext::isMathMode(range(qMax(0, from - 4000), from));
-        QString snip = item.entry->snippet;
-        if (item.entry->mathOnly && !math)
-            snip = item.entry->trigger; // fuori dalla matematica: solo il nome del comando
-        insertSnippet(from, pos, snip);
-        updatePopup(); // \begin{, \cite{, \ref{ aprono subito l'elenco successivo
+        if (item.entry) {
+            const bool math = LatexContext::isMathMode(range(qMax(0, from - 4000), from));
+            QString snip = item.entry->snippet;
+            if (item.entry->mathOnly && !math)
+                snip = item.entry->trigger;
+            insertSnippet(from, pos, snip);
+            updatePopup(false);
+        } else {
+            const QString ins = item.insertText.isEmpty() ? item.value : item.insertText;
+            insertSnippet(from, pos, ins);
+        }
         break;
     }
     case LatexContext::Kind::Environment: {
-        const QString env = item.entry->trigger;
+        const QString env = item.entry ? item.entry->trigger : item.value;
         const QString body = CompletionIndex::instance().environmentBody(env);
-        // Dentro il modello di \begin: ricostruisce l'intero ambiente con il corpo adatto.
         const int fi = currentFieldIndex();
         const Field *span = nullptr;
         for (const Field &f : m_fields)
@@ -670,33 +1006,55 @@ void LatexEditor::acceptCompletion()
     }
 }
 
-// ------------------------------------------------------------------ errori
+// ------------------------------------------------------------------ errori e diagnostica
 
-void LatexEditor::showError(int line, const QString &)
+void LatexEditor::showError(int line, const QString &message)
+{
+    EditorDiagnostic d;
+    d.line = line;
+    d.isWarning = false;
+    d.message = message;
+    setDiagnostics({d});
+}
+
+void LatexEditor::setDiagnostics(const QVector<EditorDiagnostic> &diags)
 {
     clearErrors();
-    if (line <= 0 || line > lines())
-        return;
-    const int l = line - 1;
-    const int start = int(sci(SCI_POSITIONFROMLINE, l));
-    const int end = int(sci(SCI_GETLINEENDPOSITION, l));
-    sci(SCI_SETINDICATORCURRENT, kErrorIndicator);
-    sci(SCI_INDICATORFILLRANGE, start, qMax(1, end - start));
-    markerAdd(l, kErrorMarker);
+    m_diagnostics = diags;
+    const int totalLines = lines();
+    for (const EditorDiagnostic &d : diags) {
+        if (d.line <= 0 || d.line > totalLines)
+            continue;
+        const int l = d.line - 1;
+        const int lineStart = int(sci(SCI_POSITIONFROMLINE, l));
+        const int lineEnd = int(sci(SCI_GETLINEENDPOSITION, l));
+        const int start = qBound(lineStart, lineStart + d.colStart, lineEnd);
+        const int end = (d.colEnd > d.colStart) ? qBound(start + 1, lineStart + d.colEnd, lineEnd)
+                                                : qMax(start + 1, lineEnd);
+        sci(SCI_SETINDICATORCURRENT, d.isWarning ? kWarningIndicator : kErrorIndicator);
+        sci(SCI_INDICATORFILLRANGE, start, qMax(1, end - start));
+        markerAdd(l, d.isWarning ? kWarningMarker : kErrorMarker);
+    }
 }
 
 void LatexEditor::clearErrors()
 {
+    m_diagnostics.clear();
+    const long len = sci(SCI_GETLENGTH);
     sci(SCI_SETINDICATORCURRENT, kErrorIndicator);
-    sci(SCI_INDICATORCLEARRANGE, 0, sci(SCI_GETLENGTH));
+    sci(SCI_INDICATORCLEARRANGE, 0, len);
+    sci(SCI_SETINDICATORCURRENT, kWarningIndicator);
+    sci(SCI_INDICATORCLEARRANGE, 0, len);
     markerDeleteAll(kErrorMarker);
+    markerDeleteAll(kWarningMarker);
 }
 
-void LatexEditor::goToLine(int line)
+void LatexEditor::goToLine(int line, int col)
 {
     if (line <= 0)
         return;
-    setCursorPosition(line - 1, 0);
-    ensureLineVisible(line - 1);
+    const int l = qBound(0, line - 1, qMax(0, lines() - 1));
+    setCursorPosition(l, qMax(0, col));
+    ensureLineVisible(l);
     setFocus();
 }

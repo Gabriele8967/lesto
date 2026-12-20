@@ -1,58 +1,70 @@
 #include "MainWindow.h"
 
 #include "Clock.h"
+#include "DiffView.h"
+#include "FileExplorer.h"
+#include "LanguageProfile.h"
+#include "LanguageSelector.h"
 #include "LatexContext.h"
 #include "LatexEditor.h"
 #include "PdfView.h"
+#include "QuickOpenDialog.h"
+#include "SearchPanel.h"
+#include "SessionManager.h"
 #include "TimingLog.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPushButton>
+#include <QResizeEvent>
 #include <QSaveFile>
 #include <QScrollBar>
 #include <QSettings>
 #include <QShortcut>
 #include <QSplitter>
+#include <QStackedWidget>
+#include <QStandardPaths>
 #include <QStatusBar>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QToolBar>
 #include <QToolButton>
 #include <QToolTip>
+#include <QUuid>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrentRun>
 
 namespace {
-const char *kAccent = "#1a73e8";
-
-QString stateLabel(const QString &s)
-{
-    return s;
+constexpr int kMinSplitHalfPx = 440; // Regola schermi piccoli (spec §2)
 }
-} // namespace
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
     m_preview = new PreviewController(this);
     buildUi();
-    m_preview->setSourceProvider([this] { return m_editor->utf8Text(); });
+    buildMenus();
 
-    connect(m_editor, &LatexEditor::revisionChanged, this, [this](quint64 rev) {
-        if (!m_loaded)
-            return;
-        m_preview->notifyEdit(rev);
-        refreshStatus();
+    m_preview->setSourceProvider([this] {
+        EditorTab *t = activeTab();
+        return (t && t->editor) ? t->editor->utf8Text() : QByteArray();
     });
+
     connect(m_preview, &PreviewController::stateChanged, this, &MainWindow::refreshStatus);
     connect(m_preview, &PreviewController::resultReady, this, &MainWindow::onResult);
     connect(m_preview, &PreviewController::slowCompilesDetected, this, [this](bool slow) {
@@ -71,63 +83,450 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         m_errorLabel->setText(tr("Revisione %1: %2").arg(rev).arg(err));
         m_errorLabel->show();
     });
+
+    connect(&m_fileWatcher, &QFileSystemWatcher::fileChanged, this, &MainWindow::onDiskFileChanged);
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &MainWindow::applyTheme);
+    connect(&LanguageRegistry::instance(), &LanguageRegistry::toolsChanged, this, &MainWindow::updateTopBar);
+
+    m_draftTimer.setSingleShot(true);
+    m_draftTimer.setInterval(1200);
+    connect(&m_draftTimer, &QTimer::timeout, this, &MainWindow::flushDraftAutosave);
+
+    // Carica opzione PDF invertito (bianca di default!)
+    QSettings s;
+    const bool invPdf = s.value(QStringLiteral("pdf/invertPages"), false).toBool();
+    m_pdf->setInvertPages(invPdf);
+    m_invertPdfAction->setChecked(invPdf);
+    m_invertPdfBtn->setChecked(invPdf);
+
+    // All'avvio senza progetto: foglio vuoto pronto subito (nessuna pagina di benvenuto, spec §2)
+    newUntitledTab(QStringLiteral("text"));
+    setSidebarVisible(false);
+    applyTheme();
+    updateTopBar();
+    updateProjectMenu();
+}
+
+MainWindow::~MainWindow()
+{
+    m_draftTimer.stop();
 }
 
 void MainWindow::buildUi()
 {
     resize(1280, 800);
+    setWindowTitle(QStringLiteral("Lesto"));
 
-    // Barra superiore: Progetto · LaTeX ▾ · Compila · Git
+    // -------------------------------------------------------- Barra superiore (spec §2)
     auto *top = addToolBar(tr("Principale"));
     top->setMovable(false);
     top->setFloatable(false);
-    m_projectLabel = new QLabel(tr("Nessun progetto"));
-    m_projectLabel->setContentsMargins(8, 0, 12, 0);
-    m_projectLabel->setStyleSheet("font-weight: 600;");
-    top->addWidget(m_projectLabel);
-    auto *lang = new QToolButton;
-    lang->setText(tr("LaTeX ▾"));
-    lang->setToolTip(tr("Linguaggio della scheda (gli altri profili arrivano nella fase 2)"));
-    lang->setPopupMode(QToolButton::InstantPopup);
-    auto *langMenu = new QMenu(lang);
-    langMenu->addAction(tr("LaTeX"))->setCheckable(true);
-    langMenu->actions().first()->setChecked(true);
-    lang->setMenu(langMenu);
-    top->addWidget(lang);
 
-    auto *compile = new QAction(tr("Compila"), this);
-    compile->setShortcut(Qt::Key_F5);
-    compile->setToolTip(tr("Compilazione completa con latexmk (F5)"));
-    connect(compile, &QAction::triggered, this, [this] { m_preview->requestFull(); });
-    top->addAction(compile);
-    if (auto *b = qobject_cast<QToolButton *>(top->widgetForAction(compile)))
-        b->setStyleSheet(QStringLiteral("QToolButton { background: %1; color: white; border-radius: 4px; padding: 4px 12px; }")
-                             .arg(kAccent));
-    auto *git = new QAction(tr("Git"), this);
-    git->setEnabled(false);
-    git->setToolTip(tr("Arriva nella fase 4"));
-    top->addAction(git);
+    m_projectBtn = new QToolButton;
+    m_projectBtn->setText(tr("Nessun progetto ▾"));
+    m_projectBtn->setPopupMode(QToolButton::InstantPopup);
+    m_projectBtn->setStyleSheet(QStringLiteral("font-weight: 600;"));
+    m_projectMenu = new QMenu(m_projectBtn);
+    m_projectBtn->setMenu(m_projectMenu);
+    top->addWidget(m_projectBtn);
 
-    // Menu essenziale
+    m_langBtn = new QToolButton;
+    m_langBtn->setText(tr("Testo semplice ▾"));
+    m_langBtn->setToolTip(tr("Cambia linguaggio, nuova prova o configura strumenti (Ctrl+L)"));
+    connect(m_langBtn, &QToolButton::clicked, this, &MainWindow::openLanguageSelector);
+    top->addWidget(m_langBtn);
+
+    m_runAction = new QAction(tr("Esegui"), this);
+    m_runAction->setShortcut(Qt::Key_F5);
+    m_runAction->setToolTip(tr("Esegui il programma o compila il documento LaTeX (F5)"));
+    connect(m_runAction, &QAction::triggered, this, &MainWindow::onRunOrCompile);
+    top->addAction(m_runAction);
+    if (auto *b = qobject_cast<QToolButton *>(top->widgetForAction(m_runAction))) {
+        m_runBtn = b;
+        m_runBtn->setProperty("primary", true);
+    }
+
+    m_gitBtn = new QToolButton;
+    m_gitBtn->setText(tr("Git"));
+    m_gitBtn->setToolTip(tr("Apri pannello Git (Ctrl+Shift+G)"));
+    connect(m_gitBtn, &QToolButton::clicked, this, [this] {
+        if (sidebarVisible() && m_sidebarStack->currentIndex() == int(SidebarView::Git))
+            setSidebarVisible(false);
+        else
+            showSidebarView(SidebarView::Git);
+    });
+    top->addWidget(m_gitBtn);
+
+    // -------------------------------------------------------- Area centrale
+    auto *central = new QWidget;
+    auto *cl = new QVBoxLayout(central);
+    cl->setContentsMargins(0, 0, 0, 0);
+    cl->setSpacing(0);
+
+    // Banner fiducia progetto
+    m_trustBar = new QWidget;
+    auto *tl = new QHBoxLayout(m_trustBar);
+    tl->setContentsMargins(10, 4, 10, 4);
+    m_trustLabel = new QLabel(tr("Progetto aperto in sola modifica: compilazione ed esecuzione sono disattivate finché non le abiliti."));
+    tl->addWidget(m_trustLabel, 1);
+    auto *trustBtn = new QToolButton;
+    trustBtn->setText(tr("Abilita strumenti del progetto"));
+    connect(trustBtn, &QToolButton::clicked, this, [this] { setTrusted(true); });
+    tl->addWidget(trustBtn);
+    m_trustBar->hide();
+    cl->addWidget(m_trustBar);
+
+    // Banner modifiche esterne sul disco (spec §4)
+    m_conflictBar = new QWidget;
+    auto *cfl = new QHBoxLayout(m_conflictBar);
+    cfl->setContentsMargins(10, 4, 10, 4);
+    m_conflictLabel = new QLabel(tr("Il file è stato modificato sul disco da un programma esterno."));
+    cfl->addWidget(m_conflictLabel, 1);
+    auto *cmpBtn = new QToolButton;
+    cmpBtn->setText(tr("Confronta…"));
+    connect(cmpBtn, &QToolButton::clicked, this, [this] {
+        if (EditorTab *t = activeTab())
+            compareExternalChange(t);
+    });
+    auto *reloadBtn = new QToolButton;
+    reloadBtn->setText(tr("Ricarica dal disco"));
+    connect(reloadBtn, &QToolButton::clicked, this, [this] {
+        if (EditorTab *t = activeTab())
+            reloadTabFromDisk(t);
+    });
+    auto *keepBtn = new QToolButton;
+    keepBtn->setText(tr("Ignora"));
+    connect(keepBtn, &QToolButton::clicked, this, [this] {
+        if (EditorTab *t = activeTab()) {
+            t->externalChanged = false;
+            m_conflictBar->hide();
+        }
+    });
+    cfl->addWidget(cmpBtn);
+    cfl->addWidget(reloadBtn);
+    cfl->addWidget(keepBtn);
+    m_conflictBar->hide();
+    cl->addWidget(m_conflictBar);
+
+    // Banner strumento assente (spec §3)
+    m_toolWarningBar = new QWidget;
+    auto *twl = new QHBoxLayout(m_toolWarningBar);
+    twl->setContentsMargins(10, 3, 10, 3);
+    m_toolWarningLabel = new QLabel;
+    twl->addWidget(m_toolWarningLabel, 1);
+    auto *cfgToolBtn = new QToolButton;
+    cfgToolBtn->setText(tr("Configura"));
+    connect(cfgToolBtn, &QToolButton::clicked, this, [this] {
+        if (EditorTab *t = activeTab()) {
+            if (!m_langPopup)
+                m_langPopup = new LanguageSelectorPopup(this);
+            m_langPopup->openToolConfigDialog(t->languageId, this);
+            updateTopBar();
+        }
+    });
+    auto *dismissWarn = new QToolButton;
+    dismissWarn->setText(QStringLiteral("×"));
+    connect(dismissWarn, &QToolButton::clicked, m_toolWarningBar, &QWidget::hide);
+    twl->addWidget(cfgToolBtn);
+    twl->addWidget(dismissWarn);
+    m_toolWarningBar->hide();
+    cl->addWidget(m_toolWarningBar);
+
+    // Splitter esterno: [barra laterale | area di lavoro]
+    m_outerSplit = new QSplitter(Qt::Horizontal);
+    m_outerSplit->setChildrenCollapsible(false);
+
+    // Barra laterale sinistra: una vista alla volta (File / Ricerca / Git)
+    m_sidebarContainer = new QWidget;
+    m_sidebarContainer->setMinimumWidth(190);
+    auto *sbl = new QVBoxLayout(m_sidebarContainer);
+    sbl->setContentsMargins(0, 0, 0, 0);
+    sbl->setSpacing(0);
+
+    auto *sbSwitch = new QWidget;
+    auto *swl = new QHBoxLayout(sbSwitch);
+    swl->setContentsMargins(4, 3, 4, 3);
+    swl->setSpacing(2);
+    m_sbFilesBtn = new QToolButton;
+    m_sbFilesBtn->setText(tr("File"));
+    m_sbFilesBtn->setCheckable(true);
+    m_sbFilesBtn->setChecked(true);
+    m_sbSearchBtn = new QToolButton;
+    m_sbSearchBtn->setText(tr("Cerca"));
+    m_sbSearchBtn->setCheckable(true);
+    m_sbGitBtn = new QToolButton;
+    m_sbGitBtn->setText(tr("Git"));
+    m_sbGitBtn->setCheckable(true);
+    auto *sbCloseBtn = new QToolButton;
+    sbCloseBtn->setText(QStringLiteral("×"));
+    sbCloseBtn->setToolTip(tr("Chiudi barra laterale (Ctrl+B)"));
+    swl->addWidget(m_sbFilesBtn);
+    swl->addWidget(m_sbSearchBtn);
+    swl->addWidget(m_sbGitBtn);
+    swl->addStretch();
+    swl->addWidget(sbCloseBtn);
+    sbl->addWidget(sbSwitch);
+
+    m_sidebarStack = new QStackedWidget;
+    m_explorer = new FileExplorer;
+    m_searchPanel = new SearchPanel;
+    m_gitPlaceholder = new QWidget;
+    auto *gpl = new QVBoxLayout(m_gitPlaceholder);
+    gpl->addWidget(new QLabel(tr("Pannello Git (in attivazione nella fase 4)")));
+    gpl->addStretch();
+
+    m_sidebarStack->addWidget(m_explorer);
+    m_sidebarStack->addWidget(m_searchPanel);
+    m_sidebarStack->addWidget(m_gitPlaceholder);
+    sbl->addWidget(m_sidebarStack, 1);
+
+    connect(m_sbFilesBtn, &QToolButton::clicked, this, [this] { showSidebarView(SidebarView::Files); });
+    connect(m_sbSearchBtn, &QToolButton::clicked, this, [this] { showSidebarView(SidebarView::Search); });
+    connect(m_sbGitBtn, &QToolButton::clicked, this, [this] { showSidebarView(SidebarView::Git); });
+    connect(sbCloseBtn, &QToolButton::clicked, this, [this] { setSidebarVisible(false); });
+
+    connect(m_explorer, &FileExplorer::fileSingleClicked, this, [this](const QString &p) {
+        openFile(p, m_trusted, true);
+    });
+    connect(m_explorer, &FileExplorer::fileDoubleClicked, this, [this](const QString &p) {
+        openFile(p, m_trusted, false);
+    });
+    connect(m_explorer, &FileExplorer::fileCreated, this, [this](const QString &p) {
+        openFile(p, m_trusted, false);
+    });
+    connect(m_explorer, &FileExplorer::pathRenamed, this, &MainWindow::onPathRenamed);
+    connect(m_explorer, &FileExplorer::pathDeleted, this, &MainWindow::onPathDeleted);
+
+    connect(m_searchPanel, &SearchPanel::matchActivated, this, [this](const QString &p, int line, int col) {
+        openFile(p, m_trusted, false, line, col);
+    });
+
+    m_outerSplit->addWidget(m_sidebarContainer);
+
+    // Splitter di lavoro: [schede editor | pannello PDF]
+    m_workSplit = new QSplitter(Qt::Horizontal);
+    m_workSplit->setChildrenCollapsible(false);
+
+    m_tabs = new QTabWidget;
+    m_tabs->setDocumentMode(true);
+    m_tabs->setTabsClosable(true);
+    m_tabs->setMovable(true);
+    m_tabs->setUsesScrollButtons(true);
+    m_tabs->setMinimumWidth(200);
+    connect(m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onCurrentTabChanged);
+    connect(m_tabs, &QTabWidget::tabCloseRequested, this, &MainWindow::closeTab);
+    connect(m_tabs->tabBar(), &QTabBar::tabBarDoubleClicked, this, [this](int idx) {
+        if (idx >= 0)
+            promotePreviewTab(idx);
+    });
+    m_workSplit->addWidget(m_tabs);
+
+    // Pannello PDF (destra)
+    m_pdfPane = new QWidget;
+    auto *pdfLayout = new QVBoxLayout(m_pdfPane);
+    pdfLayout->setContentsMargins(0, 0, 0, 0);
+    pdfLayout->setSpacing(0);
+    m_pdfHeader = new QWidget;
+    auto *hl = new QHBoxLayout(m_pdfHeader);
+    hl->setContentsMargins(8, 3, 8, 3);
+    m_statusChip = new QToolButton;
+    m_statusChip->setAutoRaise(true);
+    m_statusChip->setToolTip(tr("Clic per i dettagli della compilazione"));
+    connect(m_statusChip, &QToolButton::clicked, this, &MainWindow::showDetails);
+    hl->addWidget(m_statusChip);
+    hl->addStretch();
+    m_invertPdfBtn = new QToolButton;
+    m_invertPdfBtn->setText(tr("Inverti pagina"));
+    m_invertPdfBtn->setCheckable(true);
+    m_invertPdfBtn->setToolTip(tr("Inverti i colori della pagina PDF (bianca per impostazione predefinita)"));
+    connect(m_invertPdfBtn, &QToolButton::toggled, this, [this](bool on) {
+        m_pdf->setInvertPages(on);
+        if (m_invertPdfAction) {
+            QSignalBlocker b(m_invertPdfAction);
+            m_invertPdfAction->setChecked(on);
+        }
+        QSettings s;
+        s.setValue(QStringLiteral("pdf/invertPages"), on);
+    });
+    hl->addWidget(m_invertPdfBtn);
+    m_pdfInfo = new QLabel;
+    hl->addWidget(m_pdfInfo);
+    pdfLayout->addWidget(m_pdfHeader);
+    m_pdf = new PdfView;
+    m_pdf->setMinimumWidth(200);
+    pdfLayout->addWidget(m_pdf, 1);
+    m_workSplit->addWidget(m_pdfPane);
+    m_workSplit->setStretchFactor(0, 1);
+    m_workSplit->setStretchFactor(1, 1);
+    m_pdfPane->hide();
+
+    m_outerSplit->addWidget(m_workSplit);
+    m_outerSplit->setStretchFactor(0, 0);
+    m_outerSplit->setStretchFactor(1, 1);
+
+    cl->addWidget(m_outerSplit, 1);
+
+    // Log LaTeX su richiesta
+    m_logView = new QPlainTextEdit;
+    m_logView->setReadOnly(true);
+    m_logView->setMaximumBlockCount(10000);
+    m_logView->setFont(QFont(QStringLiteral("monospace"), 9));
+    m_logView->setMinimumHeight(120);
+    m_logView->hide();
+    cl->addWidget(m_logView);
+
+    setCentralWidget(central);
+
+    // Barra di stato
+    m_errorLabel = new QLabel;
+    m_errorLabel->setTextInteractionFlags(Qt::LinksAccessibleByMouse);
+    connect(m_errorLabel, &QLabel::linkActivated, this, [this](const QString &) {
+        if (!m_errorFile.isEmpty() && !m_projectDir.isEmpty()) {
+            const QString target = QDir(m_projectDir).filePath(m_errorFile);
+            if (QFileInfo::exists(target)) {
+                openFile(target, m_trusted, false, m_errorLine, 0);
+                return;
+            }
+        }
+        if (LatexEditor *ed = editor())
+            ed->goToLine(m_errorLine);
+    });
+    statusBar()->addWidget(m_errorLabel, 1);
+
+    m_hintLabel = new QLabel;
+    m_hintLabel->hide();
+    statusBar()->addPermanentWidget(m_hintLabel);
+
+    m_onSaveButton = new QToolButton;
+    m_onSaveButton->setText(tr("Aggiorna al salvataggio"));
+    m_onSaveButton->setCheckable(true);
+    m_onSaveButton->hide();
+    connect(m_onSaveButton, &QToolButton::toggled, this, [this](bool on) {
+        m_preview->setMode(on ? PreviewController::Mode::OnSave : PreviewController::Mode::Live);
+        refreshStatus();
+    });
+    statusBar()->addPermanentWidget(m_onSaveButton);
+
+    m_logButton = new QToolButton;
+    m_logButton->setText(tr("Log"));
+    m_logButton->setCheckable(true);
+    connect(m_logButton, &QToolButton::toggled, this, [this](bool on) {
+        m_logView->setVisible(on);
+        if (on)
+            m_logView->setPlainText(m_lastResult.log);
+    });
+    statusBar()->addPermanentWidget(m_logButton);
+
+    // Scorciatoie globali
+    connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_L), this), &QShortcut::activated, this, &MainWindow::openLanguageSelector);
+    connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_P), this), &QShortcut::activated, this, &MainWindow::openQuickOpen);
+    connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Tab), this), &QShortcut::activated, this, [this] { switchTabMru(false); });
+    connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab), this), &QShortcut::activated, this,
+            [this] { switchTabMru(true); });
+    connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Backtab), this), &QShortcut::activated, this,
+            [this] { switchTabMru(true); });
+}
+
+void MainWindow::buildMenus()
+{
     auto *file = menuBar()->addMenu(tr("&File"));
-    auto *open = file->addAction(tr("Apri…"), this, [this] {
-        const QString p = QFileDialog::getOpenFileName(this, tr("Apri documento"), QFileInfo(m_path).absolutePath(),
-                                                       tr("LaTeX (*.tex)"));
+    file->addAction(tr("Nuovo foglio"), this, [this] { newUntitledTab(QStringLiteral("text")); })
+        ->setShortcut(QKeySequence::New);
+    file->addAction(tr("Apri file…"), this, [this] {
+        const QString start = !m_projectDir.isEmpty() ? m_projectDir
+                              : (activeTab() && !activeTab()->filePath.isEmpty() ? QFileInfo(activeTab()->filePath).absolutePath()
+                                                                                 : QDir::currentPath());
+        const QString p = QFileDialog::getOpenFileName(this, tr("Apri file"), start);
         if (!p.isEmpty())
             openFile(p);
-    });
-    open->setShortcut(QKeySequence::Open);
-    file->addAction(tr("Salva"), this, &MainWindow::save)->setShortcut(QKeySequence::Save);
+    })->setShortcut(QKeySequence::Open);
+    file->addAction(tr("Apri cartella…"), this, [this] {
+        const QString d = QFileDialog::getExistingDirectory(this, tr("Apri cartella progetto"),
+                                                            m_projectDir.isEmpty() ? QDir::currentPath() : m_projectDir);
+        if (!d.isEmpty())
+            openFolder(d);
+    })->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
+    m_recentProjectsMenu = file->addMenu(tr("Progetti recenti"));
+    file->addAction(tr("Apri documento di prova LaTeX"), this, &MainWindow::openSampleLatexDocument);
+    file->addSeparator();
+    file->addAction(tr("Salva"), this, [this] { saveTab(activeTabIndex(), false); })->setShortcut(QKeySequence::Save);
+    file->addAction(tr("Salva con nome…"), this, [this] { saveTab(activeTabIndex(), true); })
+        ->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
+    file->addAction(tr("Salva tutto"), this, &MainWindow::saveAll);
     file->addAction(tr("Esporta PDF…"), this, &MainWindow::exportPdf)->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_E));
     file->addSeparator();
+    file->addAction(tr("Chiudi scheda"), this, [this] { closeTab(activeTabIndex()); })->setShortcut(QKeySequence::Close);
     file->addAction(tr("Esci"), this, &QWidget::close)->setShortcut(QKeySequence::Quit);
 
+    auto *edit = menuBar()->addMenu(tr("&Modifica"));
+    edit->addAction(tr("Cerca file (Ctrl+P)…"), this, &MainWindow::openQuickOpen);
+    edit->addAction(tr("Cerca nel progetto…"), this, [this] {
+        showSidebarView(SidebarView::Search);
+        m_searchPanel->focusSearchInput(editor() ? editor()->selectedText() : QString());
+    })->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F));
+    edit->addAction(tr("Cambia linguaggio…"), this, &MainWindow::openLanguageSelector);
+    edit->addAction(tr("Inserisci modello minimo"), this, [this] {
+        EditorTab *t = activeTab();
+        if (!t || !t->editor)
+            return;
+        if (const LanguageProfile *p = LanguageRegistry::instance().findById(t->languageId)) {
+            if (!p->templateCode.isEmpty()) {
+                t->editor->setText(p->templateCode);
+                promotePreviewTab(activeTabIndex());
+            }
+        }
+    });
+
     auto *view = menuBar()->addMenu(tr("&Vista"));
+    m_sidebarAction = view->addAction(tr("Barra laterale"));
+    m_sidebarAction->setCheckable(true);
+    m_sidebarAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_B));
+    connect(m_sidebarAction, &QAction::triggered, this, &MainWindow::setSidebarVisible);
+
+    view->addAction(tr("Esplora file"), this, [this] { showSidebarView(SidebarView::Files); })
+        ->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_E));
+    view->addAction(tr("Git"), this, [this] { showSidebarView(SidebarView::Git); })
+        ->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_G));
+    view->addSeparator();
     view->addAction(tr("Alterna sorgente / PDF"), this, &MainWindow::toggleSingleView)->setShortcut(Qt::Key_F6);
     view->addAction(tr("Ripristina le due metà"), this, [this] { setViewMode(ViewMode::Split); })
         ->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Backslash));
+    view->addAction(tr("Adatta PDF alla larghezza"), this, [this] { m_pdf->setFitWidth(); });
+    m_invertPdfAction = view->addAction(tr("Inverti colori pagina PDF"));
+    m_invertPdfAction->setCheckable(true);
+    connect(m_invertPdfAction, &QAction::toggled, this, [this](bool on) {
+        m_pdf->setInvertPages(on);
+        if (m_invertPdfBtn) {
+            QSignalBlocker b(m_invertPdfBtn);
+            m_invertPdfBtn->setChecked(on);
+        }
+        QSettings s;
+        s.setValue(QStringLiteral("pdf/invertPages"), on);
+    });
     view->addSeparator();
-    view->addAction(tr("Adatta alla larghezza"), this, [this] { m_pdf->setFitWidth(); });
+
+    // Sottomenu Tema: Chiaro / Scuro / Segui il sistema
+    auto *themeMenu = view->addMenu(tr("Tema"));
+    m_themeGroup = new QActionGroup(this);
+    m_themeGroup->setExclusive(true);
+    m_themeLightAction = themeMenu->addAction(tr("Chiaro"));
+    m_themeDarkAction = themeMenu->addAction(tr("Scuro"));
+    m_themeSystemAction = themeMenu->addAction(tr("Segui il sistema"));
+    for (QAction *a : {m_themeLightAction, m_themeDarkAction, m_themeSystemAction}) {
+        a->setCheckable(true);
+        m_themeGroup->addAction(a);
+    }
+    const auto syncThemeChecks = [this] {
+        const auto m = ThemeManager::instance().mode();
+        m_themeLightAction->setChecked(m == ThemeManager::Mode::Light);
+        m_themeDarkAction->setChecked(m == ThemeManager::Mode::Dark);
+        m_themeSystemAction->setChecked(m == ThemeManager::Mode::System);
+    };
+    syncThemeChecks();
+    connect(m_themeLightAction, &QAction::triggered, this, [] { ThemeManager::instance().setMode(ThemeManager::Mode::Light); });
+    connect(m_themeDarkAction, &QAction::triggered, this, [] { ThemeManager::instance().setMode(ThemeManager::Mode::Dark); });
+    connect(m_themeSystemAction, &QAction::triggered, this, [] { ThemeManager::instance().setMode(ThemeManager::Mode::System); });
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, syncThemeChecks);
 
     auto *test = menuBar()->addMenu(tr("&Prova"));
     m_slowAction = test->addAction(tr("Simula compilazione lenta (+1,5 s)"));
@@ -139,155 +538,1005 @@ void MainWindow::buildUi()
                                     "Riepilogo: python3 tools/summarize_timings.py %1")
                                      .arg(TimingLog::instance().path()));
     });
+}
 
-    // Centro: sorgente a sinistra, PDF a destra
-    m_split = new QSplitter(Qt::Horizontal);
-    m_split->setChildrenCollapsible(false);
-    m_editor = new LatexEditor;
-    m_editor->setMinimumWidth(200);
-    m_split->addWidget(m_editor);
-
-    m_pdfPane = new QWidget;
-    auto *pdfLayout = new QVBoxLayout(m_pdfPane);
-    pdfLayout->setContentsMargins(0, 0, 0, 0);
-    pdfLayout->setSpacing(0);
-    auto *pdfHeader = new QWidget;
-    pdfHeader->setStyleSheet("background: #f1f3f4; border-bottom: 1px solid #dadce0;");
-    auto *hl = new QHBoxLayout(pdfHeader);
-    hl->setContentsMargins(8, 3, 8, 3);
-    m_statusChip = new QToolButton;
-    m_statusChip->setAutoRaise(true);
-    m_statusChip->setToolTip(tr("Clic per i dettagli della compilazione"));
-    connect(m_statusChip, &QToolButton::clicked, this, &MainWindow::showDetails);
-    hl->addWidget(m_statusChip);
-    hl->addStretch();
-    m_pdfInfo = new QLabel;
-    m_pdfInfo->setStyleSheet("color: #5f6368;");
-    hl->addWidget(m_pdfInfo);
-    pdfLayout->addWidget(pdfHeader);
-    m_pdf = new PdfView;
-    m_pdf->setMinimumWidth(200);
-    pdfLayout->addWidget(m_pdf, 1);
-    m_split->addWidget(m_pdfPane);
-    m_split->setStretchFactor(0, 1);
-    m_split->setStretchFactor(1, 1);
-
-    // In basso: primo errore cliccabile, log completo su richiesta
-    auto *central = new QWidget;
-    auto *cl = new QVBoxLayout(central);
-    cl->setContentsMargins(0, 0, 0, 0);
-    cl->setSpacing(0);
-
-    m_trustBar = new QWidget;
-    m_trustBar->setStyleSheet("background: #fef7e0; border-bottom: 1px solid #f9e3a3;");
-    auto *tl = new QHBoxLayout(m_trustBar);
-    tl->setContentsMargins(10, 4, 10, 4);
-    tl->addWidget(new QLabel(tr("Progetto aperto in sola modifica: la compilazione è disattivata finché non la abiliti.")));
-    tl->addStretch();
-    auto *trustBtn = new QToolButton;
-    trustBtn->setText(tr("Abilita compilazione"));
-    connect(trustBtn, &QToolButton::clicked, this, [this] { setTrusted(true); });
-    tl->addWidget(trustBtn);
-    m_trustBar->hide();
-    cl->addWidget(m_trustBar);
-
-    cl->addWidget(m_split, 1);
-    m_logView = new QPlainTextEdit;
-    m_logView->setReadOnly(true);
-    m_logView->setMaximumBlockCount(10000);
-    m_logView->setFont(QFont("monospace", 9));
-    m_logView->setMinimumHeight(120);
-    m_logView->hide();
-    cl->addWidget(m_logView);
-    setCentralWidget(central);
-
-    m_errorLabel = new QLabel;
-    m_errorLabel->setTextInteractionFlags(Qt::LinksAccessibleByMouse);
-    m_errorLabel->setStyleSheet("color: #b3261e;");
-    connect(m_errorLabel, &QLabel::linkActivated, this, [this](const QString &) { m_editor->goToLine(m_errorLine); });
-    statusBar()->addWidget(m_errorLabel, 1);
-    m_hintLabel = new QLabel;
-    m_hintLabel->hide();
-    statusBar()->addPermanentWidget(m_hintLabel);
-    m_onSaveButton = new QToolButton;
-    m_onSaveButton->setText(tr("Aggiorna al salvataggio"));
-    m_onSaveButton->setCheckable(true);
-    m_onSaveButton->hide();
-    connect(m_onSaveButton, &QToolButton::toggled, this, [this](bool on) {
-        m_preview->setMode(on ? PreviewController::Mode::OnSave : PreviewController::Mode::Live);
-        refreshStatus();
-    });
-    statusBar()->addPermanentWidget(m_onSaveButton);
-    m_logButton = new QToolButton;
-    m_logButton->setText(tr("Log"));
-    m_logButton->setCheckable(true);
-    connect(m_logButton, &QToolButton::toggled, this, [this](bool on) {
-        m_logView->setVisible(on);
-        if (on)
-            m_logView->setPlainText(m_lastResult.log);
-    });
-    statusBar()->addPermanentWidget(m_logButton);
-
+void MainWindow::applyTheme()
+{
+    const ThemePalette &p = ThemeManager::instance().palette();
+    m_pdfHeader->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
+                                   .arg(p.surfaceBg.name(), p.border.name()));
+    m_pdfInfo->setStyleSheet(QStringLiteral("color: %1;").arg(p.fgMuted.name()));
+    m_trustBar->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
+                                  .arg(p.infoBannerBg.name(), p.infoBannerFg.name(), p.infoBannerBorder.name()));
+    m_conflictBar->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
+                                     .arg(p.infoBannerBg.name(), p.infoBannerFg.name(), p.infoBannerBorder.name()));
+    m_toolWarningBar->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
+                                        .arg(p.surfaceBg.name(), p.fg.name(), p.border.name()));
+    m_pdf->applyTheme();
+    for (EditorTab *t : m_tabList)
+        if (t->editor)
+            t->editor->applyTheme();
     refreshStatus();
 }
 
-void MainWindow::openFile(const QString &path, bool trusted)
+void MainWindow::updateProjectMenu()
 {
-    m_loaded = false;
-    m_path = QFileInfo(path).absoluteFilePath();
-    const QFileInfo fi(m_path);
-    m_preview->setProject(fi.absolutePath(), fi.fileName());
-    setWindowTitle(tr("%1 — Lesto").arg(fi.fileName()));
-    m_projectLabel->setText(QDir(fi.absolutePath()).dirName());
+    auto populate = [this](QMenu *menu, bool includeProjectActions) {
+        menu->clear();
+        if (includeProjectActions) {
+            menu->addAction(tr("Apri cartella…"), this, [this] {
+                const QString d = QFileDialog::getExistingDirectory(this, tr("Apri cartella progetto"),
+                                                                    m_projectDir.isEmpty() ? QDir::currentPath() : m_projectDir);
+                if (!d.isEmpty())
+                    openFolder(d);
+            });
+            menu->addAction(tr("Apri file…"), this, [this] {
+                const QString p = QFileDialog::getOpenFileName(this, tr("Apri file"),
+                                                               m_projectDir.isEmpty() ? QDir::currentPath() : m_projectDir);
+                if (!p.isEmpty())
+                    openFile(p);
+            });
+            menu->addSeparator();
+        }
+        const QStringList recents = SessionManager::recentProjects();
+        if (recents.isEmpty()) {
+            menu->addAction(tr("Nessun progetto recente"))->setEnabled(false);
+        } else {
+            for (const QString &r : recents) {
+                menu->addAction(QDir(r).dirName() + QStringLiteral("  (") + r + ')', this, [this, r] { openFolder(r); });
+            }
+        }
+        if (includeProjectActions && !m_projectDir.isEmpty()) {
+            menu->addSeparator();
+            menu->addAction(tr("Chiudi cartella"), this, [this] {
+                persistSession();
+                m_projectDir.clear();
+                m_explorer->setRootPath({});
+                m_searchPanel->setRootPath({});
+                setSidebarVisible(false);
+                updateTopBar();
+                updateProjectMenu();
+            });
+        }
+    };
+    populate(m_projectMenu, true);
+    if (m_recentProjectsMenu)
+        populate(m_recentProjectsMenu, false);
+}
+
+void MainWindow::openFolder(const QString &dirPath, bool trusted)
+{
+    if (dirPath.isEmpty())
+        return;
+    const QString absDir = QDir(dirPath).absolutePath();
+    if (!QFileInfo::exists(absDir) || !QFileInfo(absDir).isDir())
+        return;
+
+    if (!m_projectDir.isEmpty() && m_projectDir != absDir)
+        persistSession();
+
+    m_projectDir = absDir;
+    m_autoClosedSidebarForLatex = false;
+    SessionManager::addRecentProject(m_projectDir);
+    SessionManager::setLastProjectDir(m_projectDir);
 
     QSettings settings;
-    const QString key = "trusted/" + QString::fromUtf8(fi.absolutePath().toUtf8().toBase64());
+    const QString key = "trusted/" + QString::fromUtf8(m_projectDir.toUtf8().toBase64());
     setTrusted(trusted || settings.value(key, false).toBool());
 
-    const QString viewKey = "view/" + QString::fromUtf8(fi.absolutePath().toUtf8().toBase64());
-    setViewMode(ViewMode(settings.value(viewKey, int(ViewMode::Split)).toInt()));
+    m_explorer->setRootPath(m_projectDir);
+    m_searchPanel->setRootPath(m_projectDir);
+    setSidebarVisible(true);
+    showSidebarView(SidebarView::Files);
 
-    // Lettura nel lavoratore: il testo compare appena pronto.
+    // Carica profili JSON opzionali del progetto solo se attendibile (spec §7)
+    LanguageRegistry::instance().reloadUserProfiles(m_trusted ? (m_projectDir + QStringLiteral("/.lesto/languages")) : QString());
+
+    // Ripristina la sessione del progetto (schede, cursori, cartelle espanse, vista)
+    const ProjectSessionState st = SessionManager::loadProjectSession(m_projectDir);
+    if (!st.expandedFolders.isEmpty())
+        m_explorer->restoreExpandedPaths(st.expandedFolders);
+
+    // Rimuove la scheda vuota iniziale se ci sono schede salvate
+    if (!st.tabs.isEmpty()) {
+        for (const TabSessionState &ts : st.tabs) {
+            if (!ts.filePath.isEmpty() && QFileInfo::exists(ts.filePath)) {
+                openFile(ts.filePath, m_trusted, ts.isPreview, ts.cursorLine + 1, ts.cursorCol);
+                if (EditorTab *t = activeTab(); t && !ts.languageId.isEmpty())
+                    setActiveTabLanguage(ts.languageId);
+            }
+        }
+        if (st.activeTabIndex >= 0 && st.activeTabIndex < m_tabs->count())
+            m_tabs->setCurrentIndex(st.activeTabIndex);
+    }
+    setSidebarVisible(st.sidebarVisible);
+    setViewMode(ViewMode(st.viewMode));
+
+    updateTopBar();
+    updateProjectMenu();
+    emit projectOpened(m_projectDir);
+}
+
+LatexEditor *MainWindow::newUntitledTab(const QString &langId, bool insertTemplate)
+{
+    auto *tab = new EditorTab;
+    tab->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    tab->languageId = langId.isEmpty() ? QStringLiteral("text") : langId;
+    tab->loaded = true;
+    tab->editor = new LatexEditor;
+    tab->editor->setLanguage(tab->languageId);
+
+    if (insertTemplate) {
+        if (const LanguageProfile *p = LanguageRegistry::instance().findById(tab->languageId)) {
+            if (!p->templateCode.isEmpty()) {
+                tab->editor->setText(p->templateCode);
+                tab->editor->setModified(true);
+            }
+        }
+    }
+
+    connect(tab->editor, &LatexEditor::revisionChanged, this, [this, tab](quint64 rev) {
+        onEditorRevisionChanged(tab, rev);
+    });
+
+    const int insertPos = m_tabs->currentIndex() >= 0 ? m_tabs->currentIndex() + 1 : m_tabs->count();
+    m_tabList.insert(insertPos, tab);
+    const int idx = m_tabs->insertTab(insertPos, tab->editor, tr("Senza nome %1").arg(++m_untitledCounter));
+    updateTabTitle(idx);
+    m_tabs->setCurrentIndex(idx);
+    tab->editor->setFocus();
+    return tab->editor;
+}
+
+int MainWindow::findTabByPath(const QString &absPath) const
+{
+    const QString clean = QFileInfo(absPath).absoluteFilePath();
+    for (int i = 0; i < m_tabList.size(); ++i)
+        if (!m_tabList[i]->filePath.isEmpty() && m_tabList[i]->filePath == clean)
+            return i;
+    return -1;
+}
+
+int MainWindow::findPreviewTab() const
+{
+    for (int i = 0; i < m_tabList.size(); ++i)
+        if (m_tabList[i]->isPreview)
+            return i;
+    return -1;
+}
+
+void MainWindow::openFile(const QString &path, bool trusted, bool preview, int targetLine, int targetCol)
+{
+    const QString absPath = QFileInfo(path).absoluteFilePath();
+    const QFileInfo fi(absPath);
+
+    // Se già aperto, seleziona la scheda (promuovendola se non è anteprima).
+    const int existing = findTabByPath(absPath);
+    if (existing >= 0) {
+        if (!preview)
+            promotePreviewTab(existing);
+        m_tabs->setCurrentIndex(existing);
+        if (targetLine > 0)
+            m_tabList[existing]->editor->goToLine(targetLine, targetCol);
+        else
+            m_tabList[existing]->editor->setFocus();
+        emit fileOpened();
+        return;
+    }
+
+    // Imposta cartella progetto se ancora vuota (compatibilità fase 0)
+    if (m_projectDir.isEmpty()) {
+        m_projectDir = fi.absolutePath();
+        m_explorer->setRootPath(m_projectDir);
+        m_searchPanel->setRootPath(m_projectDir);
+        updateProjectMenu();
+    }
+
+    QSettings settings;
+    const QString trustKey = "trusted/" + QString::fromUtf8(fi.absolutePath().toUtf8().toBase64());
+    if (trusted || settings.value(trustKey, false).toBool())
+        setTrusted(true);
+    else if (!m_trusted)
+        setTrusted(false);
+
+    // Riutilizza la scheda vuota iniziale se è l'unica scheda non modificata,
+    // oppure riutilizza la scheda di anteprima esistente se preview == true (spec §4).
+    int reuseIdx = -1;
+    if (m_tabList.size() == 1 && m_tabList[0]->filePath.isEmpty() && !m_tabList[0]->editor->isModified() &&
+        m_tabList[0]->editor->length() == 0) {
+        reuseIdx = 0;
+    } else if (preview) {
+        reuseIdx = findPreviewTab();
+    }
+
+    EditorTab *tab = nullptr;
+    int idx = -1;
+    if (reuseIdx >= 0) {
+        tab = m_tabList[reuseIdx];
+        if (!tab->filePath.isEmpty())
+            unwatchFile(tab->filePath);
+        idx = reuseIdx;
+    } else {
+        tab = new EditorTab;
+        tab->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        tab->editor = new LatexEditor;
+        connect(tab->editor, &LatexEditor::revisionChanged, this, [this, tab](quint64 rev) {
+            onEditorRevisionChanged(tab, rev);
+        });
+        idx = m_tabs->addTab(tab->editor, fi.fileName());
+        m_tabList.push_back(tab);
+    }
+
+    tab->filePath = absPath;
+    tab->isPreview = preview;
+    tab->loaded = false;
+    tab->externalChanged = false;
+    const LanguageProfile *prof = LanguageRegistry::instance().detectForFile(absPath);
+    tab->languageId = prof ? prof->id : QStringLiteral("text");
+    tab->editor->setLanguage(tab->languageId);
+    LanguageRegistry::instance().recordUsed(tab->languageId);
+
+    updateTabTitle(idx);
+    m_tabs->setCurrentIndex(idx);
+    updateTopBar();
+    updateLatexVisibilityForCurrentTab();
+
+    // Ripristina la modalità vista per progetto LaTeX
+    if (tab->editor->isLatex()) {
+        const QString viewKey = "view/" + QString::fromUtf8(fi.absolutePath().toUtf8().toBase64());
+        setViewMode(ViewMode(settings.value(viewKey, int(ViewMode::Split)).toInt()));
+        m_preview->setProject(fi.absolutePath(), fi.fileName());
+    }
+
+    // Lettura asincrona nel lavoratore (spec §7)
     auto *watcher = new QFutureWatcher<QByteArray>(this);
-    connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher] {
+    QPointer<LatexEditor> edGuard(tab->editor);
+    connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, tab, edGuard, absPath, targetLine, targetCol] {
         watcher->deleteLater();
-        m_editor->setText(QString::fromUtf8(watcher->result()));
-        m_editor->setModified(false);
-        m_editor->setCursorPosition(0, 0);
-        m_loaded = true;
-        loadBibKeys();
-        m_preview->notifyEdit(m_editor->revision());
-        m_preview->requestDraftNow();
+        if (!edGuard || !m_tabList.contains(tab) || tab->filePath != absPath)
+            return;
+        const QByteArray bytes = watcher->result();
+        tab->diskSnapshot = bytes;
+        tab->diskMtime = QFileInfo(absPath).lastModified();
+        tab->editor->setText(QString::fromUtf8(bytes));
+        tab->editor->setModified(false);
+        if (targetLine > 0)
+            tab->editor->goToLine(targetLine, targetCol);
+        else
+            tab->editor->setCursorPosition(0, 0);
+        tab->loaded = true;
+        watchFile(absPath);
+
+        if (tab == activeTab() && tab->editor->isLatex()) {
+            loadBibKeysForTab(tab);
+            m_preview->notifyEdit(tab->editor->revision());
+            m_preview->requestDraftNow();
+        }
+        updateTabTitle(m_tabList.indexOf(tab));
         emit fileOpened();
     });
-    const QString p = m_path;
-    watcher->setFuture(QtConcurrent::run([p] {
-        QFile f(p);
+    watcher->setFuture(QtConcurrent::run([absPath] {
+        QFile f(absPath);
         return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
     }));
 }
 
+void MainWindow::promotePreviewTab(int index)
+{
+    if (index < 0 || index >= m_tabList.size())
+        return;
+    if (m_tabList[index]->isPreview) {
+        m_tabList[index]->isPreview = false;
+        updateTabTitle(index);
+    }
+}
+
+void MainWindow::updateTabTitle(int index)
+{
+    if (index < 0 || index >= m_tabList.size())
+        return;
+    EditorTab *t = m_tabList[index];
+    QString title = t->filePath.isEmpty() ? m_tabs->tabText(index) : QFileInfo(t->filePath).fileName();
+    title.remove(QStringLiteral(" ●"));
+    if (t->filePath.isEmpty() && title.isEmpty())
+        title = tr("Senza nome");
+    if (t->editor && t->editor->isModified())
+        title += QStringLiteral(" ●");
+    m_tabs->setTabText(index, title);
+    m_tabs->setTabToolTip(index, t->filePath.isEmpty() ? title : t->filePath);
+
+    // Stile corsivo per la scheda di anteprima (spec §4)
+    if (QTabBar *tb = m_tabs->tabBar()) {
+        QFont f = tb->font();
+        f.setItalic(t->isPreview);
+        // Qt TabBar non ha setTabFont per singola scheda: aggiungiamo un indicatore discreto se anteprima
+        if (t->isPreview && !title.startsWith(QStringLiteral("◦ ")))
+            m_tabs->setTabText(index, QStringLiteral("◦ ") + title);
+        else if (!t->isPreview && title.startsWith(QStringLiteral("◦ ")))
+            m_tabs->setTabText(index, title.mid(2));
+    }
+}
+
+void MainWindow::recordMruTab(EditorTab *tab)
+{
+    if (!tab)
+        return;
+    m_mruOrder.removeAll(tab);
+    m_mruOrder.prepend(tab);
+}
+
+void MainWindow::switchTabMru(bool reverse)
+{
+    if (m_tabList.size() < 2)
+        return;
+    EditorTab *cur = activeTab();
+    // Pulisce puntatori obsoleti
+    QVector<EditorTab *> valid;
+    for (EditorTab *t : m_mruOrder)
+        if (m_tabList.contains(t))
+            valid.push_back(t);
+    for (EditorTab *t : m_tabList)
+        if (!valid.contains(t))
+            valid.push_back(t);
+    m_mruOrder = valid;
+
+    int idx = m_mruOrder.indexOf(cur);
+    if (idx < 0)
+        idx = 0;
+    const int nextMru = reverse ? (idx - 1 + m_mruOrder.size()) % m_mruOrder.size()
+                                : (idx + 1) % m_mruOrder.size();
+    const int tabIdx = m_tabList.indexOf(m_mruOrder[nextMru]);
+    if (tabIdx >= 0)
+        m_tabs->setCurrentIndex(tabIdx);
+}
+
+void MainWindow::onCurrentTabChanged(int index)
+{
+    if (index < 0 || index >= m_tabList.size())
+        return;
+    EditorTab *tab = m_tabList[index];
+    recordMruTab(tab);
+
+    // Aggiorna banner conflitto disco
+    if (tab->externalChanged)
+        showExternalChangeBanner(tab);
+    else
+        m_conflictBar->hide();
+
+    // Aggiorna finestra, barra superiore e split PDF
+    const QString name = tab->filePath.isEmpty() ? m_tabs->tabText(index) : QFileInfo(tab->filePath).fileName();
+    setWindowTitle(tr("%1 — Lesto").arg(name));
+    updateTopBar();
+    updateLatexVisibilityForCurrentTab();
+
+    if (tab->editor->isLatex() && tab->loaded) {
+        if (!tab->filePath.isEmpty()) {
+            const QFileInfo fi(tab->filePath);
+            m_preview->setProject(fi.absolutePath(), fi.fileName());
+        } else {
+            const QString scratchDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/lesto/scratch");
+            QDir().mkpath(scratchDir);
+            m_preview->setProject(scratchDir, tab->draftId + QStringLiteral(".tex"));
+        }
+        loadBibKeysForTab(tab);
+        m_preview->notifyEdit(tab->editor->revision());
+        m_preview->requestDraftNow();
+    }
+    refreshStatus();
+}
+
+void MainWindow::updateLatexVisibilityForCurrentTab()
+{
+    EditorTab *t = activeTab();
+    const bool isLatex = t && t->editor && t->editor->isLatex();
+    if (isLatex) {
+        // Alla prima entrata in split LaTeX chiude automaticamente la barra laterale (spec §2)
+        if (!m_autoClosedSidebarForLatex && sidebarVisible()) {
+            m_autoClosedSidebarForLatex = true;
+            setSidebarVisible(false);
+        }
+        m_tabs->setVisible(m_viewMode != ViewMode::PdfOnly);
+        m_pdfPane->setVisible(m_viewMode != ViewMode::SourceOnly);
+        enforceSmallScreenRule();
+    } else {
+        m_tabs->setVisible(true);
+        m_pdfPane->setVisible(false);
+    }
+    m_logButton->setVisible(isLatex);
+    if (!isLatex)
+        m_logView->hide();
+}
+
+void MainWindow::enforceSmallScreenRule()
+{
+    // Regola per gli schermi piccoli (spec §2):
+    // se una metà diventa più stretta di 440 pixel logici, richiude prima la barra laterale.
+    if (!m_pdfPane->isVisible() || !m_tabs->isVisible())
+        return;
+    const int availWorkWidth = m_workSplit->width();
+    if (sidebarVisible() && availWorkWidth < 2 * kMinSplitHalfPx) {
+        setSidebarVisible(false);
+    }
+}
+
+void MainWindow::resizeEvent(QResizeEvent *e)
+{
+    QMainWindow::resizeEvent(e);
+    enforceSmallScreenRule();
+}
+
+void MainWindow::updateTopBar()
+{
+    m_projectBtn->setText((m_projectDir.isEmpty() ? tr("Nessun progetto") : QDir(m_projectDir).dirName()) +
+                          QStringLiteral(" ▾"));
+    EditorTab *t = activeTab();
+    const QString langId = t ? t->languageId : QStringLiteral("text");
+    const LanguageProfile *p = LanguageRegistry::instance().findById(langId);
+    const QString label = p ? p->label : tr("Testo semplice");
+    m_langBtn->setText(label + QStringLiteral(" ▾"));
+
+    const bool isLatex = p && p->isLatex;
+    m_runAction->setText(isLatex ? tr("Compila") : tr("Esegui"));
+    m_runAction->setToolTip(isLatex ? tr("Compilazione completa con latexmk (F5)")
+                                    : tr("Compila ed esegui in %1 (F5)").arg(label));
+
+    // Controlla strumenti mancanti (spec §3)
+    const ToolStatus st = LanguageRegistry::instance().checkToolStatus(langId);
+    if (!st.summaryMessage.isEmpty() && langId != QLatin1String("text")) {
+        m_toolWarningLabel->setText(st.summaryMessage);
+        m_toolWarningBar->show();
+    } else {
+        m_toolWarningBar->hide();
+    }
+}
+
+void MainWindow::setActiveTabLanguage(const QString &langId)
+{
+    EditorTab *t = activeTab();
+    if (!t || !t->editor)
+        return;
+    t->languageId = langId;
+    t->editor->setLanguage(langId);
+    LanguageRegistry::instance().recordUsed(langId);
+    updateTopBar();
+    updateLatexVisibilityForCurrentTab();
+    if (t->editor->isLatex()) {
+        if (!t->filePath.isEmpty()) {
+            const QFileInfo fi(t->filePath);
+            m_preview->setProject(fi.absolutePath(), fi.fileName());
+        } else {
+            const QString scratchDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/lesto/scratch");
+            QDir().mkpath(scratchDir);
+            m_preview->setProject(scratchDir, t->draftId + QStringLiteral(".tex"));
+        }
+        m_preview->notifyEdit(t->editor->revision());
+        m_preview->requestDraftNow();
+    }
+    emit tabLanguageChanged(langId);
+}
+
+void MainWindow::onEditorRevisionChanged(EditorTab *tab, quint64 rev)
+{
+    if (!tab || !tab->loaded)
+        return;
+    const int idx = m_tabList.indexOf(tab);
+    if (idx >= 0) {
+        promotePreviewTab(idx); // digitare promuove la scheda di anteprima a permanente (spec §4)
+        updateTabTitle(idx);
+    }
+    scheduleDraftAutosave();
+    if (tab == activeTab() && tab->editor->isLatex()) {
+        m_preview->notifyEdit(rev);
+        refreshStatus();
+    }
+}
+
+void MainWindow::closeTab(int index)
+{
+    if (index < 0 || index >= m_tabList.size())
+        return;
+    EditorTab *t = m_tabList[index];
+    if (t->editor && t->editor->isModified()) {
+        const QString name = t->filePath.isEmpty() ? m_tabs->tabText(index) : QFileInfo(t->filePath).fileName();
+        const auto ans = QMessageBox::question(
+            this, tr("Modifiche non salvate"), tr("Salvare le modifiche a %1?").arg(name),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+        if (ans == QMessageBox::Cancel)
+            return;
+        if (ans == QMessageBox::Save && !saveTab(index, false))
+            return;
+    }
+    if (!t->filePath.isEmpty())
+        unwatchFile(t->filePath);
+    SessionManager::removeDraft(t->draftId);
+    m_mruOrder.removeAll(t);
+    m_tabList.removeAt(index);
+    m_tabs->removeTab(index);
+    delete t->editor;
+    delete t;
+
+    if (m_tabList.isEmpty())
+        newUntitledTab(QStringLiteral("text"));
+}
+
+bool MainWindow::saveTab(int index, bool saveAs)
+{
+    if (index < 0 || index >= m_tabList.size())
+        return false;
+    EditorTab *t = m_tabList[index];
+
+    QString targetPath = t->filePath;
+    if (saveAs || targetPath.isEmpty()) {
+        const LanguageProfile *prof = LanguageRegistry::instance().findById(t->languageId);
+        const QString defExt = (prof && !prof->defaultExtension.isEmpty()) ? prof->defaultExtension : QStringLiteral(".txt");
+        const QString baseDir = !targetPath.isEmpty() ? QFileInfo(targetPath).absolutePath()
+                                : (!m_projectDir.isEmpty() ? m_projectDir : QDir::currentPath());
+        const QString suggested = QDir(baseDir).filePath(QStringLiteral("senza_nome") + defExt);
+        targetPath = QFileDialog::getSaveFileName(this, tr("Salva file"), suggested);
+        if (targetPath.isEmpty())
+            return false;
+        // Se l'utente non ha scritto l'estensione, aggiungi quella del linguaggio
+        if (QFileInfo(targetPath).suffix().isEmpty() && !defExt.isEmpty())
+            targetPath += defExt;
+    }
+
+    // Controlla se il file è cambiato sul disco prima di sovrascrivere (spec §4)
+    if (!saveAs && !t->filePath.isEmpty() && QFileInfo::exists(targetPath)) {
+        const QDateTime curMtime = QFileInfo(targetPath).lastModified();
+        if (t->externalChanged || (t->diskMtime.isValid() && curMtime != t->diskMtime)) {
+            QFile diskF(targetPath);
+            QByteArray diskData;
+            if (diskF.open(QIODevice::ReadOnly))
+                diskData = diskF.readAll();
+            if (diskData != t->diskSnapshot) {
+                t->externalChanged = true;
+                compareExternalChange(t);
+                return false;
+            }
+        }
+    }
+
+    unwatchFile(targetPath);
+    QSaveFile f(targetPath); // scrittura atomica (spec §4)
+    const QByteArray bytes = t->editor->utf8Text();
+    if (!f.open(QIODevice::WriteOnly) || f.write(bytes) < 0 || !f.commit()) {
+        QMessageBox::warning(this, tr("Salvataggio non riuscito"), tr("Impossibile salvare %1").arg(targetPath));
+        watchFile(targetPath);
+        return false;
+    }
+
+    const bool pathChanged = (t->filePath != targetPath);
+    if (!t->filePath.isEmpty() && pathChanged)
+        unwatchFile(t->filePath);
+    t->filePath = QFileInfo(targetPath).absoluteFilePath();
+    t->diskSnapshot = bytes;
+    t->diskMtime = QFileInfo(t->filePath).lastModified();
+    t->externalChanged = false;
+    t->editor->setModified(false);
+    watchFile(t->filePath);
+    SessionManager::removeDraft(t->draftId);
+
+    if (t == activeTab())
+        m_conflictBar->hide();
+    updateTabTitle(index);
+
+    if (t == activeTab() && t->editor->isLatex()) {
+        const QFileInfo fi(t->filePath);
+        m_preview->setProject(fi.absolutePath(), fi.fileName());
+        loadBibKeysForTab(t);
+        m_preview->notifySaved();
+    }
+    return true;
+}
+
+void MainWindow::saveAll()
+{
+    for (int i = 0; i < m_tabList.size(); ++i)
+        if (m_tabList[i]->editor->isModified() && !m_tabList[i]->filePath.isEmpty())
+            saveTab(i, false);
+}
+
+void MainWindow::watchFile(const QString &absPath)
+{
+    if (!absPath.isEmpty() && QFileInfo::exists(absPath) && !m_fileWatcher.files().contains(absPath))
+        m_fileWatcher.addPath(absPath);
+}
+
+void MainWindow::unwatchFile(const QString &absPath)
+{
+    if (!absPath.isEmpty() && m_fileWatcher.files().contains(absPath))
+        m_fileWatcher.removePath(absPath);
+}
+
+void MainWindow::onDiskFileChanged(const QString &path)
+{
+    const int idx = findTabByPath(path);
+    if (idx < 0)
+        return;
+    EditorTab *t = m_tabList[idx];
+    if (!QFileInfo::exists(path))
+        return;
+    // Ri-aggiunge il watch in caso di salvataggio atomico (rename) da editor esterno
+    watchFile(path);
+
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QByteArray diskData = f.readAll();
+    if (diskData == t->diskSnapshot)
+        return;
+
+    if (!t->editor->isModified()) {
+        // Nessuna modifica locale: ricarica pulitamente conservando il cursore
+        int line = 0, col = 0;
+        t->editor->getCursorPosition(&line, &col);
+        t->diskSnapshot = diskData;
+        t->diskMtime = QFileInfo(path).lastModified();
+        t->editor->setText(QString::fromUtf8(diskData));
+        t->editor->setModified(false);
+        t->editor->setCursorPosition(qMin(line, qMax(0, t->editor->lines() - 1)), col);
+        return;
+    }
+
+    t->externalChanged = true;
+    if (t == activeTab())
+        showExternalChangeBanner(t);
+}
+
+void MainWindow::showExternalChangeBanner(EditorTab *tab)
+{
+    m_conflictLabel->setText(tr("«%1» è cambiato sul disco mentre lo stai modificando.").arg(QFileInfo(tab->filePath).fileName()));
+    m_conflictBar->show();
+}
+
+void MainWindow::compareExternalChange(EditorTab *tab)
+{
+    if (!tab || tab->filePath.isEmpty())
+        return;
+    QFile f(tab->filePath);
+    const QString diskText = f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+    const QString bufText = tab->editor->text();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Confronto modifiche — %1").arg(QFileInfo(tab->filePath).fileName()));
+    dlg.resize(820, 560);
+    auto *vl = new QVBoxLayout(&dlg);
+    vl->addWidget(new QLabel(tr("Differenze tra la versione su disco (-) e la tua copia nell'editor (+):")));
+    auto *diff = new DiffView;
+    diff->setTextComparison(tr("Versione su disco"), diskText, tr("Tua bozza nell'editor"), bufText);
+    vl->addWidget(diff, 1);
+
+    auto *row = new QHBoxLayout;
+    auto *reloadBtn = new QPushButton(tr("Ricarica dal disco"));
+    auto *overwriteBtn = new QPushButton(tr("Sovrascrivi con la mia bozza"));
+    overwriteBtn->setProperty("primary", true);
+    auto *cancelBtn = new QPushButton(tr("Annulla"));
+    row->addStretch();
+    row->addWidget(reloadBtn);
+    row->addWidget(overwriteBtn);
+    row->addWidget(cancelBtn);
+    vl->addLayout(row);
+
+    int choice = 0;
+    connect(reloadBtn, &QPushButton::clicked, &dlg, [&] { choice = 1; dlg.accept(); });
+    connect(overwriteBtn, &QPushButton::clicked, &dlg, [&] { choice = 2; dlg.accept(); });
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+
+    if (dlg.exec() == QDialog::Accepted) {
+        if (choice == 1) {
+            reloadTabFromDisk(tab);
+        } else if (choice == 2) {
+            tab->externalChanged = false;
+            tab->diskMtime = QFileInfo(tab->filePath).lastModified();
+            tab->diskSnapshot = diskText.toUtf8();
+            saveTab(m_tabList.indexOf(tab), false);
+        }
+    }
+}
+
+void MainWindow::reloadTabFromDisk(EditorTab *tab)
+{
+    if (!tab || tab->filePath.isEmpty())
+        return;
+    QFile f(tab->filePath);
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QByteArray data = f.readAll();
+    int line = 0, col = 0;
+    tab->editor->getCursorPosition(&line, &col);
+    tab->diskSnapshot = data;
+    tab->diskMtime = QFileInfo(tab->filePath).lastModified();
+    tab->externalChanged = false;
+    tab->editor->setText(QString::fromUtf8(data));
+    tab->editor->setModified(false);
+    tab->editor->setCursorPosition(qMin(line, qMax(0, tab->editor->lines() - 1)), col);
+    SessionManager::removeDraft(tab->draftId);
+    updateTabTitle(m_tabList.indexOf(tab));
+    if (tab == activeTab())
+        m_conflictBar->hide();
+}
+
+void MainWindow::onPathRenamed(const QString &oldPath, const QString &newPath)
+{
+    const QString oldNorm = QFileInfo(oldPath).absoluteFilePath();
+    const QString newNorm = QFileInfo(newPath).absoluteFilePath();
+    for (int i = 0; i < m_tabList.size(); ++i) {
+        EditorTab *t = m_tabList[i];
+        if (t->filePath.isEmpty())
+            continue;
+        if (t->filePath == oldNorm) {
+            unwatchFile(t->filePath);
+            t->filePath = newNorm;
+            watchFile(t->filePath);
+            updateTabTitle(i);
+        } else if (t->filePath.startsWith(oldNorm + '/')) {
+            unwatchFile(t->filePath);
+            t->filePath = newNorm + t->filePath.mid(oldNorm.size());
+            watchFile(t->filePath);
+            updateTabTitle(i);
+        }
+    }
+}
+
+void MainWindow::onPathDeleted(const QString &absPath)
+{
+    const QString norm = QFileInfo(absPath).absoluteFilePath();
+    for (EditorTab *t : m_tabList) {
+        if (t->filePath == norm || t->filePath.startsWith(norm + '/'))
+            unwatchFile(t->filePath);
+    }
+}
+
+void MainWindow::setSidebarVisible(bool visible)
+{
+    if (visible == m_sidebarContainer->isVisible())
+        return;
+    if (!visible && m_sidebarContainer->width() > 0)
+        m_lastSidebarWidth = m_sidebarContainer->width();
+    m_sidebarContainer->setVisible(visible);
+    if (visible) {
+        const int total = qMax(width(), 800);
+        m_outerSplit->setSizes({qBound(190, m_lastSidebarWidth, 420), qMax(400, total - m_lastSidebarWidth)});
+    }
+    if (m_sidebarAction) {
+        QSignalBlocker b(m_sidebarAction);
+        m_sidebarAction->setChecked(visible);
+    }
+}
+
+bool MainWindow::sidebarVisible() const
+{
+    return m_sidebarContainer->isVisible();
+}
+
+void MainWindow::showSidebarView(SidebarView view)
+{
+    setSidebarVisible(true);
+    m_sidebarStack->setCurrentIndex(int(view));
+    m_sbFilesBtn->setChecked(view == SidebarView::Files);
+    m_sbSearchBtn->setChecked(view == SidebarView::Search);
+    m_sbGitBtn->setChecked(view == SidebarView::Git);
+    if (view == SidebarView::Search)
+        m_searchPanel->focusSearchInput();
+}
+
+void MainWindow::openQuickOpen()
+{
+    if (m_projectDir.isEmpty())
+        return;
+    if (!m_quickOpen) {
+        m_quickOpen = new QuickOpenDialog(this);
+        connect(m_quickOpen, &QuickOpenDialog::fileChosen, this, [this](const QString &p) {
+            openFile(p, m_trusted, false);
+        });
+    }
+    const QPoint topCenter = mapToGlobal(QPoint((width() - m_quickOpen->width()) / 2, 56));
+    m_quickOpen->move(topCenter);
+    m_quickOpen->openForProject(m_projectDir);
+}
+
+void MainWindow::openLanguageSelector()
+{
+    if (!m_langPopup) {
+        m_langPopup = new LanguageSelectorPopup(this);
+        connect(m_langPopup, &LanguageSelectorPopup::languageSelected, this, &MainWindow::setActiveTabLanguage);
+        connect(m_langPopup, &LanguageSelectorPopup::newScratchRequested, this, [this](const QString &langId) {
+            newUntitledTab(langId, false);
+        });
+        connect(m_langPopup, &LanguageSelectorPopup::insertTemplateRequested, this, [this](const QString &langId) {
+            EditorTab *t = activeTab();
+            if (!t || !t->editor)
+                return;
+            if (const LanguageProfile *p = LanguageRegistry::instance().findById(langId)) {
+                if (!p->templateCode.isEmpty())
+                    t->editor->setText(p->templateCode);
+            }
+        });
+        connect(m_langPopup, &LanguageSelectorPopup::latexEngineSelected, this, [this](const QString &eng) {
+            m_preview->setEngineOverride(eng);
+            if (EditorTab *t = activeTab(); t && t->editor->isLatex())
+                m_preview->requestDraftNow();
+        });
+        connect(m_langPopup, &LanguageSelectorPopup::toolConfigured, this, [this](const QString &) { updateTopBar(); });
+        connect(m_langPopup, &LanguageSelectorPopup::newJsonProfileRequested, this, &MainWindow::openNewJsonProfileDialog);
+    }
+
+    EditorTab *t = activeTab();
+    LanguageSelectorContext ctx;
+    ctx.currentLangId = t ? t->languageId : QStringLiteral("text");
+    ctx.isEmptySheet = !t || !t->editor || t->editor->text().trimmed().isEmpty();
+    ctx.isLatex = t && t->editor && t->editor->isLatex();
+    ctx.latexMainFile = m_preview->mainRelPath();
+    const QPoint pos = m_langBtn->mapToGlobal(QPoint(0, m_langBtn->height() + 2));
+    m_langPopup->openAt(pos, ctx);
+}
+
+void MainWindow::openNewJsonProfileDialog()
+{
+    const QString dir = LanguageRegistry::instance().userProfilesDir();
+    QDir().mkpath(dir);
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        this, tr("Nuovo profilo linguaggio JSON"),
+        tr("Nome del profilo (es. zig, lua, ruby):"), QLineEdit::Normal, QStringLiteral("custom"), &ok);
+    if (!ok || name.trimmed().isEmpty())
+        return;
+    const QString id = name.trimmed().toLower().replace(' ', '_');
+    const QString filePath = QDir(dir).filePath(id + QStringLiteral(".json"));
+    if (!QFileInfo::exists(filePath)) {
+        const QByteArray sample = QStringLiteral(
+                                      "{\n"
+                                      "  \"id\": \"%1\",\n"
+                                      "  \"label\": \"%2\",\n"
+                                      "  \"extensions\": [\".%1\"],\n"
+                                      "  \"highlight\": \"%1\",\n"
+                                      "  \"keywords\": [\"if\", \"else\", \"while\", \"return\"],\n"
+                                      "  \"run\": [{\"program\": \"%1\", \"args\": [\"{file}\"], \"cwd\": \"{fileDir}\"}],\n"
+                                      "  \"languageServer\": {\"program\": \"\", \"args\": []}\n"
+                                      "}\n")
+                                      .arg(id, name.trimmed())
+                                      .toUtf8();
+        QSaveFile f(filePath);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(sample);
+            f.commit();
+        }
+    }
+    LanguageRegistry::instance().reloadUserProfiles();
+    openFile(filePath, true, false);
+}
+
+void MainWindow::onRunOrCompile()
+{
+    EditorTab *t = activeTab();
+    if (!t || !t->editor)
+        return;
+    if (t->editor->isLatex()) {
+        m_preview->requestFull();
+    } else {
+        statusBar()->showMessage(tr("Esecuzione %1 (in arrivo nella fase 2)").arg(t->languageId), 3000);
+    }
+}
+
+void MainWindow::scheduleDraftAutosave()
+{
+    m_draftTimer.start();
+}
+
+void MainWindow::flushDraftAutosave()
+{
+    for (EditorTab *t : m_tabList) {
+        if (!t->editor)
+            continue;
+        if (t->editor->isModified() || (t->filePath.isEmpty() && t->editor->length() > 0)) {
+            int line = 0, col = 0;
+            t->editor->getCursorPosition(&line, &col);
+            RecoveredDraft d;
+            d.draftId = t->draftId;
+            d.filePath = t->filePath;
+            d.languageId = t->languageId;
+            d.content = t->editor->utf8Text();
+            d.cursorLine = line;
+            d.cursorCol = col;
+            SessionManager::saveDraft(d);
+        }
+    }
+}
+
+void MainWindow::recoverDraftsIfAny()
+{
+    const QVector<RecoveredDraft> drafts = SessionManager::loadAllDrafts();
+    if (drafts.isEmpty())
+        return;
+    for (const RecoveredDraft &d : drafts) {
+        EditorTab *tab = nullptr;
+        int idx = -1;
+        if (!d.filePath.isEmpty()) {
+            idx = findTabByPath(d.filePath);
+            if (idx >= 0)
+                tab = m_tabList[idx];
+        }
+        if (!tab) {
+            // Riusa la scheda vuota iniziale se presente
+            if (m_tabList.size() == 1 && m_tabList[0]->filePath.isEmpty() && m_tabList[0]->editor->length() == 0) {
+                tab = m_tabList[0];
+                idx = 0;
+            } else {
+                newUntitledTab(d.languageId);
+                idx = m_tabs->currentIndex();
+                tab = m_tabList[idx];
+            }
+        }
+        tab->draftId = d.draftId;
+        tab->filePath = d.filePath;
+        tab->languageId = d.languageId.isEmpty() ? QStringLiteral("text") : d.languageId;
+        tab->editor->setLanguage(tab->languageId);
+        tab->editor->setText(QString::fromUtf8(d.content));
+        tab->editor->setModified(true);
+        tab->editor->setCursorPosition(d.cursorLine, d.cursorCol);
+        tab->loaded = true;
+        updateTabTitle(idx);
+    }
+    statusBar()->showMessage(tr("Recuperate %1 bozze dalla sessione precedente.").arg(drafts.size()), 6000);
+}
+
+void MainWindow::persistSession()
+{
+    ProjectSessionState st;
+    st.projectDir = m_projectDir;
+    st.activeTabIndex = m_tabs->currentIndex();
+    st.sidebarVisible = sidebarVisible();
+    st.viewMode = int(m_viewMode);
+    st.expandedFolders = m_explorer->expandedRelativePaths();
+    st.pdfPage = m_pdf->currentPage();
+    st.pdfZoom = m_pdf->zoomFactor();
+    st.pdfFitWidth = m_pdf->fitWidth();
+    st.latexMainFile = m_preview->mainRelPath();
+    for (EditorTab *t : m_tabList) {
+        TabSessionState ts;
+        ts.filePath = t->filePath;
+        ts.draftId = t->draftId;
+        ts.languageId = t->languageId;
+        ts.isPreview = t->isPreview;
+        if (t->editor)
+            t->editor->getCursorPosition(&ts.cursorLine, &ts.cursorCol);
+        st.tabs.push_back(ts);
+    }
+    SessionManager::saveProjectSession(st);
+}
+
 void MainWindow::setTrusted(bool trusted)
 {
+    m_trusted = trusted;
     m_preview->setEnabled(trusted);
     m_trustBar->setVisible(!trusted);
-    if (trusted && !m_path.isEmpty()) {
-        QSettings settings;
-        settings.setValue("trusted/" + QString::fromUtf8(QFileInfo(m_path).absolutePath().toUtf8().toBase64()), true);
-        if (m_loaded)
+    if (trusted) {
+        const QString dir = !m_projectDir.isEmpty() ? m_projectDir
+                            : (activeTab() && !activeTab()->filePath.isEmpty() ? QFileInfo(activeTab()->filePath).absolutePath()
+                                                                               : QString());
+        if (!dir.isEmpty()) {
+            QSettings settings;
+            settings.setValue("trusted/" + QString::fromUtf8(dir.toUtf8().toBase64()), true);
+            LanguageRegistry::instance().reloadUserProfiles(dir + QStringLiteral("/.lesto/languages"));
+        }
+        if (EditorTab *t = activeTab(); t && t->loaded && t->editor->isLatex())
             m_preview->requestDraftNow();
     }
     refreshStatus();
 }
 
-void MainWindow::loadBibKeys()
+void MainWindow::loadBibKeysForTab(EditorTab *tab)
 {
-    const QStringList files = LatexContext::bibliographyFiles(m_editor->text());
-    const QString dir = QFileInfo(m_path).absolutePath();
+    if (!tab || !tab->editor || tab->filePath.isEmpty())
+        return;
+    const QStringList files = LatexContext::bibliographyFiles(tab->editor->text());
+    const QString dir = QFileInfo(tab->filePath).absolutePath();
     auto *watcher = new QFutureWatcher<QStringList>(this);
-    connect(watcher, &QFutureWatcher<QStringList>::finished, this, [this, watcher] {
+    QPointer<LatexEditor> edGuard(tab->editor);
+    connect(watcher, &QFutureWatcher<QStringList>::finished, this, [watcher, edGuard] {
         watcher->deleteLater();
-        m_editor->setBibKeys(watcher->result());
+        if (edGuard)
+            edGuard->setBibKeys(watcher->result());
     });
     watcher->setFuture(QtConcurrent::run([files, dir] {
         QStringList keys;
@@ -301,6 +1550,22 @@ void MainWindow::loadBibKeys()
     }));
 }
 
+void MainWindow::openSampleLatexDocument()
+{
+    const QString dest = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/esempio");
+    QString src = QStringLiteral(LESTO_SOURCE_SAMPLES_DIR);
+    if (!QFileInfo::exists(src + QStringLiteral("/dimostrazione.tex")))
+        src = QStringLiteral(LESTO_INSTALLED_SAMPLES_DIR);
+    QDir().mkpath(dest);
+    for (const QString &f : {QStringLiteral("dimostrazione.tex"), QStringLiteral("riferimenti.bib")}) {
+        if (!QFileInfo::exists(dest + '/' + f))
+            QFile::copy(src + '/' + f, dest + '/' + f);
+        QFile(dest + '/' + f).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup |
+                                             QFileDevice::ReadOther);
+    }
+    openFile(dest + QStringLiteral("/dimostrazione.tex"), true, false);
+}
+
 void MainWindow::setSimulatedDelay(int ms)
 {
     m_preview->setSimulatedDelayMs(ms);
@@ -310,19 +1575,23 @@ void MainWindow::setSimulatedDelay(int ms)
 
 void MainWindow::onResult(const CompileResult &r)
 {
+    const ThemePalette &pal = ThemeManager::instance().palette();
     m_lastResult = r;
     if (m_logView->isVisible())
         m_logView->setPlainText(r.log);
+    LatexEditor *ed = editor();
     if (r.ok) {
         m_lastFailed = false;
         m_pdf->showRevision(r.pdfPath, r.rev, r.editedAt);
-        m_editor->clearErrors();
+        if (ed)
+            ed->clearErrors();
         m_errorLine = 0;
+        m_errorFile.clear();
         if (r.summary.undefinedReferences) {
             m_errorLabel->setText(r.kind == CompileResult::Draft
                                       ? tr("Riferimenti o numeri di pagina da aggiornare: premi F5 per la compilazione completa.")
                                       : tr("Riferimenti irrisolti nel documento: controlla etichette e citazioni."));
-            m_errorLabel->setStyleSheet("color: #8a5a00;");
+            m_errorLabel->setStyleSheet(QStringLiteral("color: %1;").arg(pal.warningFg.name()));
         } else {
             m_errorLabel->clear();
         }
@@ -330,20 +1599,24 @@ void MainWindow::onResult(const CompileResult &r)
         m_lastFailed = true;
         QString text;
         m_errorLine = 0;
+        m_errorFile.clear();
         if (!r.summary.errors.isEmpty()) {
             const LatexMessage &e = r.summary.errors.first();
-            const bool mainFile = e.file.isEmpty() || e.file == m_preview->mainRelPath();
-            m_errorLine = mainFile ? e.line : 0;
-            text = e.line > 0 ? tr("%1, riga %2: %3").arg(e.file.isEmpty() ? m_preview->mainRelPath() : e.file).arg(e.line).arg(e.message)
-                              : e.message;
-            if (m_errorLine > 0)
-                m_editor->showError(m_errorLine, e.message); // nessun cambio di focus
+            m_errorFile = e.file.isEmpty() ? m_preview->mainRelPath() : e.file;
+            m_errorLine = e.line;
+            text = e.line > 0 ? tr("%1, riga %2: %3").arg(m_errorFile).arg(e.line).arg(e.message) : e.message;
+            const bool sameFile = activeTab() && !activeTab()->filePath.isEmpty() &&
+                                  (QFileInfo(activeTab()->filePath).fileName() == QFileInfo(m_errorFile).fileName());
+            if (ed && m_errorLine > 0 && (sameFile || e.file.isEmpty()))
+                ed->showError(m_errorLine, e.message);
         } else {
             text = r.failure.isEmpty() ? tr("Compilazione non riuscita") : r.failure;
         }
-        m_errorLabel->setStyleSheet("color: #b3261e;");
-        m_errorLabel->setText(m_errorLine > 0 ? QStringLiteral("<a href=\"#\" style=\"color:#b3261e\">%1</a>").arg(text.toHtmlEscaped())
-                                              : text.toHtmlEscaped());
+        m_errorLabel->setStyleSheet(QStringLiteral("color: %1;").arg(pal.errorFg.name()));
+        m_errorLabel->setText(m_errorLine > 0
+                                  ? QStringLiteral("<a href=\"#\" style=\"color:%1\">%2</a>")
+                                        .arg(pal.errorFg.name(), text.toHtmlEscaped())
+                                  : text.toHtmlEscaped());
         if (!m_pdf->hasDocument())
             m_pdf->setPlaceholder(tr("Nessun PDF ancora prodotto.\n\n%1").arg(text));
     }
@@ -352,38 +1625,31 @@ void MainWindow::onResult(const CompileResult &r)
     refreshStatus();
 }
 
-QString MainWindow::statusText() const
-{
-    return m_statusChip->text();
-}
-
-QString MainWindow::errorText() const
-{
-    return m_errorLabel->text();
-}
-
 void MainWindow::refreshStatus()
 {
+    const ThemePalette &pal = ThemeManager::instance().palette();
     QString text;
-    QString color = "#5f6368";
+    QColor color = pal.fgMuted;
     const quint64 shown = m_pdf->displayedRevision();
     const bool hasPdf = m_pdf->hasDocument();
+    const quint64 edRev = editor() ? editor()->revision() : 0;
+
     if (!m_preview->isEnabled()) {
         text = tr("Compilazione disattivata");
     } else if (m_preview->state() == PreviewController::State::Compiling) {
         text = tr("In compilazione");
-        color = kAccent;
-    } else if (m_lastFailed && m_preview->newestDeliveredRev() == m_editor->revision()) {
+        color = pal.accentText;
+    } else if (m_lastFailed && m_preview->newestDeliveredRev() == edRev) {
         text = hasPdf ? tr("Ultima versione valida") : tr("Errore di compilazione");
-        color = "#b3261e";
-    } else if (hasPdf && shown == m_editor->revision() && !m_pdf->pendingRevision()) {
+        color = pal.errorFg;
+    } else if (hasPdf && shown == edRev && !m_pdf->pendingRevision()) {
         text = tr("PDF aggiornato");
-        color = "#188038";
+        color = pal.successFg;
     } else {
         text = tr("Bozza");
     }
-    m_statusChip->setText(stateLabel("● " + text));
-    m_statusChip->setStyleSheet(QStringLiteral("QToolButton { color: %1; font-weight: 600; }").arg(color));
+    m_statusChip->setText(QStringLiteral("● ") + text);
+    m_statusChip->setStyleSheet(QStringLiteral("QToolButton { color: %1; font-weight: 600; }").arg(color.name()));
 
     QStringList info;
     if (hasPdf) {
@@ -403,7 +1669,9 @@ void MainWindow::showDetails()
     if (r.rev == 0 && r.command.isEmpty()) {
         t = tr("Nessuna compilazione ancora.");
     } else {
-        t = tr("Revisione %1 (%2), %3\n").arg(r.rev).arg(r.kind == CompileResult::Full ? tr("completa") : tr("anteprima"))
+        t = tr("Revisione %1 (%2), %3\n")
+                .arg(r.rev)
+                .arg(r.kind == CompileResult::Full ? tr("completa") : tr("anteprima"))
                 .arg(r.ok ? tr("riuscita") : tr("non riuscita"));
         t += tr("Motore: %1\nPausa: %2 ms · coda: %3 ms · copia privata: %4 ms\n")
                  .arg(r.engine)
@@ -420,20 +1688,6 @@ void MainWindow::showDetails()
     QToolTip::showText(m_statusChip->mapToGlobal(QPoint(0, m_statusChip->height())), t, m_statusChip);
 }
 
-void MainWindow::save()
-{
-    if (m_path.isEmpty())
-        return;
-    QSaveFile f(m_path); // scrittura atomica
-    if (!f.open(QIODevice::WriteOnly) || f.write(m_editor->utf8Text()) < 0 || !f.commit()) {
-        QMessageBox::warning(this, tr("Salvataggio non riuscito"), tr("Impossibile salvare %1").arg(m_path));
-        return;
-    }
-    m_editor->setModified(false);
-    loadBibKeys();
-    m_preview->notifySaved();
-}
-
 void MainWindow::exportPdf()
 {
     m_exportRequested = true;
@@ -445,13 +1699,14 @@ void MainWindow::finishExport(const CompileResult &r)
     m_exportRequested = false;
     if (!r.ok) {
         if (m_exportPathOverride.isEmpty())
-            QMessageBox::warning(this, tr("Esportazione non riuscita"), tr("La compilazione completa non è riuscita: %1")
-                                                                         .arg(m_errorLabel->text()));
+            QMessageBox::warning(this, tr("Esportazione non riuscita"),
+                                 tr("La compilazione completa non è riuscita: %1").arg(m_errorLabel->text()));
         return;
     }
     QString target = m_exportPathOverride;
     if (target.isEmpty()) {
-        const QFileInfo fi(m_path);
+        const QString p = activeTab() ? activeTab()->filePath : QString();
+        const QFileInfo fi(p.isEmpty() ? QStringLiteral("documento.tex") : p);
         target = QFileDialog::getSaveFileName(this, tr("Esporta PDF"), fi.absolutePath() + '/' + fi.completeBaseName() + ".pdf",
                                               tr("PDF (*.pdf)"));
         if (target.isEmpty())
@@ -463,7 +1718,8 @@ void MainWindow::finishExport(const CompileResult &r)
         QMessageBox::warning(this, tr("Esportazione non riuscita"), tr("Impossibile scrivere %1").arg(target));
         return;
     }
-    if (r.rev != m_editor->revision() && m_exportPathOverride.isEmpty())
+    const quint64 curRev = editor() ? editor()->revision() : 0;
+    if (r.rev != curRev && m_exportPathOverride.isEmpty())
         QMessageBox::information(this, tr("PDF esportato"),
                                  tr("Il testo è cambiato durante la preparazione: il PDF esportato corrisponde alla "
                                     "revisione %1, non alle modifiche successive.").arg(r.rev));
@@ -473,23 +1729,35 @@ void MainWindow::finishExport(const CompileResult &r)
 void MainWindow::setViewMode(ViewMode mode)
 {
     if (m_viewMode == ViewMode::Split)
-        m_splitSizes = m_split->sizes();
+        m_splitSizes = m_workSplit->sizes();
     m_viewMode = mode;
-    m_editor->setVisible(mode != ViewMode::PdfOnly);
-    m_pdfPane->setVisible(mode != ViewMode::SourceOnly);
-    if (mode == ViewMode::Split) {
-        if (m_splitSizes.size() == 2 && m_splitSizes[0] > 0 && m_splitSizes[1] > 0)
-            m_split->setSizes(m_splitSizes);
-        else
-            m_split->setSizes({width() / 2, width() / 2});
+
+    EditorTab *t = activeTab();
+    const bool isLatex = t && t->editor && t->editor->isLatex();
+    if (isLatex) {
+        m_tabs->setVisible(mode != ViewMode::PdfOnly);
+        m_pdfPane->setVisible(mode != ViewMode::SourceOnly);
+        if (mode == ViewMode::Split) {
+            if (m_splitSizes.size() == 2 && m_splitSizes[0] > 0 && m_splitSizes[1] > 0)
+                m_workSplit->setSizes(m_splitSizes);
+            else
+                m_workSplit->setSizes({m_workSplit->width() / 2, m_workSplit->width() / 2});
+            enforceSmallScreenRule();
+        }
+        if (mode == ViewMode::PdfOnly)
+            m_pdf->setFocus();
+        else if (t->editor)
+            t->editor->setFocus();
+    } else {
+        m_tabs->setVisible(true);
+        m_pdfPane->setVisible(false);
     }
-    if (mode == ViewMode::PdfOnly)
-        m_pdf->setFocus();
-    else
-        m_editor->setFocus();
-    if (!m_path.isEmpty()) {
+
+    const QString projKeyDir = !m_projectDir.isEmpty() ? m_projectDir
+                               : (t && !t->filePath.isEmpty() ? QFileInfo(t->filePath).absolutePath() : QString());
+    if (!projKeyDir.isEmpty()) {
         QSettings settings;
-        settings.setValue("view/" + QString::fromUtf8(QFileInfo(m_path).absolutePath().toUtf8().toBase64()), int(mode));
+        settings.setValue("view/" + QString::fromUtf8(projKeyDir.toUtf8().toBase64()), int(mode));
     }
 }
 
@@ -498,19 +1766,63 @@ void MainWindow::toggleSingleView()
     setViewMode(m_viewMode == ViewMode::SourceOnly ? ViewMode::PdfOnly : ViewMode::SourceOnly);
 }
 
+int MainWindow::tabCount() const { return m_tabList.size(); }
+int MainWindow::activeTabIndex() const { return m_tabs->currentIndex(); }
+
+EditorTab *MainWindow::activeTab()
+{
+    const int idx = m_tabs->currentIndex();
+    return (idx >= 0 && idx < m_tabList.size()) ? m_tabList[idx] : nullptr;
+}
+
+const EditorTab *MainWindow::activeTab() const
+{
+    const int idx = m_tabs->currentIndex();
+    return (idx >= 0 && idx < m_tabList.size()) ? m_tabList[idx] : nullptr;
+}
+
+EditorTab *MainWindow::tabAt(int index)
+{
+    return (index >= 0 && index < m_tabList.size()) ? m_tabList[index] : nullptr;
+}
+
+LatexEditor *MainWindow::editor() const
+{
+    const EditorTab *t = activeTab();
+    return t ? t->editor : nullptr;
+}
+
+bool MainWindow::fileLoaded() const
+{
+    const EditorTab *t = activeTab();
+    return t && t->loaded;
+}
+
+QString MainWindow::statusText() const { return m_statusChip->text(); }
+QString MainWindow::errorText() const { return m_errorLabel->text(); }
+
 void MainWindow::closeEvent(QCloseEvent *e)
 {
-    if (m_editor->isModified()) {
-        auto answer = QMessageBox::question(this, tr("Modifiche non salvate"),
-                                            tr("Salvare le modifiche a %1?").arg(QFileInfo(m_path).fileName()),
-                                            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
-        if (answer == QMessageBox::Cancel) {
-            e->ignore();
-            return;
+    for (int i = 0; i < m_tabList.size(); ++i) {
+        EditorTab *t = m_tabList[i];
+        if (t->editor && t->editor->isModified()) {
+            const QString name = t->filePath.isEmpty() ? m_tabs->tabText(i) : QFileInfo(t->filePath).fileName();
+            const auto answer = QMessageBox::question(
+                this, tr("Modifiche non salvate"), tr("Salvare le modifiche a %1?").arg(name),
+                QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+            if (answer == QMessageBox::Cancel) {
+                e->ignore();
+                return;
+            }
+            if (answer == QMessageBox::Save && !saveTab(i, false)) {
+                e->ignore();
+                return;
+            }
         }
-        if (answer == QMessageBox::Save)
-            save();
     }
+    persistSession();
+    SessionManager::clearAllDrafts();
+    SessionManager::markSessionRunning(false);
     TimingLog::instance().flush();
     e->accept();
 }

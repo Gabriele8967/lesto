@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(Lesto VERSION 0.1.0 LANGUAGES CXX)
+project(Lesto VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,7 +25,12 @@ if(NOT QSCINTILLA_INCLUDE_DIR OR NOT QSCINTILLA_LIBRARY)
 endif()
 
 add_library(lesto_core STATIC
+  src/CodeLexer.cpp
   src/CompletionIndex.cpp
+  src/DiffView.cpp
+  src/FileExplorer.cpp
+  src/LanguageProfile.cpp
+  src/LanguageSelector.cpp
   src/LatexContext.cpp
   src/LatexEditor.cpp
   src/LogParser.cpp
@@ -33,6 +38,10 @@ add_library(lesto_core STATIC
   src/PdfView.cpp
   src/PreviewController.cpp
   src/ProjectMirror.cpp
+  src/QuickOpenDialog.cpp
+  src/SearchPanel.cpp
+  src/SessionManager.cpp
+  src/ThemeManager.cpp
   src/TimingLog.cpp
 )
 target_include_directories(lesto_core PUBLIC src ${QSCINTILLA_INCLUDE_DIR})
@@ -65,5 +74,10 @@ add_test(NAME unit_tests COMMAND unit_tests)
 add_executable(phase0_scenario tests/phase0_scenario.cpp)
 target_link_libraries(phase0_scenario PRIVATE lesto_core Qt6::Test)
 add_test(NAME phase0_scenario COMMAND phase0_scenario)
-set_tests_properties(unit_tests phase0_scenario PROPERTIES
+
+add_executable(phase1_tests tests/phase1_tests.cpp)
+target_link_libraries(phase1_tests PRIVATE lesto_core Qt6::Test)
+add_test(NAME phase1_tests COMMAND phase1_tests)
+
+set_tests_properties(unit_tests phase0_scenario phase1_tests PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

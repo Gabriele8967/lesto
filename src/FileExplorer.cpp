@@ -1,0 +1,672 @@
+#include "FileExplorer.h"
+
+#include "ThemeManager.h"
+
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QFile>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QInputDialog>
+#include <QKeyEvent>
+#include <QLabel>
+#include <QMenu>
+#include <QMessageBox>
+#include <QSaveFile>
+#include <QShortcut>
+#include <QStyle>
+#include <QToolButton>
+#include <QVBoxLayout>
+
+#include <algorithm>
+
+namespace {
+constexpr int kPathRole = Qt::UserRole + 1;
+constexpr int kIsDirRole = Qt::UserRole + 2;
+constexpr int kLoadedRole = Qt::UserRole + 3;
+} // namespace
+
+// ------------------------------------------------------------------ ExplorerTreeWidget
+
+ExplorerTreeWidget::ExplorerTreeWidget(QWidget *parent) : QTreeWidget(parent)
+{
+    setHeaderHidden(true);
+    setAnimated(false);
+    setIndentation(16);
+    setUniformRowHeights(true);
+    setSelectionMode(QAbstractItemView::SingleSelection);
+    setDragEnabled(true);
+    setAcceptDrops(true);
+    setDropIndicatorShown(true);
+    setDragDropMode(QAbstractItemView::InternalMove);
+    setDefaultDropAction(Qt::MoveAction);
+}
+
+QString ExplorerTreeWidget::targetDirForPos(const QPoint &pos) const
+{
+    QTreeWidgetItem *it = itemAt(pos);
+    if (!it)
+        return property("rootPath").toString();
+    const QString p = it->data(0, kPathRole).toString();
+    if (it->data(0, kIsDirRole).toBool())
+        return p;
+    return QFileInfo(p).absolutePath();
+}
+
+void ExplorerTreeWidget::dragEnterEvent(QDragEnterEvent *e)
+{
+    if (e->source() == this) {
+        e->acceptProposedAction();
+        return;
+    }
+    e->ignore();
+}
+
+void ExplorerTreeWidget::dragMoveEvent(QDragMoveEvent *e)
+{
+    if (e->source() != this) {
+        e->ignore();
+        return;
+    }
+    const QString dest = targetDirForPos(e->position().toPoint());
+    emit dragDestinationChanged(dest);
+    QTreeWidget::dragMoveEvent(e);
+    e->acceptProposedAction();
+}
+
+void ExplorerTreeWidget::dragLeaveEvent(QDragLeaveEvent *e)
+{
+    emit dragDestinationChanged({});
+    QTreeWidget::dragLeaveEvent(e);
+}
+
+void ExplorerTreeWidget::dropEvent(QDropEvent *e)
+{
+    emit dragDestinationChanged({});
+    if (e->source() != this) {
+        e->ignore();
+        return;
+    }
+    QTreeWidgetItem *srcItem = currentItem();
+    if (!srcItem) {
+        e->ignore();
+        return;
+    }
+    const QString srcPath = srcItem->data(0, kPathRole).toString();
+    const QString destDir = targetDirForPos(e->position().toPoint());
+    e->accept();
+    if (!srcPath.isEmpty() && !destDir.isEmpty())
+        emit itemMoved(srcPath, destDir);
+}
+
+// ------------------------------------------------------------------ FileExplorer
+
+FileExplorer::FileExplorer(QWidget *parent) : QWidget(parent)
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    // Intestazione compatta
+    auto *header = new QWidget;
+    auto *hl = new QHBoxLayout(header);
+    hl->setContentsMargins(8, 4, 4, 4);
+    hl->setSpacing(2);
+
+    m_titleLabel = new QLabel(tr("FILE"));
+    m_titleLabel->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 11px;"));
+    hl->addWidget(m_titleLabel, 1);
+
+    m_addBtn = new QToolButton;
+    m_addBtn->setText(QStringLiteral("+"));
+    m_addBtn->setToolTip(tr("Nuovo file (accetta anche percorsi come src/automi/dfa.c)"));
+    connect(m_addBtn, &QToolButton::clicked, this, [this] { promptNewFile(selectedDirectory()); });
+    hl->addWidget(m_addBtn);
+
+    m_excludedBtn = new QToolButton;
+    m_excludedBtn->setText(tr("Esclusi"));
+    m_excludedBtn->setCheckable(true);
+    m_excludedBtn->setToolTip(tr("Mostra esclusi (target, .venv, node_modules, build, …)"));
+    connect(m_excludedBtn, &QToolButton::toggled, this, &FileExplorer::setShowExcluded);
+    hl->addWidget(m_excludedBtn);
+
+    m_refreshBtn = new QToolButton;
+    m_refreshBtn->setText(QStringLiteral("↻"));
+    m_refreshBtn->setToolTip(tr("Aggiorna albero dei file"));
+    connect(m_refreshBtn, &QToolButton::clicked, this, &FileExplorer::refresh);
+    hl->addWidget(m_refreshBtn);
+
+    layout->addWidget(header);
+
+    m_dropBanner = new QLabel;
+    m_dropBanner->setContentsMargins(8, 3, 8, 3);
+    m_dropBanner->hide();
+    layout->addWidget(m_dropBanner);
+
+    m_tree = new ExplorerTreeWidget;
+    m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
+    layout->addWidget(m_tree, 1);
+
+    connect(m_tree, &QTreeWidget::itemExpanded, this, &FileExplorer::onItemExpanded);
+    connect(m_tree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *it, int) {
+        if (!it || it->data(0, kIsDirRole).toBool())
+            return;
+        const QString p = it->data(0, kPathRole).toString();
+        if (!p.isEmpty())
+            emit fileSingleClicked(p);
+    });
+    connect(m_tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *it, int) {
+        if (!it || it->data(0, kIsDirRole).toBool())
+            return;
+        const QString p = it->data(0, kPathRole).toString();
+        if (!p.isEmpty())
+            emit fileDoubleClicked(p);
+    });
+    connect(m_tree, &QWidget::customContextMenuRequested, this, &FileExplorer::onContextMenu);
+    connect(m_tree, &ExplorerTreeWidget::dragDestinationChanged, this, [this](const QString &dest) {
+        if (dest.isEmpty() || m_rootPath.isEmpty()) {
+            m_dropBanner->hide();
+        } else {
+            const QString rel = QDir(m_rootPath).relativeFilePath(dest);
+            const ThemePalette &pal = ThemeManager::instance().palette();
+            m_dropBanner->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
+                                            .arg(pal.infoBannerBg.name(), pal.infoBannerFg.name(), pal.infoBannerBorder.name()));
+            m_dropBanner->setText(tr("Sposta in: %1").arg(rel == "." ? QDir(m_rootPath).dirName() : rel));
+            m_dropBanner->show();
+        }
+    });
+    connect(m_tree, &ExplorerTreeWidget::itemMoved, this, [this](const QString &src, const QString &destDir) {
+        QString err;
+        if (!movePath(src, destDir, nullptr, &err) && !err.isEmpty())
+            QMessageBox::warning(this, tr("Spostamento non riuscito"), err);
+    });
+
+    auto *f2 = new QShortcut(Qt::Key_F2, m_tree, nullptr, nullptr, Qt::WidgetWithChildrenShortcut);
+    connect(f2, &QShortcut::activated, this, &FileExplorer::promptRenameSelected);
+
+    auto *del = new QShortcut(Qt::Key_Delete, m_tree, nullptr, nullptr, Qt::WidgetWithChildrenShortcut);
+    connect(del, &QShortcut::activated, this, &FileExplorer::promptDeleteSelected);
+
+    m_refreshTimer.setSingleShot(true);
+    m_refreshTimer.setInterval(250);
+    connect(&m_refreshTimer, &QTimer::timeout, this, &FileExplorer::refresh);
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_refreshTimer.start(); });
+}
+
+bool FileExplorer::isExcludedDirName(const QString &name)
+{
+    static const QSet<QString> excluded{
+        QStringLiteral(".git"),        QStringLiteral(".hg"),          QStringLiteral(".svn"),
+        QStringLiteral("target"),      QStringLiteral(".venv"),        QStringLiteral("venv"),
+        QStringLiteral("node_modules"),QStringLiteral("__pycache__"),  QStringLiteral("build"),
+        QStringLiteral(".cache"),      QStringLiteral(".deps"),        QStringLiteral(".dev"),
+        QStringLiteral(".lesto"),      QStringLiteral("_minted"),      QStringLiteral(".mypy_cache"),
+        QStringLiteral(".pytest_cache"),QStringLiteral(".ruff_cache")
+    };
+    return excluded.contains(name);
+}
+
+int FileExplorer::naturalCompare(const QString &a, const QString &b)
+{
+    static thread_local QCollator coll = [] {
+        QCollator c;
+        c.setNumericMode(true);
+        c.setCaseSensitivity(Qt::CaseInsensitive);
+        return c;
+    }();
+    return coll.compare(a, b);
+}
+
+void FileExplorer::setRootPath(const QString &dirPath)
+{
+    m_rootPath = dirPath.isEmpty() ? QString() : QDir(dirPath).absolutePath();
+    m_tree->setProperty("rootPath", m_rootPath);
+    if (!m_watchedDirs.isEmpty()) {
+        m_watcher.removePaths(m_watchedDirs.values());
+        m_watchedDirs.clear();
+    }
+    if (m_rootPath.isEmpty()) {
+        m_titleLabel->setText(tr("FILE"));
+        m_tree->clear();
+        return;
+    }
+    m_titleLabel->setText(QDir(m_rootPath).dirName().toUpper());
+    refresh();
+}
+
+void FileExplorer::setShowExcluded(bool show)
+{
+    if (m_showExcluded == show)
+        return;
+    m_showExcluded = show;
+    QSignalBlocker b(m_excludedBtn);
+    m_excludedBtn->setChecked(show);
+    refresh();
+}
+
+void FileExplorer::setCompactFolders(bool compact)
+{
+    if (m_compactFolders == compact)
+        return;
+    m_compactFolders = compact;
+    refresh();
+}
+
+void FileExplorer::watchDir(const QString &dirPath)
+{
+    if (m_watchedDirs.size() >= 128 || m_watchedDirs.contains(dirPath))
+        return;
+    if (m_watcher.addPath(dirPath))
+        m_watchedDirs.insert(dirPath);
+}
+
+void FileExplorer::refresh()
+{
+    if (m_rootPath.isEmpty())
+        return;
+    const QStringList expanded = expandedRelativePaths();
+    const QString selected = currentSelectedPath();
+
+    m_tree->setUpdatesEnabled(false);
+    m_tree->clear();
+    populateDirectory(nullptr, m_rootPath);
+    if (!expanded.isEmpty())
+        restoreExpandedPaths(expanded);
+    if (!selected.isEmpty()) {
+        QTreeWidgetItemIterator it(m_tree);
+        while (*it) {
+            if ((*it)->data(0, kPathRole).toString() == selected) {
+                m_tree->setCurrentItem(*it);
+                break;
+            }
+            ++it;
+        }
+    }
+    m_tree->setUpdatesEnabled(true);
+}
+
+void FileExplorer::populateDirectory(QTreeWidgetItem *parentItem, const QString &dirPath)
+{
+    watchDir(dirPath);
+    QDir dir(dirPath);
+    QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
+    if (m_showExcluded)
+        filters |= QDir::Hidden;
+    QFileInfoList entries = dir.entryInfoList(filters);
+
+    QFileInfoList dirs, files;
+    for (const QFileInfo &fi : entries) {
+        const QString name = fi.fileName();
+        if (!m_showExcluded) {
+            if (fi.isDir() && isExcludedDirName(name))
+                continue;
+            if (name.startsWith('.') && name != QLatin1String(".gitignore") && name != QLatin1String(".github"))
+                continue;
+        }
+        if (fi.isDir())
+            dirs << fi;
+        else
+            files << fi;
+    }
+
+    auto sortFn = [](const QFileInfo &a, const QFileInfo &b) {
+        return naturalCompare(a.fileName(), b.fileName()) < 0;
+    };
+    std::sort(dirs.begin(), dirs.end(), sortFn);
+    std::sort(files.begin(), files.end(), sortFn);
+
+    const QIcon dirIcon = style()->standardIcon(QStyle::SP_DirIcon);
+    const QIcon fileIcon = style()->standardIcon(QStyle::SP_FileIcon);
+
+    // Cartelle prima dei file, con accorpamento rami a figlio singolo (spec §4).
+    for (const QFileInfo &fi : dirs) {
+        QString label = fi.fileName();
+        QString currentPath = fi.absoluteFilePath();
+
+        if (m_compactFolders) {
+            int depth = 0;
+            while (depth < 8) {
+                QDir sub(currentPath);
+                QFileInfoList subEntries = sub.entryInfoList(filters);
+                QFileInfoList visible;
+                for (const QFileInfo &sfi : subEntries) {
+                    if (!m_showExcluded && ((sfi.isDir() && isExcludedDirName(sfi.fileName())) ||
+                                            (sfi.fileName().startsWith('.') && sfi.fileName() != QLatin1String(".gitignore"))))
+                        continue;
+                    visible << sfi;
+                }
+                if (visible.size() == 1 && visible.first().isDir()) {
+                    label += '/' + visible.first().fileName();
+                    currentPath = visible.first().absoluteFilePath();
+                    ++depth;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        auto *item = parentItem ? new QTreeWidgetItem(parentItem) : new QTreeWidgetItem(m_tree);
+        item->setText(0, label);
+        item->setIcon(0, dirIcon);
+        item->setData(0, kPathRole, currentPath);
+        item->setData(0, kIsDirRole, true);
+        item->setData(0, kLoadedRole, false);
+        item->setToolTip(0, currentPath);
+        // Segnaposto per caricamento su richiesta
+        item->setChildIndicatorPolicy(QTreeWidgetItem::ShowIndicator);
+    }
+
+    for (const QFileInfo &fi : files) {
+        auto *item = parentItem ? new QTreeWidgetItem(parentItem) : new QTreeWidgetItem(m_tree);
+        item->setText(0, fi.fileName());
+        item->setIcon(0, fileIcon);
+        item->setData(0, kPathRole, fi.absoluteFilePath());
+        item->setData(0, kIsDirRole, false);
+        item->setToolTip(0, fi.absoluteFilePath());
+    }
+
+    if (parentItem)
+        parentItem->setData(0, kLoadedRole, true);
+}
+
+void FileExplorer::onItemExpanded(QTreeWidgetItem *item)
+{
+    if (!item || !item->data(0, kIsDirRole).toBool() || item->data(0, kLoadedRole).toBool())
+        return;
+    populateDirectory(item, item->data(0, kPathRole).toString());
+}
+
+QString FileExplorer::selectedDirectory() const
+{
+    QTreeWidgetItem *it = m_tree->currentItem();
+    if (!it)
+        return m_rootPath;
+    const QString p = it->data(0, kPathRole).toString();
+    return it->data(0, kIsDirRole).toBool() ? p : QFileInfo(p).absolutePath();
+}
+
+QString FileExplorer::currentSelectedPath() const
+{
+    QTreeWidgetItem *it = m_tree->currentItem();
+    return it ? it->data(0, kPathRole).toString() : QString();
+}
+
+QString FileExplorer::createPath(const QString &relativePath, bool asDirectory, QString *error)
+{
+    if (m_rootPath.isEmpty()) {
+        if (error)
+            *error = tr("Nessuna cartella aperta.");
+        return {};
+    }
+    QString clean = QDir::cleanPath(relativePath.trimmed());
+    if (clean.isEmpty() || clean == QLatin1String(".") || clean.startsWith(QLatin1String(".."))) {
+        if (error)
+            *error = tr("Percorso non valido.");
+        return {};
+    }
+    const bool dirWanted = asDirectory || relativePath.trimmed().endsWith('/');
+    const QString absPath = QDir(m_rootPath).filePath(clean);
+    if (dirWanted) {
+        if (!QDir().mkpath(absPath)) {
+            if (error)
+                *error = tr("Impossibile creare la cartella %1").arg(clean);
+            return {};
+        }
+        refresh();
+        return absPath;
+    }
+    const QFileInfo fi(absPath);
+    if (!QDir().mkpath(fi.absolutePath())) {
+        if (error)
+            *error = tr("Impossibile creare le cartelle intermedie per %1").arg(clean);
+        return {};
+    }
+    if (!fi.exists()) {
+        QSaveFile f(absPath);
+        if (!f.open(QIODevice::WriteOnly) || !f.commit()) {
+            if (error)
+                *error = tr("Impossibile creare il file %1").arg(clean);
+            return {};
+        }
+    }
+    refresh();
+    emit fileCreated(absPath);
+    return absPath;
+}
+
+bool FileExplorer::renamePath(const QString &oldAbsPath, const QString &newName, QString *newAbsPathOut, QString *error)
+{
+    const QString trimmed = newName.trimmed();
+    if (trimmed.isEmpty() || trimmed.contains('/') || trimmed.contains('\\')) {
+        if (error)
+            *error = tr("Nome non valido.");
+        return false;
+    }
+    const QFileInfo fi(oldAbsPath);
+    if (!fi.exists()) {
+        if (error)
+            *error = tr("Elemento inesistente.");
+        return false;
+    }
+    const QString newAbsPath = QDir(fi.absolutePath()).filePath(trimmed);
+    if (newAbsPath == oldAbsPath)
+        return true;
+    if (QFileInfo::exists(newAbsPath)) {
+        if (error)
+            *error = tr("Esiste già un elemento chiamato %1.").arg(trimmed);
+        return false;
+    }
+    if (!QDir().rename(oldAbsPath, newAbsPath)) {
+        if (error)
+            *error = tr("Impossibile rinominare %1 in %2.").arg(fi.fileName(), trimmed);
+        return false;
+    }
+    if (newAbsPathOut)
+        *newAbsPathOut = newAbsPath;
+    refresh();
+    emit pathRenamed(oldAbsPath, newAbsPath);
+    return true;
+}
+
+bool FileExplorer::movePath(const QString &srcAbsPath, const QString &destDirAbsPath, QString *newAbsPathOut, QString *error)
+{
+    const QFileInfo srcFi(srcAbsPath);
+    const QFileInfo dstFi(destDirAbsPath);
+    if (!srcFi.exists() || !dstFi.isDir())
+        return false;
+    const QString newAbs = QDir(dstFi.absoluteFilePath()).filePath(srcFi.fileName());
+    if (newAbs == srcAbsPath)
+        return true;
+    if (srcFi.isDir() && (dstFi.absoluteFilePath() == srcFi.absoluteFilePath() ||
+                          dstFi.absoluteFilePath().startsWith(srcFi.absoluteFilePath() + '/'))) {
+        if (error)
+            *error = tr("Impossibile spostare una cartella dentro se stessa.");
+        return false;
+    }
+    if (QFileInfo::exists(newAbs)) {
+        if (error)
+            *error = tr("Nella cartella di destinazione esiste già %1.").arg(srcFi.fileName());
+        return false;
+    }
+    if (!QDir().rename(srcAbsPath, newAbs)) {
+        if (error)
+            *error = tr("Impossibile spostare %1.").arg(srcFi.fileName());
+        return false;
+    }
+    if (newAbsPathOut)
+        *newAbsPathOut = newAbs;
+    refresh();
+    emit pathRenamed(srcAbsPath, newAbs);
+    return true;
+}
+
+bool FileExplorer::deletePath(const QString &absPath, bool allowPermanentWithoutPrompt, QString *error)
+{
+    const QFileInfo fi(absPath);
+    if (!fi.exists())
+        return false;
+
+    // 1) Prima prova il cestino di sistema (spec §4)
+    QString trashedPath;
+    if (QFile::moveToTrash(absPath, &trashedPath)) {
+        refresh();
+        emit pathDeleted(absPath);
+        return true;
+    }
+
+    // 2) Se il cestino manca, richiede conferma esplicita per l'eliminazione definitiva
+    if (!allowPermanentWithoutPrompt) {
+        const auto ans = QMessageBox::warning(
+            this, tr("Eliminazione definitiva"),
+            tr("Il cestino non è disponibile per questo percorso.\n\n"
+               "Eliminare definitivamente «%1»? L'operazione non può essere annullata.")
+                .arg(fi.fileName()),
+            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (ans != QMessageBox::Yes)
+            return false;
+    }
+
+    bool ok = false;
+    if (fi.isDir()) {
+        QDir d(absPath);
+        ok = d.removeRecursively();
+    } else {
+        ok = QFile::remove(absPath);
+    }
+    if (!ok) {
+        if (error)
+            *error = tr("Impossibile eliminare %1.").arg(fi.fileName());
+        return false;
+    }
+    refresh();
+    emit pathDeleted(absPath);
+    return true;
+}
+
+void FileExplorer::promptNewFile(const QString &baseDir)
+{
+    if (m_rootPath.isEmpty())
+        return;
+    const QString relBase = (baseDir.isEmpty() || baseDir == m_rootPath)
+                                ? QString()
+                                : QDir(m_rootPath).relativeFilePath(baseDir) + '/';
+    bool ok = false;
+    const QString input = QInputDialog::getText(
+        this, tr("Nuovo file"),
+        tr("Percorso relativo (crea anche le cartelle intermedie, es. src/automi/dfa.c):"),
+        QLineEdit::Normal, relBase, &ok);
+    if (!ok || input.trimmed().isEmpty())
+        return;
+    QString err;
+    if (createPath(input, false, &err).isEmpty() && !err.isEmpty())
+        QMessageBox::warning(this, tr("Nuovo file"), err);
+}
+
+void FileExplorer::promptNewFolder(const QString &baseDir)
+{
+    if (m_rootPath.isEmpty())
+        return;
+    const QString relBase = (baseDir.isEmpty() || baseDir == m_rootPath)
+                                ? QString()
+                                : QDir(m_rootPath).relativeFilePath(baseDir) + '/';
+    bool ok = false;
+    const QString input = QInputDialog::getText(
+        this, tr("Nuova cartella"), tr("Percorso della nuova cartella:"), QLineEdit::Normal, relBase, &ok);
+    if (!ok || input.trimmed().isEmpty())
+        return;
+    QString err;
+    if (createPath(input, true, &err).isEmpty() && !err.isEmpty())
+        QMessageBox::warning(this, tr("Nuova cartella"), err);
+}
+
+void FileExplorer::promptRenameSelected()
+{
+    const QString path = currentSelectedPath();
+    if (path.isEmpty())
+        return;
+    const QFileInfo fi(path);
+    bool ok = false;
+    const QString name = QInputDialog::getText(
+        this, tr("Rinomina"), tr("Nuovo nome per «%1»:").arg(fi.fileName()), QLineEdit::Normal, fi.fileName(), &ok);
+    if (!ok || name.trimmed().isEmpty() || name == fi.fileName())
+        return;
+    QString err;
+    if (!renamePath(path, name, nullptr, &err) && !err.isEmpty())
+        QMessageBox::warning(this, tr("Rinomina non riuscita"), err);
+}
+
+void FileExplorer::promptDeleteSelected()
+{
+    const QString path = currentSelectedPath();
+    if (path.isEmpty())
+        return;
+    QString err;
+    if (!deletePath(path, false, &err) && !err.isEmpty())
+        QMessageBox::warning(this, tr("Eliminazione non riuscita"), err);
+}
+
+void FileExplorer::onContextMenu(const QPoint &pos)
+{
+    if (m_rootPath.isEmpty())
+        return;
+    QTreeWidgetItem *it = m_tree->itemAt(pos);
+    QString targetPath = it ? it->data(0, kPathRole).toString() : m_rootPath;
+    bool isDir = it ? it->data(0, kIsDirRole).toBool() : true;
+    const QString baseDir = isDir ? targetPath : QFileInfo(targetPath).absolutePath();
+
+    QMenu menu(this);
+    menu.addAction(tr("Nuovo file…"), this, [this, baseDir] { promptNewFile(baseDir); });
+    menu.addAction(tr("Nuova cartella…"), this, [this, baseDir] { promptNewFolder(baseDir); });
+    menu.addSeparator();
+    menu.addAction(tr("Apri terminale qui"), this, [this, baseDir] { emit openTerminalRequested(baseDir); });
+    if (it) {
+        menu.addSeparator();
+        menu.addAction(tr("Rinomina (F2)"), this, &FileExplorer::promptRenameSelected);
+        menu.addAction(tr("Elimina"), this, &FileExplorer::promptDeleteSelected);
+    }
+    menu.exec(m_tree->viewport()->mapToGlobal(pos));
+}
+
+void FileExplorer::collectExpanded(QTreeWidgetItem *item, QStringList &out) const
+{
+    if (item->data(0, kIsDirRole).toBool() && item->isExpanded()) {
+        out << QDir(m_rootPath).relativeFilePath(item->data(0, kPathRole).toString());
+        for (int i = 0; i < item->childCount(); ++i)
+            collectExpanded(item->child(i), out);
+    }
+}
+
+QStringList FileExplorer::expandedRelativePaths() const
+{
+    QStringList out;
+    if (m_rootPath.isEmpty())
+        return out;
+    for (int i = 0; i < m_tree->topLevelItemCount(); ++i)
+        collectExpanded(m_tree->topLevelItem(i), out);
+    return out;
+}
+
+void FileExplorer::applyExpanded(QTreeWidgetItem *item, const QSet<QString> &wanted)
+{
+    if (!item->data(0, kIsDirRole).toBool())
+        return;
+    const QString rel = QDir(m_rootPath).relativeFilePath(item->data(0, kPathRole).toString());
+    if (wanted.contains(rel)) {
+        item->setExpanded(true);
+        onItemExpanded(item);
+        for (int i = 0; i < item->childCount(); ++i)
+            applyExpanded(item->child(i), wanted);
+    }
+}
+
+void FileExplorer::restoreExpandedPaths(const QStringList &relPaths)
+{
+    if (m_rootPath.isEmpty() || relPaths.isEmpty())
+        return;
+    const QSet<QString> wanted(relPaths.begin(), relPaths.end());
+    for (int i = 0; i < m_tree->topLevelItemCount(); ++i)
+        applyExpanded(m_tree->topLevelItem(i), wanted);
+}
