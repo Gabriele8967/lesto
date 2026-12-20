@@ -203,34 +203,38 @@ e garantisce piena fedeltà tipografica.
 (cd build && DISPLAY=:99 QT_QPA_PLATFORM=xcb ./bench_suite)         # suite benchmark ripetibili
 ```
 
-### Risultati misurati (build Release, piattaforma `xcb` su Xvfb 1440×900)
+### Risultati misurati (build Release, `offscreen` e `xcb` su Xvfb 1440×900)
 
-- **Macchina**: Intel Core i5-1340P (16 thread logici), Ubuntu 24.04.5 LTS, Qt 6.4.2, piattaforma `xcb` (Xvfb 1440×900).
-- **Nota metodologica**: le misure su `xcb` (Xvfb) rilevano il completamento del disegno nel backing store Qt
-  e **non** equivalgono a una misura con presentazione fisica del fotogramma a 60 Hz sul portatile di riferimento.
+- **Macchina**: Intel Core i5-1340P (16 thread logici), Ubuntu 24.04.5 LTS, Qt 6.4.2, build Release.
+- **Nota metodologica**: le misure su `offscreen` e `xcb` (Xvfb) rilevano il completamento del disegno nel
+  backing store Qt e **non** equivalgono a una misura con presentazione fisica del fotogramma a 60 Hz sul
+  portatile di riferimento.
 
-| Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |
-|---|---:|---:|---:|---:|---:|---|
-| Digitazione durante build | 100 | 3,3 ms | 3,9 ms | 6,8 ms | ≤ 33 ms | OK |
-| Suggerimenti locali LaTeX | 200 | 1,1 ms | 2,1 ms | 3,1 ms | ≤ 50 ms | OK |
-| Cambio linguaggio (500 righe) | 100 | 19,6 ms | 29,4 ms | 42,6 ms | ≤ 50 ms | OK |
-| Riapertura del terminale | 100 | 3,1 ms | 3,4 ms | 6,8 ms | ≤ 50 ms | OK |
-| Apertura file 100 KB | 100 | 33,6 ms | 40,9 ms | 49,9 ms | ≤ 100 ms | OK |
-| Stato Git locale (5.000 file, 10 mod.) | 20 | 27,1 ms | 39,9 ms | 47,4 ms | ≤ 300 ms | OK |
-| Avvio a caldo (finestra + primo carattere) | 20 | 91,4 ms | 96,8 ms | 107,4 ms | ≤ 500 ms | OK |
-| Anteprima LaTeX breve (2 pagine) | 20 | 267,1 ms | 275,4 ms | 279,3 ms | ≤ 400 ms | OK |
+| Operazione | Prove | `offscreen` med / p95 | `xcb` (Xvfb) med / p95 | Obiettivo p95 | Esito |
+|---|---:|---:|---:|---:|---|
+| Digitazione durante build | 100 | 3,6 / 5,1 ms | 4,1 / 5,2 ms | ≤ 33 ms | OK |
+| Suggerimenti locali LaTeX | 200 | 1,0 / 1,8 ms | 1,2 / 2,1 ms | ≤ 50 ms | OK |
+| Cambio linguaggio (500 righe) | 100 | 17,8 / 27,4 ms | 21,2 / 42,0 ms | ≤ 50 ms | OK |
+| Riapertura del terminale | 100 | 2,8 / 2,9 ms | 4,9 / 5,3 ms | ≤ 50 ms | OK |
+| Apertura file 100 KB | 100 | 17,8 / 25,4 ms | 25,7 / 57,6 ms | ≤ 100 ms | OK |
+| Stato Git locale (5.000 file, 10 mod.) | 20 | 34,2 / 37,8 ms | 32,3 / 38,0 ms | ≤ 300 ms | OK |
+| Avvio a caldo (finestra + primo carattere) | 20 | 88,2 / 99,7 ms | 102,6 / 117,5 ms | ≤ 500 ms | OK |
+| Anteprima LaTeX breve (2 pagine) | 20 | 292,8 / 296,5 ms | 295,3 / 307,4 ms | ≤ 400 ms | OK |
+| Albero file 2.500 voci (pausa max GUI) | 5 | 5,8 / 6,4 ms | 5,7 / 5,9 ms | ≤ 33 ms | OK |
+| AutoIndent parola completa (Invio) | 100 | 0,3 / 0,3 ms | 0,3 / 0,4 ms | ≤ 5 ms | OK |
+| Snapshot profili linguaggio O(1) | 200 | 0,0 / 0,0 ms | 0,0 / 0,0 ms | ≤ 1 ms | OK |
 
 - **Indagine e ottimizzazione anteprima LaTeX breve**: con la cache asincrona del **formato precompilato non
   compresso del preambolo con convalida `-recorder` (`.fls`)** (SHA-256 di tutti gli input del progetto
   incluse bozze non salvate, impronta anti-shadowing dei file locali, mtime/dimensione di `pdflatex` e di
   tutti gli input TeX Live, data per `\today`, esclusione di `\jobname`/pacchetti con `OUTPUT` imprevisti e
-  ripiego automatico su `pdflatex` standard), in misura isolata a sistema scarico il solo `pdflatex` scende a
-  **137,7 / 145,6 ms** (totale **267,1 ms mediana / 275,4 ms p95**, pausa `120,4 / 121,1 ms`). Sotto carico
-  o nel transitorio mentre la cache viene costruita in background su `texlive-full`, il p95 può comunque
-  avvicinarsi o superare i 400 ms (`~394 ms` mediana / `~482 ms` p95 durante il transitorio).
+  ripiego automatico su `pdflatex` standard), in misura isolata a sistema scarico il solo `pdflatex` resta
+  intorno a **149 / 155 ms** (totale **292–298 ms p95 `offscreen` / 307 ms p95 `xcb`**, pausa `120,5 / 121,1 ms`).
+  Sotto carico o nel transitorio mentre la cache viene costruita in background su `texlive-full`, il p95 può
+  comunque avvicinarsi o superare i 400 ms.
 - **Memoria PSS** (`/proc/<pid>/smaps_rollup`):
-  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **41,3 MiB PSS** (obiettivo ≤ 180 MiB — OK).
-  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **195,1 MiB PSS**.
+  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **44,7 MiB PSS `offscreen` / 42,0 MiB PSS `xcb`** (obiettivo ≤ 180 MiB — OK).
+  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **185,5 MiB PSS `offscreen` / 175,1 MiB PSS `xcb`**.
 
 ---
 
