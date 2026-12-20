@@ -1,11 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=Lesto
-GenericName=Editor LaTeX
-Comment=Editor LaTeX con anteprima PDF affiancata
-Exec=lesto %f
-Icon=accessories-text-editor
+GenericName=IDE per codice e LaTeX
+Comment=IDE desktop leggero per programmare in qualsiasi linguaggio e scrivere documenti LaTeX con PDF affiancato
+Exec=lesto %F
+Icon=lesto
 Terminal=false
-Categories=Office;Publishing;TextEditor;Qt;
-MimeType=text/x-tex;
-Keywords=LaTeX;TeX;PDF;editor;
+Categories=Development;IDE;Office;Publishing;TextEditor;Qt;
+MimeType=text/plain;text/x-csrc;text/x-chdr;text/x-c++src;text/x-python;text/x-rust;text/x-go;text/x-tex;application/json;text/markdown;
+Keywords=IDE;C;C++;Rust;Go;Python;LaTeX;TeX;PDF;Git;LSP;editor;
+StartupNotify=true

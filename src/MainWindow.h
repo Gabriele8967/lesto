@@ -203,6 +203,7 @@ private:
     SearchPanel *m_searchPanel = nullptr;
     GitPanel *m_gitPanel = nullptr;
     QWidget *m_diffPane = nullptr;
+    QWidget *m_diffHeader = nullptr;
     QLabel *m_diffTitle = nullptr;
     DiffView *m_gitDiffView = nullptr;
     QToolButton *m_sbFilesBtn = nullptr;
@@ -263,6 +264,7 @@ private:
     bool m_trusted = false;
     bool m_autoClosedSidebarForLatex = false;
     bool m_lastFailed = false;
+    bool m_errorIsWarning = false;
     int m_errorLine = 0;
     QString m_errorFile;
     CompileResult m_lastResult;

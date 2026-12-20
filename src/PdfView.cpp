@@ -565,10 +565,18 @@ void PdfView::paintEvent(QPaintEvent *)
         auto it = m_cur.images.constFind(i);
         if (it != m_cur.images.constEnd()) {
             if (m_invertPages) {
-                QImage inv = *it;
-                inv.invertPixels(QImage::InvertRgb);
-                p.drawImage(r, inv);
+                // Compone su foglio bianco prima di invertire (QPdfDocument::render usa sfondo trasparente)
+                QImage composed(it->size(), QImage::Format_RGB32);
+                composed.fill(Qt::white);
+                {
+                    QPainter cp(&composed);
+                    cp.drawImage(0, 0, *it);
+                }
+                composed.invertPixels(QImage::InvertRgb);
+                p.drawImage(r, composed);
             } else {
+                // Pagina PDF bianca per impostazione predefinita in entrambi i temi
+                p.fillRect(r, Qt::white);
                 p.drawImage(r, *it);
             }
         } else {

@@ -69,6 +69,19 @@ install(TARGETS lesto RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES samples/dimostrazione.tex samples/riferimenti.bib
   DESTINATION ${CMAKE_INSTALL_DATADIR}/lesto/samples)
 install(FILES packaging/lesto.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES packaging/lesto.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES packaging/io.lesto.Lesto.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
+
+# Packaging Linux (CPack: TGZ e DEB)
+set(CPACK_PACKAGE_NAME "lesto")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "IDE desktop leggero per codice e LaTeX")
+set(CPACK_PACKAGE_CONTACT "Lesto Maintainers")
+set(CPACK_GENERATOR "TGZ;DEB")
+set(CPACK_DEBIAN_PACKAGE_SECTION "devel")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "git, ripgrep, gcc, python3, latexmk, texlive-latex-base")
+include(CPack)
 
 if(NOT LESTO_BUILD_TESTS)
   return()
@@ -99,6 +112,12 @@ add_test(NAME phase3_tests COMMAND phase3_tests)
 add_executable(phase4_tests tests/phase4_tests.cpp)
 target_link_libraries(phase4_tests PRIVATE lesto_core Qt6::Test)
 add_test(NAME phase4_tests COMMAND phase4_tests)
+
+add_executable(bench_suite tests/bench_suite.cpp)
+target_link_libraries(bench_suite PRIVATE lesto_core Qt6::Test)
+
+add_executable(gui_visual_check tests/gui_visual_check.cpp)
+target_link_libraries(gui_visual_check PRIVATE lesto_core Qt6::Test)
 
 set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

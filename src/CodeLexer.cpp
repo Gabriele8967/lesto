@@ -322,9 +322,7 @@ void applyTheme(QsciLexer *lexer, const ThemePalette &p, const QFont &font)
         tex->setColor(p.synLatexSymbol, QsciLexerTeX::Symbol);
         tex->setColor(p.synLatexCmd, QsciLexerTeX::Command);
         tex->setColor(p.fg, QsciLexerTeX::Text);
-        // Commenti LaTeX (stile 5 in Scintilla SCLEX_TEX, non sempre esposto in enum)
-        tex->setColor(p.synComment, 5);
-        tex->setFont(italic, 5);
+        tex->setFont(font, QsciLexerTeX::Text);
         tex->setFont(bold, QsciLexerTeX::Command);
     } else if (auto *gen = qobject_cast<GenericCodeLexer *>(lexer)) {
         gen->setColor(p.fg, GenericCodeLexer::Default);

@@ -428,25 +428,32 @@ void LanguageRegistry::setConfiguredTool(const QString &langId, const QString &r
         s.remove(key);
     else
         s.setValue(key, exePath.trimmed());
+    m_exeCache.clear();
     emit toolsChanged();
 }
 
 QString LanguageRegistry::resolveExecutable(const QString &langId, const QString &role, const QString &defaultProgram) const
 {
+    const QString cacheKey = langId + '|' + role + '|' + defaultProgram;
+    auto it = m_exeCache.constFind(cacheKey);
+    if (it != m_exeCache.constEnd())
+        return *it;
+
+    QString result;
     const QString custom = configuredTool(langId, role);
     if (!custom.isEmpty()) {
         if (QFileInfo(custom).isExecutable())
-            return custom;
-        const QString found = QStandardPaths::findExecutable(custom);
-        if (!found.isEmpty())
-            return found;
-        return {};
+            result = custom;
+        else
+            result = QStandardPaths::findExecutable(custom);
+    } else if (!defaultProgram.isEmpty()) {
+        if (QFileInfo::exists(defaultProgram) && QFileInfo(defaultProgram).isExecutable())
+            result = defaultProgram;
+        else
+            result = QStandardPaths::findExecutable(defaultProgram);
     }
-    if (defaultProgram.isEmpty())
-        return {};
-    if (QFileInfo::exists(defaultProgram) && QFileInfo(defaultProgram).isExecutable())
-        return defaultProgram;
-    return QStandardPaths::findExecutable(defaultProgram);
+    m_exeCache.insert(cacheKey, result);
+    return result;
 }
 
 ToolStatus LanguageRegistry::checkToolStatus(const QString &langId) const
@@ -480,7 +487,7 @@ ToolStatus LanguageRegistry::checkToolStatus(const QString &langId) const
         st.lspExecutable = resolveExecutable(p->id, QStringLiteral("lsp"), p->languageServer.program);
         // Fallback per Pyright: pyright-langserver oppure basedpyright-langserver
         if (st.lspExecutable.isEmpty() && p->id == QLatin1String("python"))
-            st.lspExecutable = QStandardPaths::findExecutable(QStringLiteral("basedpyright-langserver"));
+            st.lspExecutable = resolveExecutable(p->id, QStringLiteral("lsp_alt"), QStringLiteral("basedpyright-langserver"));
         st.lspAvailable = !st.lspExecutable.isEmpty();
     }
 

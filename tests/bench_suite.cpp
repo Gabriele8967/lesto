@@ -1,0 +1,479 @@
+// Suite di benchmark ripetibili e profilazione memoria PSS (spec §8, fase 5).
+// Misura separatamente ogni metrica della tabella di accettazione §8 e la memoria PSS
+// reale letta da /proc/<pid>/smaps_rollup, riportando piattaforma, CPU, mediana, p95 e massimo.
+
+#include "BottomPanel.h"
+#include "Clock.h"
+#include "GitClient.h"
+#include "LatexEditor.h"
+#include "LspClient.h"
+#include "MainWindow.h"
+#include "PdfView.h"
+#include "PreviewController.h"
+#include "TerminalWidget.h"
+
+#include <QApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFile>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QSysInfo>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QThread>
+#include <QTimer>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <vector>
+
+namespace {
+
+struct Stats {
+    int n = 0;
+    double median = 0;
+    double p95 = 0;
+    double max = 0;
+};
+
+Stats computeStats(std::vector<double> v)
+{
+    Stats s;
+    s.n = int(v.size());
+    if (v.empty())
+        return s;
+    std::sort(v.begin(), v.end());
+    s.median = (v.size() % 2) ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+    s.p95 = v[std::max<size_t>(0, size_t(std::ceil(0.95 * v.size())) - 1)];
+    s.max = v.back();
+    return s;
+}
+
+bool spinUntil(const std::function<bool()> &pred, int timeoutMs)
+{
+    if (pred())
+        return true;
+    QElapsedTimer t;
+    t.start();
+    QEventLoop loop;
+    QTimer tick;
+    tick.setTimerType(Qt::PreciseTimer);
+    tick.setInterval(1);
+    QObject::connect(&tick, &QTimer::timeout, &loop, [&] {
+        if (pred() || t.elapsed() >= timeoutMs)
+            loop.quit();
+    });
+    tick.start();
+    loop.exec();
+    return pred();
+}
+
+void spin(int ms)
+{
+    spinUntil([] { return false; }, ms);
+}
+
+QString cpuModelName()
+{
+    QFile f(QStringLiteral("/proc/cpuinfo"));
+    if (f.open(QIODevice::ReadOnly)) {
+        for (const QByteArray &line : f.readAll().split('\n')) {
+            if (line.startsWith("model name")) {
+                const int colon = line.indexOf(':');
+                if (colon > 0)
+                    return QString::fromUtf8(line.mid(colon + 1)).trimmed();
+            }
+        }
+    }
+    return QStringLiteral("Sconosciuta");
+}
+
+double readPssMiB(qint64 pid)
+{
+    QFile f(QStringLiteral("/proc/%1/smaps_rollup").arg(pid));
+    if (!f.open(QIODevice::ReadOnly))
+        return -1.0;
+    for (const QByteArray &line : f.readAll().split('\n')) {
+        if (line.startsWith("Pss:")) {
+            const QList<QByteArray> parts = line.simplified().split(' ');
+            if (parts.size() >= 2)
+                return parts.at(1).toDouble() / 1024.0; // kB -> MiB
+        }
+    }
+    return -1.0;
+}
+
+QVector<qint64> childPidsOf(qint64 parentPid)
+{
+    QVector<qint64> out;
+    QDir proc(QStringLiteral("/proc"));
+    for (const QString &entry : proc.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        bool ok = false;
+        const qint64 pid = entry.toLongLong(&ok);
+        if (!ok || pid == parentPid)
+            continue;
+        QFile sf(QStringLiteral("/proc/%1/stat").arg(pid));
+        if (!sf.open(QIODevice::ReadOnly))
+            continue;
+        const QByteArray data = sf.readAll();
+        const int rp = data.lastIndexOf(')');
+        if (rp < 0)
+            continue;
+        const QList<QByteArray> fields = data.mid(rp + 2).split(' ');
+        if (fields.size() >= 2 && fields.at(1).toLongLong() == parentPid)
+            out << pid;
+    }
+    return out;
+}
+
+double aggregatePssMiB()
+{
+    const qint64 self = QCoreApplication::applicationPid();
+    double sum = qMax(0.0, readPssMiB(self));
+    for (qint64 cp : childPidsOf(self)) {
+        const double p = readPssMiB(cp);
+        if (p > 0)
+            sum += p;
+    }
+    return sum;
+}
+
+QString fmtRow(const QString &name, const Stats &s, double targetMs)
+{
+    const QString verdict = (s.p95 <= targetMs) ? QStringLiteral("OK") : QStringLiteral("MANCATA");
+    return QStringLiteral("| %1 | %2 | %3 ms | %4 ms | %5 ms | ≤ %6 ms | %7 |")
+        .arg(name)
+        .arg(s.n)
+        .arg(s.median, 0, 'f', 1)
+        .arg(s.p95, 0, 'f', 1)
+        .arg(s.max, 0, 'f', 1)
+        .arg(targetMs, 0, 'f', 0)
+        .arg(verdict);
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    static QTemporaryDir home;
+    qputenv("XDG_CACHE_HOME", (home.path() + "/cache").toUtf8());
+    qputenv("XDG_CONFIG_HOME", (home.path() + "/config").toUtf8());
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+
+    QApplication app(argc, argv);
+    QApplication::setOrganizationName(QStringLiteral("LestoBench"));
+    QApplication::setApplicationName(QStringLiteral("LestoBench"));
+
+    QStringList report;
+    report << "# Lesto IDE · Risultati Benchmark (Fase 5, Spec §8)"
+           << ""
+           << QStringLiteral("- Data: %1").arg(QDateTime::currentDateTime().toString(Qt::ISODate))
+           << QStringLiteral("- CPU: %1 (%2 thread logici)").arg(cpuModelName()).arg(QThread::idealThreadCount())
+           << QStringLiteral("- Sistema: %1").arg(QSysInfo::prettyProductName())
+           << QStringLiteral("- Qt: %1 · Piattaforma: `%2` · Build: Release")
+                  .arg(qVersion(), QGuiApplication::platformName())
+           << "- Nota metodologica: le misure su piattaforma `offscreen` o `xcb` (Xvfb) misurano il completamento "
+              "del disegno nel backing store Qt, non la presentazione fisica del fotogramma a 60 Hz sul portatile "
+              "di riferimento (Intel Core i5 + Iris Xe + monitor fisico)."
+           << ""
+           << "| Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |"
+           << "|---|---:|---:|---:|---:|---:|---|";
+
+    // -------------------------------------------------------- 1. Memoria base (5 sorgenti brevi, PDF chiuso)
+    QTemporaryDir workProj;
+    QDir wd(workProj.path());
+    for (int i = 0; i < 5; ++i) {
+        QFile f(wd.filePath(QStringLiteral("src_%1.c").arg(i)));
+        if (f.open(QIODevice::WriteOnly))
+            f.write("#include <stdio.h>\nint func(int x) { return x + 1; }\nint main(void) { return func(41); }\n");
+    }
+    // File da 100 KB per benchmark apertura
+    const QString file100k = wd.filePath(QStringLiteral("grande_100kb.c"));
+    {
+        QFile f(file100k);
+        if (f.open(QIODevice::WriteOnly)) {
+            QByteArray line = "int calcola_valore_automa(int stato, int simbolo) { return (stato * 31 + simbolo) & 255; }\n";
+            QByteArray data;
+            data.reserve(105000);
+            while (data.size() < 102400)
+                data.append(line);
+            f.write(data);
+        }
+    }
+
+    // -------------------------------------------------------- 2. Avvio a caldo (20 prove)
+    std::vector<double> warmStartupTimes;
+    {
+        // Riscaldamento
+        MainWindow warm;
+        warm.resize(1280, 800);
+        warm.show();
+        (void)QTest::qWaitForWindowExposed(&warm);
+        warm.openFolder(workProj.path(), true);
+        warm.openFile(wd.filePath("src_0.c"), true, false);
+        spinUntil([&] { return warm.fileLoaded(); }, 3000);
+        warm.persistSession();
+    }
+    for (int i = 0; i < 20; ++i) {
+        const double t0 = Clock::nowMs();
+        MainWindow w;
+        w.resize(1280, 800);
+        w.show();
+        (void)QTest::qWaitForWindowExposed(&w);
+        w.openFolder(workProj.path(), true);
+        spinUntil([&] { return w.fileLoaded(); }, 3000);
+        w.editor()->setFocus();
+        QTest::keyClicks(w.editor(), "a");
+        spin(2);
+        warmStartupTimes.push_back(Clock::nowMs() - t0);
+        w.editor()->setModified(false);
+    }
+
+    // Finestra principale per le misure successive
+    MainWindow win;
+    win.resize(1360, 860);
+    win.show();
+    (void)QTest::qWaitForWindowExposed(&win);
+    win.openFolder(workProj.path(), true);
+    for (int i = 0; i < 5; ++i) {
+        win.openFile(wd.filePath(QStringLiteral("src_%1.c").arg(i)), true, false);
+        spinUntil([&] { return win.fileLoaded(); }, 3000);
+    }
+    spin(200);
+    const double pss5FilesMiB = readPssMiB(QCoreApplication::applicationPid());
+
+    // -------------------------------------------------------- 3. Apertura file già indicizzato da 100 KB (100 prove)
+    std::vector<double> open100kTimes;
+    for (int i = 0; i < 100; ++i) {
+        const int existing = win.activeTabIndex();
+        Q_UNUSED(existing);
+        // Chiudi se già aperto
+        for (int k = 0; k < win.tabCount(); ++k) {
+            if (win.tabAt(k)->filePath == file100k) {
+                win.tabAt(k)->editor->setModified(false);
+                win.closeTab(k);
+                break;
+            }
+        }
+        const double t0 = Clock::nowMs();
+        win.openFile(file100k, true, false);
+        spinUntil([&] { return win.fileLoaded(); }, 3000);
+        open100kTimes.push_back(Clock::nowMs() - t0);
+    }
+
+    // -------------------------------------------------------- 4. Cambio linguaggio su 500 righe (100 prove)
+    std::vector<double> langSwitchTimes;
+    {
+        QString code500;
+        for (int i = 0; i < 500; ++i)
+            code500 += QStringLiteral("int var_%1 = %1 * 2; // commento riga %1\n").arg(i);
+        win.newUntitledTab(QStringLiteral("c"));
+        win.editor()->setText(code500);
+        spin(30);
+        const QStringList langs = {QStringLiteral("python"), QStringLiteral("rust"), QStringLiteral("go"),
+                                   QStringLiteral("latex"), QStringLiteral("c")};
+        for (int i = 0; i < 100; ++i) {
+            const double t0 = Clock::nowMs();
+            win.setActiveTabLanguage(langs.at(i % langs.size()));
+            QCoreApplication::processEvents();
+            win.editor()->repaint();
+            langSwitchTimes.push_back(Clock::nowMs() - t0);
+        }
+        win.editor()->setModified(false);
+    }
+
+    // -------------------------------------------------------- 5. Riapertura del terminale (100 prove)
+    std::vector<double> termReopenTimes;
+    {
+        win.setBottomPanelVisible(true);
+        win.bottomPanel()->showView(BottomPanel::View::Terminal);
+        spin(200); // shell avviata una volta
+        for (int i = 0; i < 100; ++i) {
+            win.setBottomPanelVisible(false);
+            QCoreApplication::processEvents();
+            const double t0 = Clock::nowMs();
+            win.setBottomPanelVisible(true);
+            QCoreApplication::processEvents();
+            termReopenTimes.push_back(Clock::nowMs() - t0);
+        }
+        win.setBottomPanelVisible(false);
+    }
+
+    // -------------------------------------------------------- 6. Suggerimenti locali LaTeX (100 prove, senza TexLab)
+    std::vector<double> completionTimes;
+    {
+        LatexEditor ed;
+        ed.resize(800, 500);
+        ed.show();
+        (void)QTest::qWaitForWindowExposed(&ed);
+        ed.setFocus();
+        for (int i = 0; i < 100; ++i) {
+            ed.setText(QStringLiteral("$ "));
+            ed.setCursorPosition(0, 2);
+            QTest::keyClicks(&ed, QStringLiteral("\\fr"));
+            spin(1);
+            QTest::keyClicks(&ed, QStringLiteral("a"));
+            spin(12);
+            QTest::keyClick(&ed, Qt::Key_Escape);
+        }
+        completionTimes = ed.completionLatencies();
+    }
+
+    // -------------------------------------------------------- 7. Digitazione durante build + Anteprima LaTeX 2 pagine (isolate!)
+    std::vector<double> keystrokeDuringBuild;
+    std::vector<double> preview2PagesTimes;
+    std::vector<double> previewCompileOnly;
+    std::vector<double> previewDebounceOnly;
+    {
+        QTemporaryDir texProj;
+        QString texPath = texProj.path() + "/bench.tex";
+        const QString page = QStringLiteral(
+            "\\section*{Automi finiti}\n"
+            "Revisione X. Una parola viene letta da sinistra a destra.\n"
+            "\\[\\hat{\\delta}(q,wa)=\\delta(\\hat{\\delta}(q,w),a)\\]\n").repeated(4);
+        const QString doc = QStringLiteral("\\documentclass{article}\\begin{document}\n") +
+                            page + QStringLiteral("\n\\newpage\n") + page + QStringLiteral("\n\\end{document}\n");
+        {
+            QFile f(texPath);
+            f.open(QIODevice::WriteOnly);
+            f.write(doc.toUtf8());
+        }
+        win.openFile(texPath, true, false);
+        spinUntil([&] {
+            return win.pdfView()->hasDocument() && win.preview()->state() == PreviewController::State::Idle &&
+                   win.lastShownRevision() == win.editor()->revision();
+        }, 20000);
+
+        // Prima: 20 anteprime complete su 2 pagine con pausa base 120 ms (prima della prova lenta!)
+        win.editor()->setCursorPosition(3, 0);
+        for (int i = 0; i < 21; ++i) {
+            QTest::keyClicks(win.editor(), QString::number(i % 10));
+            spinUntil([&] {
+                return win.lastShownRevision() == win.editor()->revision() &&
+                       !win.pdfView()->pendingRevision() &&
+                       win.preview()->state() == PreviewController::State::Idle;
+            }, 15000);
+            if (i > 0 && win.lastPreviewMs() >= 0) {
+                preview2PagesTimes.push_back(win.lastPreviewMs());
+                previewCompileOnly.push_back(win.lastResult().compileMs);
+                previewDebounceOnly.push_back(win.lastResult().requestedAt - win.lastResult().editedAt);
+            }
+            spin(140);
+        }
+
+        // Poi: digitazione durante build lenta (100 tasti)
+        win.setSimulatedDelay(1200);
+        win.editor()->resetLatencies();
+        for (int i = 0; i < 100; ++i) {
+            QTest::keyClicks(win.editor(), QString(QChar('a' + (i % 26))));
+            spin(18);
+        }
+        keystrokeDuringBuild = win.editor()->keyLatencies();
+        win.setSimulatedDelay(0);
+        spinUntil([&] {
+            return win.lastShownRevision() == win.editor()->revision() &&
+                   win.preview()->state() == PreviewController::State::Idle;
+        }, 15000);
+        win.editor()->setModified(false);
+    }
+
+    const double pssAggregateActiveMiB = aggregatePssMiB();
+
+    // -------------------------------------------------------- 8. Stato Git locale su 5.000 file con 10 modifiche (20 prove)
+    std::vector<double> gitStatus5000Times;
+    {
+        const QString tmpBase = QDir::cleanPath(QDir::currentPath() + "/../.dev/tmp");
+        QDir().mkpath(tmpBase);
+        qputenv("GIT_CEILING_DIRECTORIES", tmpBase.toUtf8());
+        QTemporaryDir gitDir(tmpBase + "/bench-git-XXXXXX");
+        if (gitDir.isValid()) {
+            QDir gd(gitDir.path());
+            auto runGit = [&](const QStringList &args) {
+                QProcess p;
+                p.setWorkingDirectory(gitDir.path());
+                p.start(QStringLiteral("git"), args);
+                p.waitForFinished(30000);
+            };
+            runGit({"init", "-q"});
+            runGit({"config", "user.email", "bench@lesto.local"});
+            runGit({"config", "user.name", "Bench"});
+            // Crea 50 cartelle x 100 file = 5.000 file
+            for (int d = 0; d < 50; ++d) {
+                const QString sub = QStringLiteral("pkg_%1").arg(d, 2, 10, QChar('0'));
+                gd.mkpath(sub);
+                for (int f = 0; f < 100; ++f) {
+                    QFile file(gd.filePath(QStringLiteral("%1/f_%2.c").arg(sub).arg(f, 3, 10, QChar('0'))));
+                    if (file.open(QIODevice::WriteOnly))
+                        file.write("int x = 1;\n");
+                }
+            }
+            runGit({"add", "."});
+            runGit({"commit", "-q", "-m", "5000 file"});
+            // 10 modifiche
+            for (int m = 0; m < 10; ++m) {
+                QFile file(gd.filePath(QStringLiteral("pkg_00/f_%1.c").arg(m, 3, 10, QChar('0'))));
+                if (file.open(QIODevice::WriteOnly | QIODevice::Append))
+                    file.write("// mod\n");
+            }
+
+            GitClient gc;
+            gc.setRepositoryDir(gitDir.path());
+            spinUntil([&] { return gc.lastStatus().isRepo; }, 10000); // warmup
+
+            for (int i = 0; i < 20; ++i) {
+                bool done = false;
+                auto conn = QObject::connect(&gc, &GitClient::statusUpdated, [&](const GitStatusSnapshot &st) {
+                    if (st.modifiedCount() == 10)
+                        done = true;
+                });
+                const double t0 = Clock::nowMs();
+                gc.refreshStatusNow();
+                spinUntil([&] { return done; }, 5000);
+                gitStatus5000Times.push_back(Clock::nowMs() - t0);
+                QObject::disconnect(conn);
+            }
+        }
+    }
+
+    report << fmtRow(QStringLiteral("Digitazione durante build"), computeStats(keystrokeDuringBuild), 33)
+           << fmtRow(QStringLiteral("Suggerimenti locali LaTeX"), computeStats(completionTimes), 50)
+           << fmtRow(QStringLiteral("Cambio linguaggio (500 righe)"), computeStats(langSwitchTimes), 50)
+           << fmtRow(QStringLiteral("Riapertura del terminale"), computeStats(termReopenTimes), 50)
+           << fmtRow(QStringLiteral("Apertura file 100 KB"), computeStats(open100kTimes), 100)
+           << fmtRow(QStringLiteral("Stato Git locale (5.000 file, 10 mod.)"), computeStats(gitStatus5000Times), 300)
+           << fmtRow(QStringLiteral("Avvio a caldo (finestra + primo carattere)"), computeStats(warmStartupTimes), 500)
+           << fmtRow(QStringLiteral("Anteprima LaTeX breve (2 pagine)"), computeStats(preview2PagesTimes), 400)
+           << ""
+           << QStringLiteral("- Dettaglio anteprima LaTeX (mediana / p95): pausa `%1 / %2 ms`, pdfLaTeX `%3 / %4 ms`.")
+                  .arg(computeStats(previewDebounceOnly).median, 0, 'f', 1)
+                  .arg(computeStats(previewDebounceOnly).p95, 0, 'f', 1)
+                  .arg(computeStats(previewCompileOnly).median, 0, 'f', 1)
+                  .arg(computeStats(previewCompileOnly).p95, 0, 'f', 1)
+           << ""
+           << "## Memoria PSS (`/proc/<pid>/smaps_rollup`)"
+           << ""
+           << QStringLiteral("- Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **%1 MiB PSS** (obiettivo ≤ 180 MiB — %2)")
+                  .arg(pss5FilesMiB, 0, 'f', 1)
+                  .arg(pss5FilesMiB <= 180.0 ? QStringLiteral("OK") : QStringLiteral("SOGLIA MANCATA"))
+           << QStringLiteral("- Consumo aggregato con visualizzatore PDF, terminale e server attivi: **%1 MiB PSS**")
+                  .arg(pssAggregateActiveMiB, 0, 'f', 1)
+           << "";
+
+    const QString fullReport = report.join('\n');
+    std::printf("%s\n", qPrintable(fullReport));
+
+    const QString outPath = qEnvironmentVariable("LESTO_BENCH_REPORT");
+    if (!outPath.isEmpty()) {
+        QDir().mkpath(QFileInfo(outPath).absolutePath());
+        QFile f(outPath);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            f.write(fullReport.toUtf8());
+    }
+    return 0;
+}

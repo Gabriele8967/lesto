@@ -12,22 +12,30 @@ jobs:
       - name: Dipendenze
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake g++ qt6-base-dev qt6-pdf-dev \
-            libqscintilla2-qt6-dev libgl-dev libxkbcommon-dev texlive-latex-base \
-            texlive-latex-recommended texlive-fonts-recommended texlive-lang-italian latexmk
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ git ripgrep clangd python3 \
+            qt6-base-dev qt6-pdf-dev libqscintilla2-qt6-dev \
+            libgl-dev libxkbcommon-dev \
+            texlive-latex-base texlive-latex-recommended \
+            texlive-fonts-recommended texlive-lang-italian \
+            texlive-binaries latexmk
       - name: Compilazione
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(nproc)"
-      - name: Test
+      - name: Test automatici (fasi 0–4)
         working-directory: build
         env:
           QT_QPA_PLATFORM: offscreen
           LESTO_REPORT_DIR: ${{ github.workspace }}/phase0-report
         run: ctest --output-on-failure
+      - name: Verifica installazione e pacchetto TGZ
+        run: |
+          cmake --install build --prefix "${{ github.workspace }}/install-test"
+          (cd build && cpack -G TGZ)
       - name: Resoconto
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: resoconto-fase0
+          name: resoconto-test
           path: phase0-report

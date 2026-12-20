@@ -155,6 +155,8 @@ void LatexEditor::setLanguage(const QString &langId)
 
     QsciLexer *oldLexer = lexer();
     QsciLexer *newLexer = prof ? CodeLexer::createForProfile(*prof, this) : nullptr;
+    if (newLexer)
+        CodeLexer::applyTheme(newLexer, ThemeManager::instance().palette(), m_monoFont);
     setLexer(newLexer);
     delete oldLexer;
 

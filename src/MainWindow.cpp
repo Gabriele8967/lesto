@@ -405,8 +405,8 @@ void MainWindow::buildUi()
     auto *diffLayout = new QVBoxLayout(m_diffPane);
     diffLayout->setContentsMargins(0, 0, 0, 0);
     diffLayout->setSpacing(0);
-    auto *diffHdr = new QWidget;
-    auto *dhl = new QHBoxLayout(diffHdr);
+    m_diffHeader = new QWidget;
+    auto *dhl = new QHBoxLayout(m_diffHeader);
     dhl->setContentsMargins(8, 3, 6, 3);
     m_diffTitle = new QLabel(tr("Differenze Git"));
     m_diffTitle->setStyleSheet(QStringLiteral("font-weight: 600;"));
@@ -416,7 +416,7 @@ void MainWindow::buildUi()
     diffClose->setToolTip(tr("Chiudi vista differenze"));
     connect(diffClose, &QToolButton::clicked, m_diffPane, &QWidget::hide);
     dhl->addWidget(diffClose);
-    diffLayout->addWidget(diffHdr);
+    diffLayout->addWidget(m_diffHeader);
     m_gitDiffView = new DiffView;
     m_gitDiffView->setMinimumWidth(260);
     diffLayout->addWidget(m_gitDiffView, 1);
@@ -676,7 +676,14 @@ void MainWindow::applyTheme()
     const ThemePalette &p = ThemeManager::instance().palette();
     m_pdfHeader->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
                                    .arg(p.surfaceBg.name(), p.border.name()));
+    if (m_diffHeader)
+        m_diffHeader->setStyleSheet(QStringLiteral("background: %1; border-bottom: 1px solid %2;")
+                                        .arg(p.surfaceBg.name(), p.border.name()));
     m_pdfInfo->setStyleSheet(QStringLiteral("color: %1;").arg(p.fgMuted.name()));
+    if (m_errorLabel && !m_errorLabel->text().isEmpty()) {
+        const QColor ec = m_errorIsWarning ? p.warningFg : p.errorFg;
+        m_errorLabel->setStyleSheet(QStringLiteral("color: %1;").arg(ec.name()));
+    }
     m_trustBar->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
                                   .arg(p.infoBannerBg.name(), p.infoBannerFg.name(), p.infoBannerBorder.name()));
     m_conflictBar->setStyleSheet(QStringLiteral("background: %1; color: %2; border-bottom: 1px solid %3;")
@@ -1083,6 +1090,7 @@ void MainWindow::updateLatexVisibilityForCurrentTab()
     } else {
         m_tabs->setVisible(true);
         m_pdfPane->setVisible(false);
+        m_errorLabel->clear();
     }
     m_logButton->setVisible(isLatex);
     if (!isLatex)
@@ -2096,15 +2104,18 @@ void MainWindow::onResult(const CompileResult &r)
         m_errorLine = 0;
         m_errorFile.clear();
         if (r.summary.undefinedReferences) {
+            m_errorIsWarning = true;
             m_errorLabel->setText(r.kind == CompileResult::Draft
                                       ? tr("Riferimenti o numeri di pagina da aggiornare: premi F5 per la compilazione completa.")
                                       : tr("Riferimenti irrisolti nel documento: controlla etichette e citazioni."));
             m_errorLabel->setStyleSheet(QStringLiteral("color: %1;").arg(pal.warningFg.name()));
         } else {
+            m_errorIsWarning = false;
             m_errorLabel->clear();
         }
     } else {
         m_lastFailed = true;
+        m_errorIsWarning = false;
         QString text;
         m_errorLine = 0;
         m_errorFile.clear();
@@ -2261,6 +2272,7 @@ void MainWindow::setViewMode(ViewMode mode)
     } else {
         m_tabs->setVisible(true);
         m_pdfPane->setVisible(false);
+        m_errorLabel->clear();
     }
 
     const QString projKeyDir = !m_projectDir.isEmpty() ? m_projectDir

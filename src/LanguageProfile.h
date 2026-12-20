@@ -90,4 +90,5 @@ private:
     QVector<LanguageProfile> m_builtins;
     QVector<LanguageProfile> m_profiles;
     QStringList m_recent;
+    mutable QHash<QString, QString> m_exeCache;
 };

@@ -1,164 +1,200 @@
-# Lesto · fase 0
+# Lesto — IDE per codice e LaTeX
 
-Prototipo della fase 0 della specifica «Lesto — IDE per codice e LaTeX» (v0.1):
-un editor LaTeX con PDF affiancato, completamenti locali e misure dei tempi.
-L'obiettivo è verificare il rischio principale: **si digita al ritmo normale mentre il PDF si aggiorna**.
+IDE desktop leggero per Linux costruito con **C++20, Qt 6 Widgets, Qt PDF e QScintilla**.
+Progettato per programmare quotidianamente in qualsiasi linguaggio (C, C++, Rust, Go, Python e
+profili estensibili via JSON) con **LaTeX integrato** (anteprima PDF affiancata, progetti multi-file
+e SyncTeX bidirezionale), **terminale PTY persistente**, **client LSP asincrono**, **Git in un solo
+pannello** e **modalità scura completa**.
 
-## Installazione
+> **Regola di progetto** — Se Git è lento, il compilatore è occupato o il completamento è ancora in
+> avvio, il prossimo carattere compare comunque al ritmo normale.
 
-Lesto per ora si compila dai sorgenti. Servono un compilatore C++20, CMake ≥ 3.21,
-Qt ≥ 6.4 (Widgets e PDF), QScintilla per Qt 6 e una distribuzione TeX con latexmk.
+---
+
+## Funzionalità principali
+
+- **Interfaccia essenziale e modalità scura completa**: nessuna pagina di benvenuto; all'avvio senza
+  progetto apre subito un foglio vuoto con **Apri cartella** e i 3 progetti recenti. Tema **Chiaro /
+  Scuro / Segui il sistema** ricordato tra sessioni e applicato istantaneamente senza riavvio su tutta
+  l'interfaccia (editor e sintassi di ogni linguaggio, margini, schede, albero file, ricerca,
+  suggerimenti, terminale, output, differenze Git, dialoghi, menu, barra di stato e cornice PDF), con
+  contrasto ≥ 4,5:1 verificato (WCAG 2.1). La pagina PDF resta **bianca per impostazione predefinita**
+  con opzione persistente **Inverti pagina**.
+- **Uso quotidiano**: multi-scheda con `Ctrl+Tab` MRU, scheda di anteprima riutilizzabile al singolo
+  clic (promossa a permanente digitando o con doppio clic), albero file con ordinamento naturale,
+  cartelle accorpabili, `Mostra esclusi`, creazione percorsi annidati (`src/automi/dfa.c`), `F2`
+  rinomina, drag & drop con anteprima destinazione, cestino o conferma esplicita, ricerca rapida file
+  (`Ctrl+P`), ricerca nel contenuto con `ripgrep` asincrono (`Ctrl+Shift+F`), salvataggi atomici,
+  confronto modifiche esterne sul disco, recupero locale bozze dopo arresto anomalo e ripristino
+  sessione.
+- **Un solo selettore per tutti i linguaggi (`Ctrl+L`)**: ultimi 4 linguaggi in cima, ricerca
+  digitando, **Nuova prova in…**, modello minimo su richiesta, selezione bersaglio `F5` (target CMake,
+  binari Cargo, pacchetti Go, punti d'ingresso e `.venv` Python, comando personalizzato), avviso chiaro
+  per strumenti assenti con pulsante **Configura**, ed estensione tramite profili JSON in
+  `~/.config/Lesto/languages/*.json`.
+- **Esecuzione (`F5` / `Shift+F5`), Terminale (`Ctrl+J`) e LSP**:
+  - Pannello inferiore a due sole viste (**Terminale** persistente e **Esecuzione** interattiva per
+    `scanf`/`input()`), `Apri terminale qui` dal menu cartella, storico limitato a 10.000 righe con
+    aggiornamenti a gruppi e avviso righe scartate, arresto dell'intero gruppo di processi al primo
+    clic senza chiudere la shell, errori `file:riga` cliccabili.
+  - Esecuzione immediata anche su fogli senza nome (copia temporanea + output privato); se la
+    compilazione fallisce non avvia mai il vecchio binario.
+  - Client LSP JSON-RPC 2.0 asincrono (`clangd`, `rust-analyzer`, `gopls`, `pyright-langserver`,
+    `texlab`, profili JSON) con avvio su richiesta, conversione UTF-8/UTF-16 (testata con accenti ed
+    emoji), scarto delle risposte tardive, fusione dei completamenti senza spostare la selezione e
+    disattivazione dell'auto-build di TexLab per evitare doppie compilazioni.
+- **LaTeX completo**:
+  - Completamenti locali immediati (`\fra`, `\beg`, `\sum`, `\ref{`, `\cit`) con campi modello
+    (`Tab` / `Shift+Tab` / `Esc`) e nome ambiente sincronizzato.
+  - Progetti multi-file con individuazione del documento principale (`\documentclass`, `% !TEX root`,
+    scelta ricordata in caso di più documenti principali), copia privata fuori dal repository con
+    overlay delle bozze aperte, indicizzazione cross-file di etichette e `.bib`.
+  - Anteprima rapida a revisioni numerate (120 ms + una passata) e compilazione completa/esportazione
+    PDF (`F5` / `Ctrl+E`, `latexmk -norc`, `-no-shell-escape`).
+  - **SyncTeX bidirezionale** (`Ctrl+clic` sul PDF e sul sorgente), segnalazione mappa vecchia con
+    aggiornamento e precedenza allo scorrimento manuale.
+- **Git in un solo pannello (`Ctrl+Shift+G`)**: lettura locale asincrona (`git --no-optional-locks
+  status --porcelain=v2 --branch -z`), Inizializza/Clona, spunta a tre stati (con conservazione dello
+  staging parziale esterno), differenze riga per riga (modifiche preparate vs da preparare), **Commit
+  locale**, **Pubblica** (mai `--force`, diventa **Riprova pubblicazione** se respinto conservando il
+  commit locale), **Aggiorna** (solo fast-forward; se divergono conserva lo stato e spiega le opzioni)
+  e gestione rami con elenco dei file in conflitto.
+
+---
+
+## Installazione e compilazione
+
+Servono un compilatore C++20, CMake ≥ 3.21, Qt ≥ 6.4 (Core, Gui, Widgets, Concurrent, Pdf),
+QScintilla per Qt 6 e, per le funzionalità di sistema, `git`, `ripgrep` (facoltativo ma consigliato),
+compilatori/interpreti dei linguaggi usati e TeX Live con `latexmk` e `synctex`.
 
 ### 1. Dipendenze
 
-**Ubuntu 24.04 o successive, Debian 12 o successive** — provato su Ubuntu 24.04 (anche in CI):
+**Ubuntu 24.04 o successive / Debian 12 o successive** (verificato su Ubuntu 24.04 e in CI):
 
 ```sh
-sudo apt install cmake g++ qt6-base-dev qt6-pdf-dev libqscintilla2-qt6-dev \
+sudo apt install cmake g++ git ripgrep clangd python3 \
+     qt6-base-dev qt6-pdf-dev libqscintilla2-qt6-dev libgl-dev libxkbcommon-dev \
      texlive-latex-base texlive-latex-recommended texlive-fonts-recommended \
-     texlive-lang-italian latexmk
+     texlive-lang-italian texlive-binaries latexmk
 ```
 
-**Fedora** — nomi dei pacchetti non ancora verificati:
+> Nota su QTermWidget: nei repository ufficiali di Ubuntu 24.04 è presente solo la versione Qt 5
+> (`libqtermwidget5-1-dev`). Per garantire compilazione pulita su Ubuntu 24.04 senza dipendenze esterne,
+> Lesto integra un emulatore terminale nativo basato su POSIX PTY (`openpty`/`setsid`) e parser ANSI/VT100.
+
+**Fedora** (nomi dei pacchetti indicativi):
 
 ```sh
-sudo dnf install cmake gcc-c++ qt6-qtbase-devel qt6-qtpdf-devel qscintilla-qt6-devel \
+sudo dnf install cmake gcc-c++ git ripgrep clang-tools-extra python3 \
+     qt6-qtbase-devel qt6-qtpdf-devel qscintilla-qt6-devel \
      texlive-scheme-basic texlive-collection-latexrecommended \
      texlive-collection-fontsrecommended texlive-babel-italian texlive-hyphen-italian latexmk
 ```
 
-**Arch Linux, Manjaro, EndeavourOS** — non ancora verificato (Qt PDF fa parte di `qt6-webengine`):
+### 2. Compilazione, test e pacchetti Linux
 
 ```sh
-sudo pacman -S --needed base-devel cmake qt6-base qt6-webengine qscintilla-qt6 \
-     texlive-basic texlive-latex texlive-latexrecommended texlive-fontsrecommended \
-     texlive-langitalian texlive-binextra
-```
-
-**openSUSE Tumbleweed** — non ancora verificato:
-
-```sh
-sudo zypper install cmake gcc-c++ qt6-base-devel qt6-pdf-devel qscintilla-qt6-devel \
-     texlive-latex texlive-latexmk texlive-collection-latexrecommended \
-     texlive-collection-fontsrecommended texlive-babel-italian texlive-hyphen-italian
-```
-
-Altre distribuzioni: cerca i pacchetti di sviluppo di Qt 6 (base e PDF), QScintilla per
-Qt 6 e TeX Live con latexmk. In alternativa puoi installare TeX Live dal sito ufficiale.
-Se CMake non trova QScintilla, indica dove si trova con
-`-DQSCINTILLA_INCLUDE_DIR=… -DQSCINTILLA_LIBRARY=…`.
-
-### 2. Compilazione e installazione
-
-```sh
-git clone <indirizzo-del-repository> lesto && cd lesto
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
-(cd build && QT_QPA_PLATFORM=offscreen ctest --output-on-failure)   # facoltativo
-sudo cmake --install build          # in /usr/local: bin/lesto, voce nel menu, esempi
+(cd build && QT_QPA_PLATFORM=offscreen ctest --output-on-failure)
 ```
 
-Per installarlo solo per il tuo utente, senza sudo:
-`cmake --install build --prefix ~/.local`. Assicurati che `~/.local/bin` sia nel `PATH`.
-
-Puoi anche avviarlo senza installarlo: `./build/lesto`.
-
-Per disinstallarlo: `sudo xargs rm < build/install_manifest.txt`.
-
-## Uso
+Installazione o generazione pacchetti (`.tar.gz` / `.deb`):
 
 ```sh
-lesto                                  # apre il documento di prova
-lesto percorso/relazione.tex           # un documento qualsiasi
-lesto --slow-compile 1500              # ogni compilazione dura 1,5 s in più
-lesto --cpu-load 4                     # 4 processi occupano la CPU, come una build
+cmake --install build --prefix ~/.local    # installazione utente (bin, .desktop, icona, metainfo)
+(cd build && cpack -G TGZ)                 # archivio Linux
+(cd build && cpack -G DEB)                 # pacchetto Debian/Ubuntu
 ```
 
-| Tasto | Azione |
+---
+
+## Scorciatoie principali
+
+| Scorciatoia | Azione |
 |---|---|
-| Tab / Shift+Tab | accetta il suggerimento; campo successivo / precedente del modello |
-| Esc | chiude l'elenco o esce dal modello |
-| F5 | compilazione completa con latexmk (riferimenti, bibliografia) |
-| Ctrl+E | esporta il PDF della compilazione completa |
-| Ctrl+S | salva (scrittura atomica) |
-| F6 / Ctrl+\\ | vista singola sorgente↔PDF / ripristina le due metà |
-| Ctrl+rotella, Ctrl+= / Ctrl+- / Ctrl+0 | zoom del PDF / adatta alla larghezza |
+| `Ctrl+N` | Nuova scheda vuota |
+| `Ctrl+P` | Ricerca rapida file per nome o frammenti di percorso |
+| `Ctrl+Shift+F` | Ricerca nel contenuto del progetto (`ripgrep`) |
+| `Ctrl+L` | Selettore unificato linguaggi, nuova prova, bersaglio F5 e configurazione strumenti |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Passa tra schede recenti (MRU) conservando cursore, console e PDF |
+| `Ctrl+B` | Mostra / nasconde la barra laterale (File / Ricerca / Git) |
+| `Ctrl+J` | Mostra / nasconde il pannello inferiore (Terminale / Esecuzione) |
+| `F5` / `Shift+F5` | Esegui programma o compila LaTeX / Ferma processo e figli |
+| `Ctrl+E` | Esporta PDF della compilazione completa |
+| `F6` / `Ctrl+\` | Vista singola sorgente↔PDF / Ripristina le due metà |
+| `Ctrl+clic` (LaTeX / PDF / Codice) | SyncTeX bidirezionale o vai a definizione LSP |
+| `Ctrl+S` / `Ctrl+Shift+S` | Salva (scrittura atomica) / Salva con nome |
 
-Il documento di prova viene copiato in `~/.local/share/Lesto/Lesto/esempio/`, dove puoi modificarlo.
-Il menu **Prova** attiva la compilazione lenta simulata. Il log delle durate è in
-`~/.cache/lesto/timings.jsonl`. Si riassume con `python3 tools/summarize_timings.py`.
+---
 
-## Come funziona
+## Profili linguaggio personalizzati (JSON)
 
-- **Revisioni numerate**: ogni modifica incrementa la revisione. Dopo 120 ms di pausa
-  parte una bozza (pdfLaTeX, una passata). C'è sempre al massimo una compilazione attiva
-  e una bozza in attesa (la più recente): le revisioni intermedie non vengono compilate.
-- **Copia privata** (`~/.cache/lesto/projects/<hash>/`): `src/` riproduce il progetto,
-  copia solo i file cambiati e usa la bozza non salvata. Gli output vanno in `out-draft/` e
-  `out-full/`. Ogni PDF riuscito viene copiato in `pdf/rev-*.pdf` insieme ai suoi dati
-  SyncTeX. Nessun file ausiliario finisce nella cartella del progetto.
-- **Nessuna attesa nel thread grafico**: la copia, la lettura del log e la copia del PDF
-  avvengono in un lavoratore. Il compilatore è un `QProcess` asincrono. L'apertura e il
-  disegno del PDF avvengono in un thread dedicato.
-- **Scarto delle risposte superate**: sia il controllore sia il visualizzatore rifiutano un
-  risultato più vecchio di quello già consegnato o mostrato.
-- **Il PDF valido resta visibile**: un errore non tocca il visualizzatore. Lo stato diventa
-  «Ultima versione valida» e il primo errore compare in basso: cliccandolo si va alla riga.
-  Il focus non viene mai spostato. Se un argomento non viene chiuso, TeX non indica la riga:
-  Lesto la ricava dall'inizio dell'argomento stampato nel log.
-- **Visualizzatore**: mantiene la vecchia pagina finché la nuova non è disegnata. Disegna
-  prima le pagine visibili, poi una per lato. Conserva pagina, posizione e zoom e tiene le
-  immagini entro 96 MiB.
-- **Esportazione e F5**: hanno priorità e interrompono la bozza in corso. Usano latexmk
-  `-norc` con lo stesso motore dell'anteprima (pdfLaTeX, XeLaTeX con `fontspec` o
-  `% !TEX program`, LuaLaTeX). Il `.bbl` prodotto viene riusato dalle bozze successive.
-- **Sicurezza**: `-no-shell-escape` sempre, nessun latexmkrc del progetto. Un progetto mai
-  visto si apre in sola modifica finché non si sceglie «Abilita compilazione».
-- **Pausa adattiva**: se tre compilazioni di fila superano 1 s, la pausa si allunga e
-  compare **Aggiorna al salvataggio**.
+Puoi aggiungere qualsiasi linguaggio creando un file `.json` in `~/.config/Lesto/languages/` (o dalla
+voce **Profilo JSON…** nella tendina `Ctrl+L`):
 
-## Test
-
-```sh
-cd build && ctest --output-on-failure        # unitari + scenario (offscreen)
-LESTO_REPORT_DIR=report ./phase0_scenario     # resoconto Markdown + schermate
+```json
+{
+  "id": "ruby",
+  "label": "Ruby",
+  "extensions": [".rb"],
+  "highlight": "ruby",
+  "keywords": ["def", "end", "class", "if", "else"],
+  "run": [{"program": "ruby", "args": ["{file}"], "cwd": "{fileDir}"}],
+  "languageServer": {"program": "ruby-lsp", "args": []}
+}
 ```
 
-Lo scenario usa la finestra vera, pdfLaTeX vero e tasti simulati. Verifica i completamenti
-della tabella della sezione 6 e la digitazione durante una build lenta (3 s simulati).
-Poi toglie una graffa, la reinserisce, consegna una risposta vecchia, esporta durante una
-bozza e ripete le misure.
+Le variabili `{file}`, `{fileDir}`, `{fileBase}`, `{projectDir}`, `{outBinary}`, `{outDir}` vengono
+sostituite nei singoli argomenti senza interpolazione di shell.
 
-## Risultati (container Linux, 4 CPU, piattaforma offscreen)
+---
 
-| Misura | Mediana | p95 | Obiettivo p95 |
-|---|---:|---:|---:|
-| Tasto → disegno dell'editor, a riposo | 0,7 ms | 1,6 ms | ≤ 33 ms |
-| … con anteprima continua e build lenta | 1,5 ms | 2,4 ms | ≤ 33 ms |
-| … con in più 4 processi che saturano la CPU | 2,1 ms | 2,6 ms | ≤ 33 ms |
-| Ultimo carattere → elenco suggerimenti | 0,6 ms | 0,8 ms | ≤ 50 ms |
-| Ultimo tasto → pagina corretta visibile (2 pagine) | 297 ms | 306 ms | ≤ 400 ms |
-| … di cui pdfLaTeX | 162 ms | 167 ms | — |
+## Valutazione di TeXpresso
 
-46 caratteri digitati durante una compilazione hanno prodotto 2 compilazioni in tutto.
+Come previsto dalla specifica (§6, *Esperimento successivo*), TeXpresso è stato valutato: utilizza una
+variante integrata di XeTeX (Tectonic) e un proprio visualizzatore SDL/MuPDF. Nella versione 0.1 non è
+stato adottato come motore predefinito perché non è pacchettizzato su Ubuntu 24.04, può divergere da
+TeX Live su pacchetti pdfLaTeX/LuaLaTeX e aumenta l'occupazione di RAM. Il flusso standard basato su
+TeX Live (`pdflatex`/`xelatex`/`lualatex` + `latexmk` + `QtPdf` + `SyncTeX`) rimane sempre disponibile
+e garantisce piena fedeltà tipografica.
 
-## Limiti noti
+---
 
-- Le latenze arrivano fino alla fine del disegno nel backing store, non alla presentazione
-  del fotogramma: la piattaforma offscreen non ha compositore né vsync. Sul portatile di
-  riferimento vanno rimisurate con la presentazione del fotogramma o una ripresa ad alta velocità.
-- Il container non è l'i5 con Iris Xe: le cifre non predicono quella macchina. Il documento
-  di prova è breve. TikZ, figure grandi e bibliografie lunghe richiedono prove dedicate.
-- L'anteprima è a passata singola: riferimenti nuovi restano `??` fino a F5 (Lesto lo segnala).
-- Il documento principale è il file aperto: la scelta tra più documenti che includono lo
-  stesso capitolo, SyncTeX nell'interfaccia, TexLab, schede, file e Git sono delle fasi
-  successive. Non c'è ancora la barra laterale, quindi la regola dei 440 px non si applica.
-- Il visualizzatore usa `QPdfDocument::render` in un thread proprio invece di
-  `QPdfPageRenderer`, così anche l'apertura del PDF avviene fuori dal thread grafico.
-- La copia temporanea non isola il compilatore dal sistema: serve un sandbox per i
-  progetti non attendibili.
+## Test e benchmark (Fase 5)
+
+```sh
+(cd build && QT_QPA_PLATFORM=offscreen ctest --output-on-failure)   # unit_tests + fasi 0..4
+(cd build && QT_QPA_PLATFORM=offscreen ./bench_suite)               # suite benchmark ripetibili
+```
+
+### Risultati misurati (build Release, piattaforma `offscreen`)
+
+- **Macchina**: Intel Core i5-1340P (16 thread logici), Ubuntu 24.04.5 LTS, Qt 6.4.2, piattaforma `offscreen`.
+- **Nota metodologica**: le misure su `offscreen` rilevano il completamento del disegno nel backing store Qt
+  e **non** equivalgono a una misura con presentazione fisica del fotogramma a 60 Hz sul portatile di riferimento.
+
+| Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |
+|---|---:|---:|---:|---:|---:|---|
+| Digitazione durante build | 100 | 2,8 ms | 3,1 ms | 6,3 ms | ≤ 33 ms | OK |
+| Suggerimenti locali LaTeX | 200 | 0,9 ms | 1,6 ms | 2,8 ms | ≤ 50 ms | OK |
+| Cambio linguaggio (500 righe) | 100 | 22,0 ms | 43,3 ms | 45,3 ms | ≤ 50 ms | OK |
+| Riapertura del terminale | 100 | 4,9 ms | 6,6 ms | 9,2 ms | ≤ 50 ms | OK |
+| Apertura file 100 KB | 100 | 38,7 ms | 41,1 ms | 53,2 ms | ≤ 100 ms | OK |
+| Stato Git locale (5.000 file, 10 mod.) | 20 | 41,9 ms | 51,9 ms | 58,2 ms | ≤ 300 ms | OK |
+| Avvio a caldo (finestra + primo carattere) | 20 | 102,8 ms | 106,7 ms | 143,3 ms | ≤ 500 ms | OK |
+| Anteprima LaTeX breve (2 pagine) | 20 | 544,9 ms | 552,4 ms | 558,8 ms | ≤ 400 ms | **MANCATA** |
+
+- **Dettaglio anteprima LaTeX breve**: pausa `125,0 / 126,6 ms`, compilatore `pdflatex` di sistema `391,4 / 397,3 ms`,
+  overhead complessivo di Lesto (copia privata + log + apertura e rendering PDF) `~28,5 ms`. La soglia dei 400 ms
+  risulta mancata in questo ambiente principalmente per il tempo del binario `pdflatex` stesso (~397 ms al p95).
+- **Memoria PSS** (`/proc/<pid>/smaps_rollup`):
+  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **39,9 MiB PSS** (obiettivo ≤ 180 MiB — OK).
+  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **160,8 MiB PSS**.
+
+---
 
 ## Licenza
 
-GPL-3.0 (vedi `LICENSE`). QScintilla è distribuito con licenza GPLv3 o commerciale:
-un binario che lo usa va distribuito con una licenza compatibile con la GPLv3.
+GPL-3.0 (vedi `LICENSE`). QScintilla è distribuito con licenza GPLv3 o commerciale.
