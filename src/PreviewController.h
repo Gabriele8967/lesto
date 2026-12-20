@@ -1,0 +1,148 @@
+#pragma once
+
+#include "LogParser.h"
+
+#include <QHash>
+#include <QObject>
+#include <QPointer>
+#include <QProcess>
+#include <QThreadPool>
+#include <QTimer>
+
+#include <deque>
+#include <functional>
+#include <memory>
+#include <optional>
+
+class ProjectMirror;
+
+// Esito di una compilazione, sempre legato alla revisione del testo che l'ha prodotta.
+struct CompileResult {
+    enum Kind { Draft, Full };
+    Kind kind = Draft;
+    quint64 rev = 0;
+    bool ok = false;
+    QString pdfPath;     // copia del PDF dedicata a questa revisione
+    QString synctexPath; // dati SyncTeX della stessa revisione, se presenti
+    QString log;
+    LogSummary summary;
+    QString engine;
+    QString command;     // comando effettivo, per i dettagli
+    QString failure;     // errore di avvio o interruzione, se c'è
+    // Tempi (orologio monotono, ms)
+    double editedAt = 0;    // ultimo tasto della revisione
+    double requestedAt = 0; // fine della pausa o richiesta esplicita
+    double startedAt = 0;   // inizio del lavoro (dopo l'attesa in coda)
+    double syncMs = 0;
+    double simulatedMs = 0;
+    double compileMs = 0;
+    double postMs = 0;
+    double finishedAt = 0;
+};
+
+// Gestisce la compilazione dell'anteprima e quella completa:
+// pausa dopo l'ultimo tasto, revisioni numerate, una compilazione attiva e al
+// massimo una bozza in attesa (la più recente), priorità all'esportazione,
+// lavoro su una copia privata, nessuna attesa sincrona nel thread grafico.
+class PreviewController : public QObject {
+    Q_OBJECT
+public:
+    enum class Mode { Live, OnSave };
+    enum class State { Idle, Waiting, Compiling };
+
+    explicit PreviewController(QObject *parent = nullptr);
+    ~PreviewController() override;
+
+    // Cartella del progetto e documento principale (relativo alla cartella).
+    void setProject(const QString &projectDir, const QString &mainRelPath);
+    QString projectDir() const { return m_projectDir; }
+    QString mainRelPath() const { return m_mainRel; }
+    QString cacheDir() const { return m_cacheDir; }
+
+    // Funzione che restituisce il testo corrente del documento (chiamata nel thread grafico).
+    void setSourceProvider(std::function<QByteArray()> provider) { m_source = std::move(provider); }
+
+    // Da chiamare a ogni modifica del testo con la nuova revisione.
+    void notifyEdit(quint64 rev);
+    void notifySaved();
+    // F5: compilazione completa con latexmk, con priorità sulle bozze.
+    void requestFull();
+    // Compilazione immediata della bozza (senza pausa).
+    void requestDraftNow();
+
+    void setMode(Mode m);
+    Mode mode() const { return m_mode; }
+    void setBaseDebounceMs(int ms);
+    int debounceMs() const { return m_debounceMs; }
+    void setSimulatedDelayMs(int ms) { m_simulatedDelayMs = ms; }
+    int simulatedDelayMs() const { return m_simulatedDelayMs; }
+    void setEngineOverride(const QString &engine) { m_engineOverride = engine; }
+
+    State state() const;
+    quint64 latestRev() const { return m_latestRev; }
+    quint64 newestDeliveredRev() const { return m_newestDelivered; }
+    std::optional<quint64> activeRev() const;
+    std::optional<quint64> pendingDraftRev() const;
+    int startedJobs() const { return m_startedJobs; }
+    int discardedResults() const { return m_discarded; }
+
+    // Consegna un esito. Le risposte superate (revisione più vecchia di quella già
+    // consegnata) vengono scartate e registrate. Pubblico per i test.
+    bool deliver(const CompileResult &r);
+
+    // Disabilita la compilazione (progetto non attendibile).
+    void setEnabled(bool on);
+    bool isEnabled() const { return m_enabled; }
+
+signals:
+    void stateChanged();
+    void resultReady(const CompileResult &result);
+    void slowCompilesDetected(bool slow);
+
+private:
+    struct Job {
+        CompileResult::Kind kind = CompileResult::Draft;
+        quint64 rev = 0;
+        QByteArray text;
+        double editedAt = 0;
+        double requestedAt = 0;
+    };
+    struct Active;
+
+    void onDebounce();
+    void enqueue(Job job);
+    void startNext();
+    void launchProcess();
+    void onProcessFinished(int exitCode, QProcess::ExitStatus status, bool timedOut);
+    void finishActive(CompileResult r);
+    void abortActive();
+    void recordDuration(double ms);
+    QString engine(const QByteArray &text) const;
+
+    QString m_projectDir, m_mainRel, m_cacheDir;
+    std::function<QByteArray()> m_source;
+    std::shared_ptr<ProjectMirror> m_mirror;
+    QThreadPool m_pool; // un solo lavoratore: sincronizzazione e post-elaborazione in ordine
+
+    QTimer m_debounce;
+    Mode m_mode = Mode::Live;
+    int m_baseDebounceMs = 120;
+    int m_debounceMs = 120;
+    int m_simulatedDelayMs = 0;
+    QString m_engineOverride;
+    bool m_enabled = true;
+
+    quint64 m_latestRev = 0;
+    double m_lastEditAt = 0;
+    quint64 m_lastQueuedRev = 0;
+    quint64 m_newestDelivered = 0;
+
+    std::unique_ptr<Active> m_active;
+    std::optional<Job> m_pendingDraft;
+    std::optional<Job> m_pendingFull;
+    std::deque<double> m_recentDurations;
+    bool m_slow = false;
+    int m_startedJobs = 0;
+    int m_discarded = 0;
+    quint64 m_jobSerial = 0;
+};

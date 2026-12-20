@@ -1,0 +1,75 @@
+\documentclass[11pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[italian]{babel}
+\usepackage{amsmath,amssymb,amsthm}
+
+\newtheorem{teorema}{Teorema}
+\newtheorem{lemma}[teorema]{Lemma}
+
+\title{Automi finiti deterministici}
+\author{Esercitazione}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Definizioni}
+
+Un automa finito deterministico (DFA) è una quintupla
+\[
+  A = (Q, \Sigma, \delta, q_0, F)
+\]
+dove $Q$ è un insieme finito di stati~\cite{hopcroft2006}, $\Sigma$ è l'alfabeto,
+$\delta\colon Q \times \Sigma \to Q$ è la funzione di transizione,
+$q_0 \in Q$ è lo stato iniziale e $F \subseteq Q$ è l'insieme degli stati finali.
+
+La funzione di transizione estesa $\hat{\delta}\colon Q \times \Sigma^* \to Q$ è definita per induzione:
+\begin{align}
+  \hat{\delta}(q, \varepsilon) &= q, \label{eq:base}\\
+  \hat{\delta}(q, wa) &= \delta\bigl(\hat{\delta}(q, w), a\bigr). \label{eq:passo}
+\end{align}
+
+\section{Un esempio}
+
+L'automa con $Q = \{q_0, q_1\}$, $\Sigma = \{0, 1\}$, $F = \{q_0\}$ e
+\[
+  \delta(q, a) =
+  \begin{cases}
+    q        & \text{se } a = 0,\\
+    \bar{q}  & \text{se } a = 1
+  \end{cases}
+\]
+accetta le parole con un numero pari di simboli $1$. La frazione di parole
+accettate di lunghezza $n \geq 1$ è esattamente $\frac{1}{2}$.
+
+\section{Dimostrazione}
+
+\begin{lemma}\label{lem:parita}
+Per ogni parola $w \in \Sigma^*$ si ha $\hat{\delta}(q_0, w) = q_0$ se e solo se
+$|w|_1$ è pari.
+\end{lemma}
+
+\begin{proof}
+Per induzione sulla lunghezza di $w$. Il caso base segue da~\eqref{eq:base}.
+Per il passo induttivo si usa~\eqref{eq:passo}: aggiungere uno $0$ non cambia lo stato,
+aggiungere un $1$ lo inverte, e quindi cambia la parità di $|w|_1$.
+\end{proof}
+
+\begin{teorema}
+Il linguaggio riconosciuto da $A$ è $L(A) = \{\, w \in \Sigma^* : |w|_1 \equiv 0 \pmod 2 \,\}$.
+\end{teorema}
+
+\begin{proof}
+Immediata dal Lemma~\ref{lem:parita}, poiché $F = \{q_0\}$.
+\end{proof}
+
+Il numero di parole accettate di lunghezza $n$ è
+\[
+  \sum_{k=0}^{\lfloor n/2 \rfloor} \binom{n}{2k} = 2^{n-1}.
+\]
+
+\bibliographystyle{plain}
+\bibliography{riferimenti}
+
+\end{document}

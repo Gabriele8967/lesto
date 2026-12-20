@@ -1,0 +1,4 @@
+/build*/
+/phase0-report/
+CMakeLists.txt.user
+*.swp

@@ -1,0 +1,69 @@
+cmake_minimum_required(VERSION 3.21)
+project(Lesto VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+
+include(GNUInstallDirs)
+option(LESTO_BUILD_TESTS "Compila i test (richiede Qt6 Test)" ON)
+
+find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Concurrent Pdf)
+if(LESTO_BUILD_TESTS)
+  find_package(Qt6 6.4 REQUIRED COMPONENTS Test)
+endif()
+
+# QScintilla non fornisce un file di configurazione CMake: lo cerchiamo a mano.
+find_path(QSCINTILLA_INCLUDE_DIR Qsci/qsciscintilla.h
+  HINTS ${Qt6Core_INCLUDE_DIRS} /usr/include/x86_64-linux-gnu/qt6 /usr/include/qt6)
+find_library(QSCINTILLA_LIBRARY NAMES qscintilla2_qt6 qscintilla2-qt6)
+if(NOT QSCINTILLA_INCLUDE_DIR OR NOT QSCINTILLA_LIBRARY)
+  message(FATAL_ERROR "QScintilla per Qt 6 non trovato (pacchetto libqscintilla2-qt6-dev)")
+endif()
+
+add_library(lesto_core STATIC
+  src/CompletionIndex.cpp
+  src/LatexContext.cpp
+  src/LatexEditor.cpp
+  src/LogParser.cpp
+  src/MainWindow.cpp
+  src/PdfView.cpp
+  src/PreviewController.cpp
+  src/ProjectMirror.cpp
+  src/TimingLog.cpp
+)
+target_include_directories(lesto_core PUBLIC src ${QSCINTILLA_INCLUDE_DIR})
+target_link_libraries(lesto_core PUBLIC
+  Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Pdf ${QSCINTILLA_LIBRARY})
+target_compile_options(lesto_core PRIVATE -Wall -Wextra)
+
+add_executable(lesto src/main.cpp)
+target_link_libraries(lesto PRIVATE lesto_core)
+
+target_compile_definitions(lesto_core PUBLIC
+  LESTO_SOURCE_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/samples"
+  LESTO_INSTALLED_SAMPLES_DIR="${CMAKE_INSTALL_FULL_DATADIR}/lesto/samples")
+
+install(TARGETS lesto RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES samples/dimostrazione.tex samples/riferimenti.bib
+  DESTINATION ${CMAKE_INSTALL_DATADIR}/lesto/samples)
+install(FILES packaging/lesto.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+
+if(NOT LESTO_BUILD_TESTS)
+  return()
+endif()
+
+enable_testing()
+
+add_executable(unit_tests tests/unit_tests.cpp)
+target_link_libraries(unit_tests PRIVATE lesto_core Qt6::Test)
+add_test(NAME unit_tests COMMAND unit_tests)
+
+add_executable(phase0_scenario tests/phase0_scenario.cpp)
+target_link_libraries(phase0_scenario PRIVATE lesto_core Qt6::Test)
+add_test(NAME phase0_scenario COMMAND phase0_scenario)
+set_tests_properties(unit_tests phase0_scenario PROPERTIES
+  ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lesto
+GenericName=Editor LaTeX
+Comment=Editor LaTeX con anteprima PDF affiancata
+Exec=lesto %f
+Icon=accessories-text-editor
+Terminal=false
+Categories=Office;Publishing;TextEditor;Qt;
+MimeType=text/x-tex;
+Keywords=LaTeX;TeX;PDF;editor;

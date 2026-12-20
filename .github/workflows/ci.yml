@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dipendenze
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ qt6-base-dev qt6-pdf-dev \
+            libqscintilla2-qt6-dev libgl-dev libxkbcommon-dev texlive-latex-base \
+            texlive-latex-recommended texlive-fonts-recommended texlive-lang-italian latexmk
+      - name: Compilazione
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+      - name: Test
+        working-directory: build
+        env:
+          QT_QPA_PLATFORM: offscreen
+          LESTO_REPORT_DIR: ${{ github.workspace }}/phase0-report
+        run: ctest --output-on-failure
+      - name: Resoconto
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resoconto-fase0
+          path: phase0-report
