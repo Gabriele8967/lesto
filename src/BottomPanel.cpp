@@ -1,4 +1,5 @@
 #include "BottomPanel.h"
+#include "Icons.h"
 
 #include "TerminalWidget.h"
 #include "ThemeManager.h"
@@ -59,7 +60,7 @@ BottomPanel::BottomPanel(QWidget *parent) : QWidget(parent)
     hl->addWidget(m_clearBtn);
 
     m_closeBtn = new QToolButton;
-    m_closeBtn->setText(QStringLiteral("×"));
+    Icons::bind(m_closeBtn, Icons::Id::Close);
     m_closeBtn->setToolTip(tr("Nascondi pannello inferiore (Ctrl+J)"));
     connect(m_closeBtn, &QToolButton::clicked, this, &BottomPanel::closeRequested);
     hl->addWidget(m_closeBtn);

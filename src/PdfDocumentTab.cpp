@@ -1,4 +1,5 @@
 #include "PdfDocumentTab.h"
+#include "Icons.h"
 
 #include "PdfView.h"
 #include "ThemeManager.h"
@@ -139,6 +140,7 @@ PdfDocumentTab::PdfDocumentTab(const QString &filePath, QWidget *parent)
     m_searchInput = new QLineEdit;
     m_searchInput->setPlaceholderText(tr("Cerca testo nel PDF…"));
     m_searchInput->setClearButtonEnabled(true);
+    Icons::bindClearButton(m_searchInput);
     m_searchInput->installEventFilter(this);
     connect(m_searchInput, &QLineEdit::textChanged, this, [this] { m_searchDebounce.start(); });
     sb->addWidget(m_searchInput, 1);
@@ -149,19 +151,19 @@ PdfDocumentTab::PdfDocumentTab(const QString &filePath, QWidget *parent)
     sb->addWidget(m_searchCountLabel);
 
     m_searchPrevBtn = new QToolButton;
-    m_searchPrevBtn->setText(QStringLiteral("↑"));
+    Icons::bind(m_searchPrevBtn, Icons::Id::ArrowUp);
     m_searchPrevBtn->setToolTip(tr("Precedente (Shift+F3)"));
     connect(m_searchPrevBtn, &QToolButton::clicked, this, &PdfDocumentTab::findPrevious);
     sb->addWidget(m_searchPrevBtn);
 
     m_searchNextBtn = new QToolButton;
-    m_searchNextBtn->setText(QStringLiteral("↓"));
+    Icons::bind(m_searchNextBtn, Icons::Id::ArrowDown);
     m_searchNextBtn->setToolTip(tr("Successivo (F3)"));
     connect(m_searchNextBtn, &QToolButton::clicked, this, &PdfDocumentTab::findNext);
     sb->addWidget(m_searchNextBtn);
 
     m_searchCloseBtn = new QToolButton;
-    m_searchCloseBtn->setText(QStringLiteral("×"));
+    Icons::bind(m_searchCloseBtn, Icons::Id::Close);
     m_searchCloseBtn->setToolTip(tr("Chiudi ricerca (Esc)"));
     connect(m_searchCloseBtn, &QToolButton::clicked, this, &PdfDocumentTab::closeSearchBar);
     sb->addWidget(m_searchCloseBtn);

@@ -1,4 +1,5 @@
 #include "WorkspaceSidebar.h"
+#include "Icons.h"
 
 #include <QHBoxLayout>
 #include <QVBoxLayout>
@@ -30,7 +31,7 @@ WorkspaceSidebar::WorkspaceSidebar(QWidget *parent)
     m_gitBtn->setCheckable(true);
 
     auto *sbCloseBtn = new QToolButton;
-    sbCloseBtn->setText(QStringLiteral("×"));
+    Icons::bind(sbCloseBtn, Icons::Id::Close);
     sbCloseBtn->setToolTip(tr("Chiudi barra laterale (Ctrl+B)"));
 
     swl->addWidget(m_filesBtn);

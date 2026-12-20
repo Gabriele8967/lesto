@@ -1,4 +1,5 @@
 #include "NotificationBanners.h"
+#include "Icons.h"
 
 #include "LanguageProfile.h"
 #include "ThemeManager.h"
@@ -61,7 +62,8 @@ NotificationBanners::NotificationBanners(QWidget *parent)
     cfgToolBtn->setText(tr("Configura"));
     connect(cfgToolBtn, &QToolButton::clicked, this, &NotificationBanners::configureToolRequested);
     auto *dismissWarn = new QToolButton;
-    dismissWarn->setText(QStringLiteral("×"));
+    Icons::bind(dismissWarn, Icons::Id::Close);
+    dismissWarn->setToolTip(tr("Nascondi avviso"));
     connect(dismissWarn, &QToolButton::clicked, m_toolWarningBar, &QWidget::hide);
     twl->addWidget(cfgToolBtn);
     twl->addWidget(dismissWarn);

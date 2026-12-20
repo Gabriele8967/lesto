@@ -337,6 +337,26 @@ void ThemeManager::applyToApplication()
         QToolButton:hover {
             background-color: %5;
         }
+        QToolButton:pressed {
+            background-color: %4;
+        }
+        QToolButton:focus {
+            border-color: %8;
+        }
+        QToolButton:disabled {
+            color: %10;
+        }
+        QToolButton::menu-indicator {
+            image: none;
+            width: 0px;
+        }
+        QToolButton[dropdown="true"] {
+            padding-right: 22px;
+            background-image: url(:/icons/%13/chevron-down.svg);
+            background-repeat: no-repeat;
+            background-position: right center;
+            background-origin: border;
+        }
         QToolButton:checked {
             background-color: %6;
             color: %7;
@@ -352,6 +372,13 @@ void ThemeManager::applyToApplication()
         QToolButton[primary="true"]:hover {
             background-color: %11;
         }
+        QToolButton[primary="true"]:focus {
+            border: 1px solid %9;
+        }
+        QToolButton[primary="true"]:disabled {
+            background-color: %3;
+            color: %10;
+        }
         QPushButton {
             background-color: %3;
             color: %2;
@@ -362,6 +389,16 @@ void ThemeManager::applyToApplication()
         QPushButton:hover {
             background-color: %5;
         }
+        QPushButton:pressed {
+            background-color: %4;
+        }
+        QPushButton:focus {
+            border-color: %8;
+        }
+        QPushButton:disabled {
+            background-color: %1;
+            color: %10;
+        }
         QPushButton[primary="true"] {
             background-color: %8;
             color: %9;
@@ -370,6 +407,10 @@ void ThemeManager::applyToApplication()
         }
         QPushButton[primary="true"]:hover {
             background-color: %11;
+        }
+        QPushButton[primary="true"]:disabled {
+            background-color: %3;
+            color: %10;
         }
         QTabWidget::pane {
             border: none;
@@ -393,6 +434,16 @@ void ThemeManager::applyToApplication()
             color: %2;
             border-bottom: 2px solid %8;
         }
+        QTabBar::close-button {
+            image: url(:/icons/%13/close.svg);
+            subcontrol-position: right;
+            border-radius: 3px;
+            margin: 2px;
+        }
+        QTabBar::close-button:hover {
+            image: url(:/icons/%13/close-hover.svg);
+            background-color: %5;
+        }
         QTabBar::tab:hover:!selected {
             background-color: %5;
             color: %2;
@@ -404,6 +455,13 @@ void ThemeManager::applyToApplication()
             border-radius: 3px;
             selection-background-color: %6;
             selection-color: %7;
+        }
+        QLineEdit {
+            padding: 3px 6px;
+        }
+        QLineEdit:disabled, QComboBox:disabled {
+            color: %10;
+            background-color: %1;
         }
         QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {
             border-color: %8;
@@ -424,6 +482,14 @@ void ThemeManager::applyToApplication()
             background-color: %6;
             color: %7;
         }
+        QTreeView::branch:has-children:!has-siblings:closed,
+        QTreeView::branch:closed:has-children:has-siblings {
+            image: url(:/icons/%13/chevron-right.svg);
+        }
+        QTreeView::branch:open:has-children:!has-siblings,
+        QTreeView::branch:open:has-children:has-siblings {
+            image: url(:/icons/%13/chevron-down.svg);
+        }
         QCheckBox {
             spacing: 6px;
         }
@@ -438,6 +504,7 @@ void ThemeManager::applyToApplication()
             border-color: %8;
         }
         QCheckBox::indicator:checked, QListWidget::indicator:checked {
+            image: url(:/icons/%13/check.svg);
             background-color: %8;
             border-color: %8;
         }
@@ -508,7 +575,8 @@ void ThemeManager::applyToApplication()
                             .arg(p.accentFg.name())    // %9
                             .arg(p.fgMuted.name())     // %10
                             .arg(p.accentHover.name()) // %11
-                            .arg(p.bg.name());         // %12
+                            .arg(p.bg.name())          // %12
+                            .arg(p.isDark ? QStringLiteral("dark") : QStringLiteral("light")); // %13
 
     app->setStyleSheet(qss);
 }

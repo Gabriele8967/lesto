@@ -1,0 +1,141 @@
+#include "Icons.h"
+
+#include "ThemeManager.h"
+
+#include <QAbstractButton>
+#include <QAction>
+#include <QLineEdit>
+#include <QHash>
+#include <QPainter>
+#include <QPixmap>
+#include <QPointer>
+#include <QSvgRenderer>
+
+namespace Icons {
+namespace {
+
+const char *pathFor(Id id)
+{
+    switch (id) {
+    case Id::Close: return "M4.5 4.5l7 7M11.5 4.5l-7 7";
+    case Id::ChevronDown: return "M4.5 6.5l3.5 3.5 3.5-3.5";
+    case Id::ChevronRight: return "M6.5 4.5l3.5 3.5-3.5 3.5";
+    case Id::ChevronUp: return "M4.5 9.5l3.5-3.5 3.5 3.5";
+    case Id::ArrowUp: return "M8 12.5v-9M4.5 7l3.5-3.5 3.5 3.5";
+    case Id::ArrowDown: return "M8 3.5v9M4.5 9l3.5 3.5 3.5-3.5";
+    case Id::Refresh: return "M12.8 6.5a5 5 0 1 0 .2 2.5M13 3v3.5h-3.5";
+    case Id::Plus: return "M8 3.5v9M3.5 8h9";
+    case Id::Folder:
+        return "M2.5 4.5c0-.6.4-1 1-1h3l1.5 1.5h4.5c.6 0 1 .4 1 1v6c0 .6-.4 1-1 1h-9c-.6 0-1-.4-1-1z";
+    case Id::File: return "M4.5 2.5h4.5l2.5 2.5v8.5h-7zM9 2.5V5h2.5";
+    case Id::Branch: return "M5 3v10M11 6.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM11 6.5c0 2.5-6 2-6 4.5";
+    case Id::Check: return "M3.5 8.5l3 3 6-7";
+    }
+    return "";
+}
+
+QColor colorFor(Tone tone)
+{
+    const ThemePalette &p = ThemeManager::instance().palette();
+    switch (tone) {
+    case Tone::Normal: return p.fg;
+    case Tone::Accent: return p.accentText;
+    case Tone::Muted: break;
+    }
+    return p.fgMuted;
+}
+
+QPixmap render(Id id, const QColor &color, int px, qreal dpr)
+{
+    const QByteArray svg = QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" fill=\"none\" "
+                                             "stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"") +
+                           color.name().toLatin1() + QByteArrayLiteral("\"><path d=\"") + pathFor(id) +
+                           QByteArrayLiteral("\"/></svg>");
+    QPixmap pm(int(px * dpr), int(px * dpr));
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+    QSvgRenderer r(svg);
+    QPainter painter(&pm);
+    painter.setRenderHint(QPainter::Antialiasing);
+    r.render(&painter, QRectF(0, 0, px, px));
+    return pm;
+}
+
+struct Binding {
+    QPointer<QAbstractButton> button;
+    Id id;
+    Tone tone;
+};
+
+QList<Binding> &bindings()
+{
+    static QList<Binding> list;
+    return list;
+}
+
+void ensureThemeHook()
+{
+    static bool hooked = false;
+    if (hooked)
+        return;
+    hooked = true;
+    QObject::connect(&ThemeManager::instance(), &ThemeManager::themeChanged, [] {
+        QList<Binding> &list = bindings();
+        for (int i = list.size() - 1; i >= 0; --i) {
+            if (!list[i].button)
+                list.removeAt(i);
+            else
+                list[i].button->setIcon(icon(list[i].id, list[i].tone));
+        }
+    });
+}
+
+} // namespace
+
+QIcon icon(Id id, Tone tone)
+{
+    const QColor color = colorFor(tone);
+    static QHash<QString, QIcon> cache;
+    const QString key = QString::number(int(id)) + QLatin1Char('/') + color.name();
+    auto it = cache.constFind(key);
+    if (it != cache.constEnd())
+        return *it;
+    QIcon ic;
+    ic.addPixmap(render(id, color, 16, 1.0));
+    ic.addPixmap(render(id, color, 16, 2.0));
+    cache.insert(key, ic);
+    return ic;
+}
+
+void bind(QAbstractButton *button, Id id, Tone tone)
+{
+    if (!button)
+        return;
+    ensureThemeHook();
+    button->setIcon(icon(id, tone));
+    button->setIconSize(QSize(16, 16));
+    for (Binding &b : bindings()) {
+        if (b.button == button) {
+            b.id = id;
+            b.tone = tone;
+            return;
+        }
+    }
+    bindings().append({button, id, tone});
+}
+
+void bindClearButton(QLineEdit *edit)
+{
+    if (!edit)
+        return;
+    auto apply = [edit] {
+        // L'azione di svuotamento è creata da Qt; le si dà l'icona neutra di Lesto al posto di quella di sistema.
+        for (QAction *a : edit->findChildren<QAction *>())
+            if (a->objectName() == QLatin1String("_q_qlineeditclearaction"))
+                a->setIcon(icon(Id::Close));
+    };
+    apply();
+    QObject::connect(&ThemeManager::instance(), &ThemeManager::themeChanged, edit, apply);
+}
+
+} // namespace Icons

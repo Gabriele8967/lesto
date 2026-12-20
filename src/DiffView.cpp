@@ -1,4 +1,5 @@
 #include "DiffView.h"
+#include "Icons.h"
 
 #include "ThemeManager.h"
 
@@ -206,7 +207,8 @@ GitDiffPane::GitDiffPane(QWidget *parent)
     m_title->setStyleSheet(QStringLiteral("font-weight: 600;"));
     hl->addWidget(m_title, 1);
     auto *closeBtn = new QToolButton;
-    closeBtn->setText(QStringLiteral("×"));
+    Icons::bind(closeBtn, Icons::Id::Close);
+    closeBtn->setToolTip(tr("Chiudi differenze"));
     connect(closeBtn, &QToolButton::clicked, this, &QWidget::hide);
     hl->addWidget(closeBtn);
     layout->addWidget(m_header);

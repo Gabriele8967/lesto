@@ -1,5 +1,7 @@
 #include "LatexEditor.h"
 
+#include <QLabel>
+
 #include "AutoIndent.h"
 #include "Clock.h"
 #include "CodeLexer.h"
@@ -116,6 +118,8 @@ LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
     setIndentationsUseTabs(false);
     setAutoCompletionSource(QsciScintilla::AcsNone);
     setEolMode(QsciScintilla::EolUnix);
+    // La barra orizzontale compare solo quando una riga supera davvero la finestra.
+    setScrollWidth(1);
     setScrollWidthTracking(true);
     // Ottimizzazione layout e styling differito per file grandi (10.000 righe, righe 100 KB, Alt+Z rapido).
     sci(SCI_SETLAYOUTCACHE, SC_CACHE_PAGE);
@@ -199,7 +203,11 @@ LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &LatexEditor::applyTheme);
     connect(this, &QsciScintillaBase::SCN_MODIFIED, this, &LatexEditor::onModified);
     connect(this, &QsciScintillaBase::SCN_UPDATEUI, this, &LatexEditor::onUpdateUi);
-    connect(this, &QsciScintilla::textChanged, this, [this] { emit revisionChanged(++m_rev); });
+    connect(this, &QsciScintilla::textChanged, this, [this] {
+        emit revisionChanged(++m_rev);
+        if (m_emptyHint)
+            updateEmptyHint();
+    });
 
     // Dwell per diagnostica / hover LSP
     sci(SCI_SETMOUSEDWELLTIME, 450);
@@ -358,6 +366,30 @@ void LatexEditor::toggleComment()
     endUndoAction();
 }
 
+void LatexEditor::setEmptyHint(const QString &hint)
+{
+    if (!m_emptyHint) {
+        m_emptyHint = new QLabel(viewport());
+        m_emptyHint->setAttribute(Qt::WA_TransparentForMouseEvents);
+        m_emptyHint->setAlignment(Qt::AlignCenter);
+        m_emptyHint->setTextFormat(Qt::RichText);
+    }
+    m_emptyHint->setText(hint);
+    m_emptyHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;")
+                                   .arg(ThemeManager::instance().palette().fgMuted.name()));
+    updateEmptyHint();
+}
+
+void LatexEditor::updateEmptyHint()
+{
+    const bool show = !m_emptyHint->text().isEmpty() && length() == 0;
+    if (show) {
+        m_emptyHint->setGeometry(viewport()->rect());
+        m_emptyHint->raise();
+    }
+    m_emptyHint->setVisible(show);
+}
+
 void LatexEditor::applyTheme()
 {
     const ThemePalette &p = ThemeManager::instance().palette();
@@ -367,6 +399,8 @@ void LatexEditor::applyTheme()
     setFont(m_monoFont);
     setPaper(p.bg);
     setColor(p.fg);
+    if (m_emptyHint)
+        m_emptyHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(p.fgMuted.name()));
     setMarginsBackgroundColor(p.marginBg);
     setMarginsForegroundColor(p.marginFg);
     setMarginsFont(m_monoFont);
@@ -925,6 +959,8 @@ void LatexEditor::onUpdateUi(int updated)
 void LatexEditor::resizeEvent(QResizeEvent *e)
 {
     QsciScintilla::resizeEvent(e);
+    if (m_emptyHint && m_emptyHint->isVisible())
+        m_emptyHint->setGeometry(viewport()->rect());
     if (m_hasFindHighlights)
         emit viewportChanged();
 }

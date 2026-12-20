@@ -110,7 +110,7 @@ compilatori/interpreti dei linguaggi usati e TeX Live con `latexmk` e `synctex`.
 
 ```sh
 sudo apt install cmake g++ git ripgrep clangd python3 \
-     qt6-base-dev qt6-pdf-dev qt6-translations-l10n libqscintilla2-qt6-dev libvterm-dev \
+     qt6-base-dev qt6-pdf-dev qt6-svg-dev qt6-translations-l10n libqscintilla2-qt6-dev libvterm-dev \
      libgl-dev libxkbcommon-dev \
      texlive-latex-base texlive-latex-recommended texlive-fonts-recommended \
      texlive-lang-italian texlive-binaries latexmk

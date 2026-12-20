@@ -64,6 +64,8 @@ public:
     void toggleComment();
 
     // Aggiorna colori di editor, margini, lexer e popup dal tema corrente.
+    // Suggerimento discreto mostrato solo quando il foglio è vuoto (nessun costo mentre si scrive).
+    void setEmptyHint(const QString &hint);
     void applyTheme();
 
     quint64 revision() const { return m_rev; }
@@ -175,6 +177,8 @@ private:
     bool m_autoCloseEnabled = true;
     bool m_wordWrapEnabled = true;
     QFont m_monoFont;
+    class QLabel *m_emptyHint = nullptr;
+    void updateEmptyHint();
 
     quint64 m_rev = 0;
     QStringList m_bibKeys;

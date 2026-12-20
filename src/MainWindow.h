@@ -174,6 +174,7 @@ private:
     QString m_instanceId;
     ProjectContext *m_project = nullptr;
     DocumentController *m_docs = nullptr;
+    class CursorStatus *m_cursorStatus = nullptr;
     LatexCoordinator *m_latex = nullptr;
     WorkspaceRunCoordinator *m_runCoord = nullptr;
     SessionCoordinator *m_session = nullptr;

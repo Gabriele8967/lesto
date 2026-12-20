@@ -11,7 +11,7 @@ endif()
 include(GNUInstallDirs)
 option(LESTO_BUILD_TESTS "Compila i test (richiede Qt6 Test)" ON)
 
-find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Concurrent Pdf)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Concurrent Pdf Svg)
 if(LESTO_BUILD_TESTS)
   find_package(Qt6 6.4 REQUIRED COMPONENTS Test)
 endif()
@@ -39,6 +39,7 @@ add_library(lesto_core STATIC
   src/AutoIndent.cpp
   src/BottomPanel.cpp
   src/CodeLexer.cpp
+  src/CursorStatus.cpp
   src/CompletionIndex.cpp
   src/DiffView.cpp
   src/DocumentController.cpp
@@ -46,6 +47,7 @@ add_library(lesto_core STATIC
   src/EditorTabStrip.cpp
   src/FileExplorer.cpp
   src/FindReplaceBar.cpp
+  src/Icons.cpp
   src/GitClient.cpp
   src/GitPanel.cpp
   src/LanguageDetector.cpp
@@ -79,9 +81,14 @@ add_library(lesto_core STATIC
   src/WorkspaceRunCoordinator.cpp
   src/WorkspaceSidebar.cpp
 )
+qt_add_resources(lesto_core "lesto_icons" PREFIX "/" BASE resources FILES
+  resources/icons/dark/close.svg resources/icons/dark/close-hover.svg resources/icons/dark/check.svg
+  resources/icons/dark/chevron-down.svg resources/icons/dark/chevron-right.svg
+  resources/icons/light/close.svg resources/icons/light/close-hover.svg resources/icons/light/check.svg
+  resources/icons/light/chevron-down.svg resources/icons/light/chevron-right.svg)
 target_include_directories(lesto_core PUBLIC src ${QSCINTILLA_INCLUDE_DIR} ${LIBVTERM_INCLUDE_DIR})
 target_link_libraries(lesto_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Pdf ${QSCINTILLA_LIBRARY} ${LIBVTERM_LIBRARY})
+  Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Pdf Qt6::Svg ${QSCINTILLA_LIBRARY} ${LIBVTERM_LIBRARY})
 if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
   target_include_directories(lesto_core PRIVATE ${PCRE2_INCLUDE_DIR})
   target_link_libraries(lesto_core PRIVATE ${PCRE2_LIBRARY})

@@ -1,5 +1,10 @@
 #include "MainWindow.h"
 
+#include "CursorStatus.h"
+
+#include <QRegularExpression>
+#include "Icons.h"
+
 #include "BottomPanel.h"
 #include "DiffView.h"
 #include "EditorTabStrip.h"
@@ -272,7 +277,8 @@ void MainWindow::buildUi()
     top->setFloatable(false);
 
     m_projectBtn = new QToolButton;
-    m_projectBtn->setText(tr("Nessun progetto ▾"));
+    m_projectBtn->setText(tr("Nessun progetto"));
+    m_projectBtn->setProperty("dropdown", true);
     m_projectBtn->setPopupMode(QToolButton::InstantPopup);
     m_projectBtn->setStyleSheet(QStringLiteral("font-weight: 600;"));
     m_projectMenu = new QMenu(m_projectBtn);
@@ -280,7 +286,8 @@ void MainWindow::buildUi()
     top->addWidget(m_projectBtn);
 
     m_langBtn = new QToolButton;
-    m_langBtn->setText(tr("Testo semplice ▾"));
+    m_langBtn->setText(tr("Testo semplice"));
+    m_langBtn->setProperty("dropdown", true);
     m_langBtn->setToolTip(tr("Cambia linguaggio, nuova prova o configura strumenti (Ctrl+L)"));
     connect(m_langBtn, &QToolButton::clicked, this, &MainWindow::openLanguageSelector);
     top->addWidget(m_langBtn);
@@ -478,6 +485,13 @@ void MainWindow::buildUi()
     });
     statusBar()->addPermanentWidget(m_onSaveButton);
 
+    m_cursorStatus = new CursorStatus;
+    statusBar()->addPermanentWidget(m_cursorStatus);
+    connect(m_docs, &DocumentController::documentLoadCompleted, this, [this](DocumentId id) {
+        if (const DocumentRecord *d = activeTab(); d && d->id == id)
+            m_cursorStatus->track(m_docs, id);
+    });
+
     m_logButton = new QToolButton;
     m_logButton->setText(tr("Log"));
     m_logButton->setCheckable(true);
@@ -525,7 +539,14 @@ void MainWindow::buildMenus()
         ->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
     file->addAction(tr("Salva tutto"), this, &MainWindow::saveAll);
     file->addAction(tr("Chiudi scheda"), this, [this] { closeTab(activeTabIndex()); })
-        ->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_W), QKeySequence::Close});
+        ->setShortcuts([] {
+            // QKeySequence::Close su Linux contiene già Ctrl+W: un doppione renderebbe la scorciatoia ambigua.
+            QList<QKeySequence> keys{QKeySequence(Qt::CTRL | Qt::Key_W)};
+            for (const QKeySequence &k : QKeySequence::keyBindings(QKeySequence::Close))
+                if (!keys.contains(k))
+                    keys.append(k);
+            return keys;
+        }());
     file->addSeparator();
     file->addAction(tr("Esporta PDF…"), this, &MainWindow::exportPdf)->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_E));
     file->addAction(tr("Apri documento LaTeX di prova"), this, &MainWindow::openSampleLatexDocument);
@@ -672,8 +693,7 @@ void MainWindow::updateProjectMenu()
             m_recentProjectsMenu->addAction(dir, this, [this, dir] { openFolder(dir, false); });
         m_recentProjectsMenu->setEnabled(!recents.isEmpty());
     }
-    m_projectBtn->setText(m_project->isScratch() ? tr("Nessun progetto ▾")
-                                                 : (QDir(projectDir()).dirName() + QStringLiteral(" ▾")));
+    m_projectBtn->setText(m_project->isScratch() ? tr("Nessun progetto") : QDir(projectDir()).dirName());
 }
 
 void MainWindow::closeFolder()
@@ -860,6 +880,7 @@ void MainWindow::onCurrentTabChanged(int index)
         return;
     m_session->recordMru(d->id);
     activateReadyDocument(d, false);
+    m_cursorStatus->track(m_docs, d->id);
     if (d->editor)
         setWindowTitle((d->filePath.isEmpty() ? tr("Senza nome %1").arg(d->id) : QFileInfo(d->filePath).fileName()) +
                        QStringLiteral(" — Lesto"));
@@ -999,7 +1020,7 @@ void MainWindow::updateTopBar()
         m_wordWrapAction->setChecked(d && d->editor && d->editor->wordWrapEnabled());
     }
     const LanguageProfile *p = LanguageRegistry::instance().findById(d ? d->languageId : QStringLiteral("text"));
-    m_langBtn->setText((p ? p->label : tr("Testo semplice")) + QStringLiteral(" ▾"));
+    m_langBtn->setText(p ? p->label : tr("Testo semplice"));
 
     if (d && d->editor && d->editor->isLatex()) {
         m_runAction->setText(tr("Compila"));
@@ -1032,7 +1053,7 @@ void MainWindow::closeTab(int index)
     if (id == 0)
         return;
     if (!DocumentDialogs::confirmCloseDocument(
-            this, m_docs, id, m_tabs->tabText(index),
+            this, m_docs, id, m_tabs->tabText(index).remove(QRegularExpression(QStringLiteral("^● "))),
             [this](DocumentId docId) { return saveTab(m_tabs->visualIndexOfDoc(docId), false); })) {
         return;
     }

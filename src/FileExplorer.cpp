@@ -1,4 +1,5 @@
 #include "FileExplorer.h"
+#include "Icons.h"
 
 #include "ItalianDialogs.h"
 #include "ThemeManager.h"
@@ -125,7 +126,7 @@ FileExplorer::FileExplorer(QWidget *parent) : QWidget(parent)
     hl->addWidget(m_titleLabel, 1);
 
     m_addBtn = new QToolButton;
-    m_addBtn->setText(QStringLiteral("+"));
+    Icons::bind(m_addBtn, Icons::Id::Plus);
     m_addBtn->setToolTip(tr("Nuovo file (accetta anche percorsi come src/automi/dfa.c)"));
     connect(m_addBtn, &QToolButton::clicked, this, [this] { promptNewFile(selectedDirectory()); });
     hl->addWidget(m_addBtn);
@@ -138,7 +139,7 @@ FileExplorer::FileExplorer(QWidget *parent) : QWidget(parent)
     hl->addWidget(m_excludedBtn);
 
     m_refreshBtn = new QToolButton;
-    m_refreshBtn->setText(QStringLiteral("↻"));
+    Icons::bind(m_refreshBtn, Icons::Id::Refresh);
     m_refreshBtn->setToolTip(tr("Aggiorna albero dei file"));
     connect(m_refreshBtn, &QToolButton::clicked, this, &FileExplorer::refresh);
     hl->addWidget(m_refreshBtn);
@@ -171,6 +172,12 @@ FileExplorer::FileExplorer(QWidget *parent) : QWidget(parent)
             emit fileDoubleClicked(p);
     });
     connect(m_tree, &QWidget::customContextMenuRequested, this, &FileExplorer::onContextMenu);
+    connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this] {
+        const QIcon dirIcon = Icons::icon(Icons::Id::Folder);
+        const QIcon fileIcon = Icons::icon(Icons::Id::File);
+        for (QTreeWidgetItemIterator it(m_tree); *it; ++it)
+            (*it)->setIcon(0, (*it)->data(0, kIsDirRole).toBool() ? dirIcon : fileIcon);
+    });
     connect(m_tree, &ExplorerTreeWidget::dragDestinationChanged, this, [this](const QString &dest) {
         if (dest.isEmpty() || m_rootPath.isEmpty()) {
             m_dropBanner->hide();
@@ -407,8 +414,8 @@ void FileExplorer::processNextBatchChunk()
             continue;
         }
 
-        const QIcon dirIcon = style()->standardIcon(QStyle::SP_DirIcon);
-        const QIcon fileIcon = style()->standardIcon(QStyle::SP_FileIcon);
+        const QIcon dirIcon = Icons::icon(Icons::Id::Folder);
+        const QIcon fileIcon = Icons::icon(Icons::Id::File);
 
         m_tree->setUpdatesEnabled(false);
         if (!job.cleared) {

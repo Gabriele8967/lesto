@@ -1,4 +1,5 @@
 #include "FindReplaceBar.h"
+#include "Icons.h"
 
 #include "LatexEditor.h"
 #include "PdfDocumentTab.h"
@@ -632,7 +633,7 @@ FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
     findRow->setSpacing(4);
 
     m_toggleReplaceBtn = new QToolButton;
-    m_toggleReplaceBtn->setText(QStringLiteral("▸"));
+    Icons::bind(m_toggleReplaceBtn, Icons::Id::ChevronRight);
     m_toggleReplaceBtn->setToolTip(tr("Mostra / nascondi Sostituisci (Ctrl+H)"));
     m_toggleReplaceBtn->setAutoRaise(true);
     m_toggleReplaceBtn->setFixedSize(22, 24);
@@ -643,6 +644,7 @@ FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
     m_findEdit->setPlaceholderText(tr("Trova nel file…"));
     m_findEdit->setMinimumWidth(200);
     m_findEdit->setClearButtonEnabled(true);
+    Icons::bindClearButton(m_findEdit);
     m_findEdit->installEventFilter(this);
     connect(m_findEdit, &QLineEdit::textChanged, this, [this] { startAsyncSearch(true); });
     findRow->addWidget(m_findEdit, 1);
@@ -670,21 +672,21 @@ FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
     findRow->addWidget(m_countLabel);
 
     m_prevBtn = new QToolButton;
-    m_prevBtn->setText(QStringLiteral("↑"));
+    Icons::bind(m_prevBtn, Icons::Id::ArrowUp);
     m_prevBtn->setToolTip(tr("Precedente (Shift+F3)"));
     m_prevBtn->setAutoRaise(true);
     connect(m_prevBtn, &QToolButton::clicked, this, &FindReplaceBar::findPrevious);
     findRow->addWidget(m_prevBtn);
 
     m_nextBtn = new QToolButton;
-    m_nextBtn->setText(QStringLiteral("↓"));
+    Icons::bind(m_nextBtn, Icons::Id::ArrowDown);
     m_nextBtn->setToolTip(tr("Successivo (F3)"));
     m_nextBtn->setAutoRaise(true);
     connect(m_nextBtn, &QToolButton::clicked, this, &FindReplaceBar::findNext);
     findRow->addWidget(m_nextBtn);
 
     m_closeBtn = new QToolButton;
-    m_closeBtn->setText(QStringLiteral("×"));
+    Icons::bind(m_closeBtn, Icons::Id::Close);
     m_closeBtn->setToolTip(tr("Chiudi (Esc)"));
     m_closeBtn->setAutoRaise(true);
     connect(m_closeBtn, &QToolButton::clicked, this, &FindReplaceBar::closeBar);
@@ -850,7 +852,7 @@ void FindReplaceBar::setReplaceMode(bool on)
 {
     m_replaceMode = on;
     m_replaceRow->setVisible(on);
-    m_toggleReplaceBtn->setText(on ? QStringLiteral("▾") : QStringLiteral("▸"));
+    Icons::bind(m_toggleReplaceBtn, on ? Icons::Id::ChevronDown : Icons::Id::ChevronRight);
     updateReadOnlyState();
 }
 

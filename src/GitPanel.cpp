@@ -1,4 +1,5 @@
 #include "GitPanel.h"
+#include "Icons.h"
 
 #include "ItalianDialogs.h"
 #include "ThemeManager.h"
@@ -130,14 +131,15 @@ GitPanel::GitPanel(QWidget *parent) : QWidget(parent), m_git(new GitClient(this)
     auto *topRow = new QHBoxLayout;
     topRow->setSpacing(4);
     m_branchBtn = new QToolButton;
-    m_branchBtn->setText(tr("main ▾"));
+    m_branchBtn->setText(tr("main"));
+    m_branchBtn->setProperty("dropdown", true);
     m_branchBtn->setToolTip(tr("Cerca, crea o cambia ramo"));
     m_branchBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     connect(m_branchBtn, &QToolButton::clicked, this, &GitPanel::openBranchDialog);
     topRow->addWidget(m_branchBtn, 1);
 
     m_refreshBtn = new QToolButton;
-    m_refreshBtn->setText(QStringLiteral("↻"));
+    Icons::bind(m_refreshBtn, Icons::Id::Refresh);
     m_refreshBtn->setToolTip(tr("Aggiorna stato Git locale"));
     connect(m_refreshBtn, &QToolButton::clicked, this, &GitPanel::refreshNow);
     topRow->addWidget(m_refreshBtn);
@@ -341,7 +343,7 @@ void GitPanel::onStatusUpdated(const GitStatusSnapshot &st)
     QString branchText = st.branch.isEmpty() ? QStringLiteral("HEAD") : st.branch;
     if (st.ahead > 0 || st.behind > 0)
         branchText += QStringLiteral("  ↑%1 ↓%2").arg(st.ahead).arg(st.behind);
-    m_branchBtn->setText(branchText + QStringLiteral(" ▾"));
+    m_branchBtn->setText(branchText);
     updatePublishButton();
 
     m_updatingList = true;

@@ -492,6 +492,10 @@ DocumentId DocumentController::newUntitled(ProjectId ownerProjectId,
     rec->editor = new LatexEditor;
     rec->editor->setLanguage(rec->languageId);
     rec->editor->setReadOnly(false);
+    rec->editor->setEmptyHint(
+        tr("<p>Scrivi qui, oppure</p>"
+           "<p><b>Ctrl+O</b>&nbsp; apri un file &nbsp;·&nbsp; <b>Ctrl+Shift+O</b>&nbsp; apri una cartella<br>"
+           "<b>Ctrl+P</b>&nbsp; cerca un file &nbsp;·&nbsp; <b>Ctrl+L</b>&nbsp; scegli il linguaggio</p>"));
 
     if (insertTemplate) {
         if (const LanguageProfile *p = LanguageRegistry::instance().findById(rec->languageId)) {
