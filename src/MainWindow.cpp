@@ -5,6 +5,7 @@
 #include "DiffView.h"
 #include "FileExplorer.h"
 #include "GitPanel.h"
+#include "ItalianDialogs.h"
 #include "LanguageProfile.h"
 #include "LanguageSelector.h"
 #include "LatexContext.h"
@@ -792,6 +793,7 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
 
     // Carica profili JSON opzionali del progetto solo se attendibile (spec §7)
     LanguageRegistry::instance().reloadUserProfiles(m_trusted ? (m_projectDir + QStringLiteral("/.lesto/languages")) : QString());
+    refreshCMakeTargetsAsync();
 
     // Ripristina la sessione del progetto (schede, cursori, cartelle espanse, vista)
     const ProjectSessionState st = SessionManager::loadProjectSession(m_projectDir);
@@ -1207,12 +1209,11 @@ void MainWindow::closeTab(int index)
     EditorTab *t = m_tabList[index];
     if (t->editor && t->editor->isModified()) {
         const QString name = t->filePath.isEmpty() ? m_tabs->tabText(index) : QFileInfo(t->filePath).fileName();
-        const auto ans = QMessageBox::question(
-            this, tr("Modifiche non salvate"), tr("Salvare le modifiche a %1?").arg(name),
-            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
-        if (ans == QMessageBox::Cancel)
+        const auto ans = ItalianDialogs::askSaveDiscardCancel(
+            this, tr("Modifiche non salvate"), tr("Salvare le modifiche a %1?").arg(name));
+        if (ans == ItalianDialogs::SaveChoice::Cancel)
             return;
-        if (ans == QMessageBox::Save && !saveTab(index, false))
+        if (ans == ItalianDialogs::SaveChoice::Save && !saveTab(index, false))
             return;
     }
     if (!t->filePath.isEmpty()) {
@@ -1571,7 +1572,22 @@ void MainWindow::openLanguageSelector()
     ctx.isLatex = t && t->editor && t->editor->isLatex();
     ctx.latexMainFile = m_preview->mainRelPath();
     if (t && !ctx.isLatex) {
-        ctx.runTargets = RunController::detectProjectTargets(m_projectDir, t->languageId);
+        if (t->languageId == QLatin1String("c") || t->languageId == QLatin1String("cpp")) {
+            // Non blocca mai il thread grafico: usa i target già raccolti via CMake File API in background
+            ctx.runTargets << QStringLiteral("File corrente");
+            if (!m_projectDir.isEmpty()) {
+                const auto parsed = RunController::parseCMakeFileApiTargets(RunController::cmakeBuildDirForProject(m_projectDir));
+                if (!parsed.isEmpty()) {
+                    for (const auto &ct : parsed)
+                        ctx.runTargets << QStringLiteral("CMake: ") + ct.name;
+                } else {
+                    ctx.runTargets.append(m_cachedCmakeTargets);
+                    refreshCMakeTargetsAsync();
+                }
+            }
+        } else {
+            ctx.runTargets = RunController::detectProjectTargets(m_projectDir, t->languageId);
+        }
         ctx.selectedRunTarget = t->runTarget.isEmpty() ? savedRunTargetFor(t->languageId) : t->runTarget;
         if (ctx.selectedRunTarget.isEmpty() && !ctx.runTargets.isEmpty())
             ctx.selectedRunTarget = ctx.runTargets.first();
@@ -1628,12 +1644,11 @@ void MainWindow::onRunOrCompile()
     // Sicurezza §7: se si esegue in un progetto non attendibile, chiedi conferma
     const bool inProject = !t->filePath.isEmpty() && !m_projectDir.isEmpty();
     if (inProject && !m_trusted) {
-        const auto ans = QMessageBox::question(
-            this, tr("Abilita strumenti del progetto"),
-            tr("Questo progetto è aperto in sola modifica.\nAbilitare compilazione, esecuzione e server LSP per «%1»?")
-                .arg(QDir(m_projectDir).dirName()),
-            QMessageBox::Yes | QMessageBox::Cancel);
-        if (ans != QMessageBox::Yes)
+        if (!ItalianDialogs::askConfirm(
+                this, tr("Abilita strumenti del progetto"),
+                tr("Questo progetto è aperto in sola modifica.\nAbilitare compilazione, esecuzione e server LSP per «%1»?")
+                    .arg(QDir(m_projectDir).dirName()),
+                tr("Abilita")))
             return;
         setTrusted(true);
     }
@@ -1643,14 +1658,14 @@ void MainWindow::onRunOrCompile()
         if (m_autoSaveBeforeRun) {
             saveTab(activeTabIndex(), false);
         } else {
-            const auto ans = QMessageBox::question(
+            const auto ans = ItalianDialogs::askSaveDiscardCancel(
                 this, tr("Modifiche non salvate"),
                 tr("Il file «%1» ha modifiche non salvate. Salvarlo prima di eseguire?")
                     .arg(QFileInfo(t->filePath).fileName()),
-                QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
-            if (ans == QMessageBox::Cancel)
+                tr("Esegui senza salvare"));
+            if (ans == ItalianDialogs::SaveChoice::Cancel)
                 return;
-            if (ans == QMessageBox::Save && !saveTab(activeTabIndex(), false))
+            if (ans == ItalianDialogs::SaveChoice::Save && !saveTab(activeTabIndex(), false))
                 return;
         }
     }
@@ -1753,6 +1768,26 @@ void MainWindow::wireEditorSignals(EditorTab *tab)
         c->requestDefinition(tab->filePath, tab->editor->revision(), line1 - 1, byteCol,
                              tab->editor->text(line1 - 1).toUtf8());
     });
+}
+
+void MainWindow::refreshCMakeTargetsAsync()
+{
+    m_cachedCmakeTargets.clear();
+    if (!m_trusted || m_projectDir.isEmpty() || !QFileInfo::exists(QDir(m_projectDir).filePath(QStringLiteral("CMakeLists.txt"))))
+        return;
+    const QString proj = m_projectDir;
+    auto *watcher = new QFutureWatcher<QStringList>(this);
+    connect(watcher, &QFutureWatcher<QStringList>::finished, this, [this, watcher, proj] {
+        watcher->deleteLater();
+        if (m_projectDir == proj)
+            m_cachedCmakeTargets = watcher->result();
+    });
+    watcher->setFuture(QtConcurrent::run([proj] {
+        QStringList names;
+        for (const auto &t : RunController::discoverCMakeTargets(proj, true))
+            names << QStringLiteral("CMake: ") + t.name;
+        return names;
+    }));
 }
 
 void MainWindow::ensureLspForTab(EditorTab *tab)
@@ -1943,6 +1978,7 @@ void MainWindow::setTrusted(bool trusted)
             QSettings settings;
             settings.setValue("trusted/" + QString::fromUtf8(dir.toUtf8().toBase64()), true);
             LanguageRegistry::instance().reloadUserProfiles(dir + QStringLiteral("/.lesto/languages"));
+            refreshCMakeTargetsAsync();
         }
         if (EditorTab *t = activeTab(); t && t->loaded && t->editor->isLatex())
             m_preview->requestDraftNow();
@@ -2375,14 +2411,13 @@ void MainWindow::closeEvent(QCloseEvent *e)
         EditorTab *t = m_tabList[i];
         if (t->editor && t->editor->isModified()) {
             const QString name = t->filePath.isEmpty() ? m_tabs->tabText(i) : QFileInfo(t->filePath).fileName();
-            const auto answer = QMessageBox::question(
-                this, tr("Modifiche non salvate"), tr("Salvare le modifiche a %1?").arg(name),
-                QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
-            if (answer == QMessageBox::Cancel) {
+            const auto answer = ItalianDialogs::askSaveDiscardCancel(
+                this, tr("Modifiche non salvate"), tr("Salvare le modifiche a %1?").arg(name));
+            if (answer == ItalianDialogs::SaveChoice::Cancel) {
                 e->ignore();
                 return;
             }
-            if (answer == QMessageBox::Save && !saveTab(i, false)) {
+            if (answer == ItalianDialogs::SaveChoice::Save && !saveTab(i, false)) {
                 e->ignore();
                 return;
             }

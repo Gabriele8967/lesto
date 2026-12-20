@@ -299,13 +299,20 @@ private slots:
         QCOMPARE(file, QString("/proj/app.py"));
         QCOMPARE(line, 27);
 
-        // Verifica rilevamento target CMake, Cargo, Go, Python
+        // Verifica rilevamento target CMake (via File API), Cargo, Go, Python
         QTemporaryDir dir;
         QDir d(dir.path());
         {
+            QFile m(d.filePath("main.c"));
+            QVERIFY(m.open(QIODevice::WriteOnly));
+            m.write("int main(void){return 0;}\n");
+            QFile t(d.filePath("tool.c"));
+            QVERIFY(t.open(QIODevice::WriteOnly));
+            t.write("int main(void){return 0;}\n");
             QFile f(d.filePath("CMakeLists.txt"));
             QVERIFY(f.open(QIODevice::WriteOnly));
-            f.write("add_executable(dfa main.c)\nadd_executable(tool tool.c)\n");
+            f.write("cmake_minimum_required(VERSION 3.16)\nproject(unit_demo C)\n"
+                    "add_executable(dfa main.c)\nadd_executable(tool tool.c)\n");
         }
         const QStringList cTargets = RunController::detectProjectTargets(dir.path(), "c");
         QVERIFY(cTargets.contains("CMake: dfa"));

@@ -76,51 +76,59 @@ bool LspClient::start(const QString &program, const QStringList &args)
     m_proc->setProcessChannelMode(QProcess::SeparateChannels);
 
     connect(m_proc, &QProcess::readyReadStandardOutput, this, &LspClient::onStdoutReady);
+    connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart) {
+            m_initialized = false;
+            if (m_proc) {
+                m_proc->deleteLater();
+                m_proc = nullptr;
+            }
+            emit serverExited(127);
+        }
+    });
     connect(m_proc, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) {
         m_initialized = false;
         emit serverExited(code);
     });
 
+    // Avvio 100% asincrono: invia 'initialize' sul segnale started (nessun waitForStarted nel thread grafico!)
+    connect(m_proc, &QProcess::started, this, [this] {
+        QJsonObject textDocCaps{
+            {QStringLiteral("synchronization"), QJsonObject{{QStringLiteral("didSave"), true}}},
+            {QStringLiteral("completion"),
+             QJsonObject{{QStringLiteral("completionItem"), QJsonObject{{QStringLiteral("snippetSupport"), false}}}}},
+            {QStringLiteral("hover"),
+             QJsonObject{{QStringLiteral("contentFormat"), QJsonArray{QStringLiteral("plaintext")}}}},
+            {QStringLiteral("publishDiagnostics"), QJsonObject{{QStringLiteral("relatedInformation"), false}}},
+        };
+        QJsonObject generalCaps{
+            {QStringLiteral("positionEncodings"), QJsonArray{QStringLiteral("utf-16"), QStringLiteral("utf-8")}},
+        };
+        QJsonObject initParams{
+            {QStringLiteral("processId"), qint64(QCoreApplication::applicationPid())},
+            {QStringLiteral("rootUri"), filePathToUri(m_rootDir)},
+            {QStringLiteral("rootPath"), m_rootDir},
+            {QStringLiteral("capabilities"),
+             QJsonObject{{QStringLiteral("textDocument"), textDocCaps}, {QStringLiteral("general"), generalCaps}}},
+        };
+
+        // Spec §6: evita che Lesto e TexLab lancino due compilazioni sullo stesso evento!
+        if (m_langId == QLatin1String("latex")) {
+            initParams.insert(
+                QStringLiteral("initializationOptions"),
+                QJsonObject{{QStringLiteral("texlab"),
+                             QJsonObject{{QStringLiteral("build"), QJsonObject{{QStringLiteral("onSave"), false}}},
+                                         {QStringLiteral("chktex"),
+                                          QJsonObject{{QStringLiteral("onOpenAndSave"), false},
+                                                      {QStringLiteral("onEdit"), false}}}}}});
+        }
+
+        PendingRequest meta;
+        meta.kind = PendingRequest::Initialize;
+        sendRequest(QStringLiteral("initialize"), initParams, meta);
+    });
+
     m_proc->start();
-    if (!m_proc->waitForStarted(1500)) {
-        m_proc->deleteLater();
-        m_proc = nullptr;
-        return false;
-    }
-
-    // Richiesta initialize LSP 3.17
-    QJsonObject textDocCaps{
-        {QStringLiteral("synchronization"), QJsonObject{{QStringLiteral("didSave"), true}}},
-        {QStringLiteral("completion"),
-         QJsonObject{{QStringLiteral("completionItem"), QJsonObject{{QStringLiteral("snippetSupport"), false}}}}},
-        {QStringLiteral("hover"), QJsonObject{{QStringLiteral("contentFormat"), QJsonArray{QStringLiteral("plaintext")}}}},
-        {QStringLiteral("publishDiagnostics"), QJsonObject{{QStringLiteral("relatedInformation"), false}}},
-    };
-    QJsonObject generalCaps{
-        {QStringLiteral("positionEncodings"), QJsonArray{QStringLiteral("utf-16"), QStringLiteral("utf-8")}},
-    };
-    QJsonObject initParams{
-        {QStringLiteral("processId"), qint64(QCoreApplication::applicationPid())},
-        {QStringLiteral("rootUri"), filePathToUri(m_rootDir)},
-        {QStringLiteral("rootPath"), m_rootDir},
-        {QStringLiteral("capabilities"),
-         QJsonObject{{QStringLiteral("textDocument"), textDocCaps}, {QStringLiteral("general"), generalCaps}}},
-    };
-
-    // Spec §6: evita che Lesto e TexLab lancino due compilazioni sullo stesso evento!
-    if (m_langId == QLatin1String("latex")) {
-        initParams.insert(
-            QStringLiteral("initializationOptions"),
-            QJsonObject{{QStringLiteral("texlab"),
-                         QJsonObject{{QStringLiteral("build"), QJsonObject{{QStringLiteral("onSave"), false}}},
-                                     {QStringLiteral("chktex"),
-                                      QJsonObject{{QStringLiteral("onOpenAndSave"), false},
-                                                  {QStringLiteral("onEdit"), false}}}}}});
-    }
-
-    PendingRequest meta;
-    meta.kind = PendingRequest::Initialize;
-    sendRequest(QStringLiteral("initialize"), initParams, meta);
     return true;
 }
 
@@ -128,26 +136,55 @@ void LspClient::shutdown()
 {
     if (!m_proc)
         return;
-    if (m_proc->state() != QProcess::NotRunning) {
-        if (m_initialized) {
-            PendingRequest meta;
-            meta.kind = PendingRequest::Shutdown;
-            sendRequest(QStringLiteral("shutdown"), QJsonObject{}, meta);
-            sendNotification(QStringLiteral("exit"), QJsonObject{});
-            m_proc->waitForFinished(400);
-        }
-        if (m_proc->state() != QProcess::NotRunning) {
-            m_proc->terminate();
-            if (!m_proc->waitForFinished(300)) {
-                m_proc->kill();
-                m_proc->waitForFinished(300);
-            }
-        }
-    }
-    m_proc->deleteLater();
+    QProcess *p = m_proc;
     m_proc = nullptr;
+    const bool wasInit = m_initialized;
     m_initialized = false;
     m_pending.clear();
+
+    p->disconnect(this);
+    if (p->state() == QProcess::NotRunning) {
+        p->deleteLater();
+        return;
+    }
+
+    if (wasInit) {
+        const QByteArray shutPayload = QJsonDocument(QJsonObject{
+                                                         {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                                                         {QStringLiteral("id"), m_nextId++},
+                                                         {QStringLiteral("method"), QStringLiteral("shutdown")},
+                                                         {QStringLiteral("params"), QJsonObject{}},
+                                                     })
+                                           .toJson(QJsonDocument::Compact);
+        const QByteArray exitPayload = QJsonDocument(QJsonObject{
+                                                         {QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                                                         {QStringLiteral("method"), QStringLiteral("exit")},
+                                                         {QStringLiteral("params"), QJsonObject{}},
+                                                     })
+                                           .toJson(QJsonDocument::Compact);
+        p->write("Content-Length: " + QByteArray::number(shutPayload.size()) + "\r\n\r\n" + shutPayload);
+        p->write("Content-Length: " + QByteArray::number(exitPayload.size()) + "\r\n\r\n" + exitPayload);
+        p->closeWriteChannel();
+    }
+
+    // Chiusura 100% asincrona (nessun waitForFinished nel thread grafico!):
+    // se il processo resta vivo dopo 250 ms invia terminate(), dopo altri 250 ms invia kill().
+    if (QCoreApplication::closingDown()) {
+        p->kill();
+        p->deleteLater();
+        return;
+    }
+    p->setParent(nullptr);
+    connect(p, &QProcess::finished, p, &QObject::deleteLater);
+    QTimer::singleShot(250, p, [p] {
+        if (p->state() != QProcess::NotRunning) {
+            p->terminate();
+            QTimer::singleShot(250, p, [p] {
+                if (p->state() != QProcess::NotRunning)
+                    p->kill();
+            });
+        }
+    });
 }
 
 int LspClient::sendRequest(const QString &method, const QJsonObject &params, PendingRequest meta)

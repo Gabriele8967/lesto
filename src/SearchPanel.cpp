@@ -137,11 +137,16 @@ void SearchPanel::cancelSearch()
     if (m_cancelFlag)
         m_cancelFlag->store(true);
     if (m_rgProc) {
-        m_rgProc->disconnect(this);
-        m_rgProc->kill();
-        m_rgProc->waitForFinished(300);
-        m_rgProc->deleteLater();
+        QProcess *p = m_rgProc;
         m_rgProc = nullptr;
+        p->disconnect(this);
+        if (p->state() == QProcess::NotRunning) {
+            p->deleteLater();
+        } else {
+            p->setParent(nullptr);
+            connect(p, &QProcess::finished, p, &QObject::deleteLater);
+            p->kill();
+        }
     }
 }
 
@@ -225,7 +230,9 @@ void SearchPanel::startSearch(const QString &query)
             parseLines(proc->readAllStandardOutput(), false);
             if (m_totalMatches >= kMaxMatches) {
                 cancelSearch();
-                m_statusLabel->setText(tr("%1 risultati (limite raggiunto)").arg(m_totalMatches));
+                m_statusLabel->setText(m_totalMatches == 1
+                                           ? tr("1 risultato (limite raggiunto)")
+                                           : tr("%1 risultati (limite raggiunto)").arg(m_totalMatches));
                 emit searchFinished(m_totalMatches);
             }
         });
@@ -233,7 +240,8 @@ void SearchPanel::startSearch(const QString &query)
             parseLines(proc->readAllStandardOutput(), true);
             m_searching = false;
             m_stopBtn->hide();
-            m_statusLabel->setText(tr("%1 risultati in %2 file").arg(m_totalMatches).arg(m_fileItems.size()));
+            const QString resStr = (m_totalMatches == 1) ? tr("1 risultato") : tr("%1 risultati").arg(m_totalMatches);
+            m_statusLabel->setText(tr("%1 in %2 file").arg(resStr).arg(m_fileItems.size()));
             proc->deleteLater();
             if (m_rgProc == proc)
                 m_rgProc = nullptr;
@@ -317,7 +325,8 @@ void SearchPanel::startSearch(const QString &query)
                 self->appendMatches(batch);
             self->m_searching = false;
             self->m_stopBtn->hide();
-            self->m_statusLabel->setText(tr("%1 risultati in %2 file").arg(self->m_totalMatches).arg(self->m_fileItems.size()));
+            const QString resStr = (self->m_totalMatches == 1) ? tr("1 risultato") : tr("%1 risultati").arg(self->m_totalMatches);
+            self->m_statusLabel->setText(tr("%1 in %2 file").arg(resStr).arg(self->m_fileItems.size()));
             emit self->searchFinished(self->m_totalMatches);
         }, Qt::QueuedConnection);
     });
@@ -352,6 +361,7 @@ void SearchPanel::appendMatches(const QVector<SearchMatch> &matches)
         ++m_totalMatches;
     }
     m_tree->setUpdatesEnabled(true);
-    m_statusLabel->setText(m_searching ? tr("%1 risultati trovati…").arg(m_totalMatches)
-                                       : tr("%1 risultati in %2 file").arg(m_totalMatches).arg(m_fileItems.size()));
+    const QString resStr = (m_totalMatches == 1) ? tr("1 risultato") : tr("%1 risultati").arg(m_totalMatches);
+    m_statusLabel->setText(m_searching ? tr("%1 trovato…").arg(resStr)
+                                       : tr("%1 in %2 file").arg(resStr).arg(m_fileItems.size()));
 }

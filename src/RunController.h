@@ -20,11 +20,18 @@ struct RunRequest {
     QString customCommand;  // comando personalizzato opzionale
 };
 
+struct CMakeExecutableTarget {
+    QString name;
+    QString artifactAbsPath;
+};
+
 struct RunPlan {
     QVector<RunStepSpec> steps;
     QString displayCommand;
     QString workingDir;
     QString binaryToClean; // rimosso prima di compilare per non eseguire mai un vecchio binario
+    QString cmakeBuildDir; // se valorizzato, risolve l'artefatto dalla CMake File API dopo la build
+    QString cmakeTargetName;
     bool readsFromDisk = false;
     QString error;
 };
@@ -39,8 +46,14 @@ class RunController : public QObject {
 public:
     explicit RunController(BottomPanel *panel, QObject *parent = nullptr);
 
-    // Individua i possibili bersagli F5 nel progetto per il linguaggio corrente.
+    // Individua i possibili bersagli F5 nel progetto per il linguaggio corrente (usa CMake File API per C/C++).
     static QStringList detectProjectTargets(const QString &projectDir, const QString &langId);
+
+    // CMake File API (codemodel-v2): cartella build privata, scrittura query e lettura reply JSON.
+    static QString cmakeBuildDirForProject(const QString &projectDir);
+    static void writeCMakeFileApiQuery(const QString &buildDir);
+    static QVector<CMakeExecutableTarget> parseCMakeFileApiTargets(const QString &buildDir);
+    static QVector<CMakeExecutableTarget> discoverCMakeTargets(const QString &projectDir, bool allowConfigure = true);
 
     // Costruisce il piano di esecuzione (testabile anche senza avviare processi).
     static RunPlan buildPlan(const RunRequest &req);

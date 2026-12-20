@@ -178,6 +178,7 @@ private:
     void recordMruTab(EditorTab *tab);
     void updateLatexVisibilityForCurrentTab();
     void ensureLspForTab(EditorTab *tab);
+    void refreshCMakeTargetsAsync();
     void wireEditorSignals(EditorTab *tab);
     void notifyLspDidChange(EditorTab *tab);
     QString customRunCommandFor(const QString &langId) const;
@@ -263,6 +264,7 @@ private:
 
     // Stato applicativo
     QString m_projectDir;
+    QStringList m_cachedCmakeTargets;
     QVector<EditorTab *> m_tabList;
     QVector<EditorTab *> m_mruOrder;
     bool m_trusted = false;

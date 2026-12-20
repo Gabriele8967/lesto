@@ -1,5 +1,6 @@
 #include "LanguageSelector.h"
 
+#include "ItalianDialogs.h"
 #include "LanguageProfile.h"
 #include "ThemeManager.h"
 
@@ -356,6 +357,7 @@ void LanguageSelectorPopup::openToolConfigDialog(const QString &langId, QWidget 
     layout->addLayout(form);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    ItalianDialogs::localizeButtonBox(buttons);
     connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     layout->addWidget(buttons);

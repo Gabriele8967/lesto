@@ -7,6 +7,10 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
@@ -84,6 +88,103 @@ QString RunController::detectPythonInterpreter(const QString &projectDir, const 
     return sys.isEmpty() ? QStringLiteral("python3") : sys;
 }
 
+QString RunController::cmakeBuildDirForProject(const QString &projectDir)
+{
+    return QDir(privateRunOutDir(QDir(projectDir).absolutePath())).filePath(QStringLiteral("cmake-build"));
+}
+
+void RunController::writeCMakeFileApiQuery(const QString &buildDir)
+{
+    const QString queryDir = QDir(buildDir).filePath(QStringLiteral(".cmake/api/v1/query"));
+    QDir().mkpath(queryDir);
+    QFile q(QDir(queryDir).filePath(QStringLiteral("codemodel-v2")));
+    if (!q.exists() && q.open(QIODevice::WriteOnly))
+        q.close();
+}
+
+QVector<CMakeExecutableTarget> RunController::parseCMakeFileApiTargets(const QString &buildDir)
+{
+    QVector<CMakeExecutableTarget> out;
+    const QDir replyDir(QDir(buildDir).filePath(QStringLiteral(".cmake/api/v1/reply")));
+    if (!replyDir.exists())
+        return out;
+
+    const QFileInfoList indexes = replyDir.entryInfoList({QStringLiteral("index-*.json")}, QDir::Files, QDir::Name);
+    if (indexes.isEmpty())
+        return out;
+
+    QFile idxFile(indexes.last().absoluteFilePath());
+    if (!idxFile.open(QIODevice::ReadOnly))
+        return out;
+    const QJsonObject idxObj = QJsonDocument::fromJson(idxFile.readAll()).object();
+
+    QString codemodelFile;
+    for (const QJsonValue &v : idxObj.value(QStringLiteral("objects")).toArray()) {
+        const QJsonObject o = v.toObject();
+        if (o.value(QStringLiteral("kind")).toString() == QLatin1String("codemodel")) {
+            codemodelFile = o.value(QStringLiteral("jsonFile")).toString();
+            break;
+        }
+    }
+    if (codemodelFile.isEmpty())
+        return out;
+
+    QFile cmFile(replyDir.filePath(codemodelFile));
+    if (!cmFile.open(QIODevice::ReadOnly))
+        return out;
+    const QJsonObject cmObj = QJsonDocument::fromJson(cmFile.readAll()).object();
+
+    QSet<QString> seenNames;
+    for (const QJsonValue &cv : cmObj.value(QStringLiteral("configurations")).toArray()) {
+        for (const QJsonValue &tv : cv.toObject().value(QStringLiteral("targets")).toArray()) {
+            const QString targetJson = tv.toObject().value(QStringLiteral("jsonFile")).toString();
+            if (targetJson.isEmpty())
+                continue;
+            QFile tf(replyDir.filePath(targetJson));
+            if (!tf.open(QIODevice::ReadOnly))
+                continue;
+            const QJsonObject to = QJsonDocument::fromJson(tf.readAll()).object();
+            if (to.value(QStringLiteral("type")).toString() != QLatin1String("EXECUTABLE"))
+                continue;
+            const QString name = to.value(QStringLiteral("name")).toString();
+            if (name.isEmpty() || seenNames.contains(name))
+                continue;
+            seenNames.insert(name);
+
+            QString artifactPath;
+            const QJsonArray arts = to.value(QStringLiteral("artifacts")).toArray();
+            if (!arts.isEmpty()) {
+                const QString relArt = arts.first().toObject().value(QStringLiteral("path")).toString();
+                if (!relArt.isEmpty())
+                    artifactPath = QFileInfo(relArt).isAbsolute() ? relArt : QDir(buildDir).filePath(relArt);
+            }
+            out.push_back({name, artifactPath});
+        }
+    }
+    return out;
+}
+
+QVector<CMakeExecutableTarget> RunController::discoverCMakeTargets(const QString &projectDir, bool allowConfigure)
+{
+    if (projectDir.isEmpty() || !QFileInfo::exists(QDir(projectDir).filePath(QStringLiteral("CMakeLists.txt"))))
+        return {};
+    const QString buildDir = cmakeBuildDirForProject(projectDir);
+    auto targets = parseCMakeFileApiTargets(buildDir);
+    if (!targets.isEmpty() || !allowConfigure)
+        return targets;
+
+    const QString cmake = QStandardPaths::findExecutable(QStringLiteral("cmake"));
+    if (cmake.isEmpty())
+        return {};
+    writeCMakeFileApiQuery(buildDir);
+    QProcess p;
+    p.setWorkingDirectory(projectDir);
+    p.start(cmake, {QStringLiteral("-S"), projectDir, QStringLiteral("-B"), buildDir});
+    if (p.waitForFinished(15000) && p.exitCode() == 0)
+        targets = parseCMakeFileApiTargets(buildDir);
+    return targets;
+}
+
 QStringList RunController::detectProjectTargets(const QString &projectDir, const QString &langId)
 {
     QStringList targets;
@@ -93,15 +194,10 @@ QStringList RunController::detectProjectTargets(const QString &projectDir, const
 
     if (langId == QLatin1String("c") || langId == QLatin1String("cpp")) {
         targets << QStringLiteral("File corrente");
-        QFile cmake(dir.filePath(QStringLiteral("CMakeLists.txt")));
-        if (cmake.open(QIODevice::ReadOnly)) {
-            const QString txt = QString::fromUtf8(cmake.readAll());
-            static const QRegularExpression re(QStringLiteral("add_executable\\s*\\(\\s*([A-Za-z0-9_.\\-]+)"));
-            for (auto it = re.globalMatch(txt); it.hasNext();) {
-                const QString t = it.next().captured(1);
-                if (!t.startsWith('$') && !targets.contains(QStringLiteral("CMake: ") + t))
-                    targets << QStringLiteral("CMake: ") + t;
-            }
+        if (QFileInfo::exists(dir.filePath(QStringLiteral("CMakeLists.txt")))) {
+            const auto exeTargets = discoverCMakeTargets(projectDir, true);
+            for (const auto &t : exeTargets)
+                targets << QStringLiteral("CMake: ") + t.name;
         }
     } else if (langId == QLatin1String("rust")) {
         targets << QStringLiteral("File corrente (rustc)");
@@ -202,14 +298,25 @@ RunPlan RunController::buildPlan(const RunRequest &req)
     if ((prof->id == QLatin1String("c") || prof->id == QLatin1String("cpp")) &&
         hasProject && target.startsWith(QLatin1String("CMake: "))) {
         const QString tgt = target.mid(7).trimmed();
-        const QString buildDir = QDir(outDir).filePath(QStringLiteral("cmake-build"));
+        const QString buildDir = cmakeBuildDirForProject(req.projectDir);
         const QString cmake = QStandardPaths::findExecutable(QStringLiteral("cmake"));
         if (cmake.isEmpty()) {
             plan.error = tr("Manca cmake nel sistema.");
             return plan;
         }
-        const QString binPath = QDir(buildDir).filePath(tgt);
+        writeCMakeFileApiQuery(buildDir);
+        QString binPath;
+        for (const auto &t : parseCMakeFileApiTargets(buildDir)) {
+            if (t.name == tgt && !t.artifactAbsPath.isEmpty()) {
+                binPath = t.artifactAbsPath;
+                break;
+            }
+        }
+        if (binPath.isEmpty())
+            binPath = QDir(buildDir).filePath(tgt);
         plan.binaryToClean = binPath;
+        plan.cmakeBuildDir = buildDir;
+        plan.cmakeTargetName = tgt;
         plan.steps.push_back({cmake, {QStringLiteral("-S"), req.projectDir, QStringLiteral("-B"), buildDir}, req.projectDir});
         plan.steps.push_back({cmake, {QStringLiteral("--build"), buildDir, QStringLiteral("--target"), tgt}, req.projectDir});
         plan.steps.push_back({binPath, {}, req.projectDir});
@@ -322,7 +429,16 @@ void RunController::startStep(int index)
         return;
     }
     m_stepIndex = index;
-    const RunStepSpec &s = m_plan.steps.at(index);
+    RunStepSpec s = m_plan.steps.at(index);
+    // Se è l'ultimo passo di un bersaglio CMake, risolve il percorso ESATTO dell'artefatto dalla File API!
+    if (index == m_plan.steps.size() - 1 && !m_plan.cmakeBuildDir.isEmpty() && !m_plan.cmakeTargetName.isEmpty()) {
+        for (const auto &t : parseCMakeFileApiTargets(m_plan.cmakeBuildDir)) {
+            if (t.name == m_plan.cmakeTargetName && !t.artifactAbsPath.isEmpty()) {
+                s.program = t.artifactAbsPath;
+                break;
+            }
+        }
+    }
     if (!m_term->startProcess(s.program, s.args, s.cwd)) {
         m_running = false;
         m_lastExitCode = 127;

@@ -65,11 +65,16 @@ void QuickOpenDialog::stopIndexing()
     if (m_cancelFlag)
         m_cancelFlag->store(true);
     if (m_rgProc) {
-        m_rgProc->disconnect(this);
-        m_rgProc->kill();
-        m_rgProc->waitForFinished(300);
-        m_rgProc->deleteLater();
+        QProcess *p = m_rgProc;
         m_rgProc = nullptr;
+        p->disconnect(this);
+        if (p->state() == QProcess::NotRunning) {
+            p->deleteLater();
+        } else {
+            p->setParent(nullptr);
+            connect(p, &QProcess::finished, p, &QObject::deleteLater);
+            p->kill();
+        }
     }
 }
 
@@ -250,9 +255,10 @@ void QuickOpenDialog::updateResults()
         m_list->setCurrentRow(0);
     m_list->setUpdatesEnabled(true);
 
-    m_status->setText(m_indexing
-                          ? tr("%1 file trovati (indicizzazione in corso…)").arg(matches.size())
-                          : tr("%1 file trovati su %2").arg(matches.size()).arg(m_allFiles.size()));
+    const int found = int(matches.size());
+    const QString foundStr = (found == 1) ? tr("1 file trovato") : tr("%1 file trovati").arg(found);
+    m_status->setText(m_indexing ? tr("%1 (indicizzazione in corso…)").arg(foundStr)
+                                 : tr("%1 su %2").arg(foundStr).arg(m_allFiles.size()));
 }
 
 void QuickOpenDialog::acceptCurrent()

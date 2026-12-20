@@ -1,5 +1,6 @@
 #include "FileExplorer.h"
 
+#include "ItalianDialogs.h"
 #include "ThemeManager.h"
 
 #include <QDir>
@@ -519,13 +520,12 @@ bool FileExplorer::deletePath(const QString &absPath, bool allowPermanentWithout
 
     // 2) Se il cestino manca, richiede conferma esplicita per l'eliminazione definitiva
     if (!allowPermanentWithoutPrompt) {
-        const auto ans = QMessageBox::warning(
-            this, tr("Eliminazione definitiva"),
-            tr("Il cestino non è disponibile per questo percorso.\n\n"
-               "Eliminare definitivamente «%1»? L'operazione non può essere annullata.")
-                .arg(fi.fileName()),
-            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
-        if (ans != QMessageBox::Yes)
+        if (!ItalianDialogs::askConfirm(
+                this, tr("Eliminazione definitiva"),
+                tr("Il cestino non è disponibile per questo percorso.\n\n"
+                   "Eliminare definitivamente «%1»? L'operazione non può essere annullata.")
+                    .arg(fi.fileName()),
+                tr("Elimina definitivamente"), true, true))
             return false;
     }
 

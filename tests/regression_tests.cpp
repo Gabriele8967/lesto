@@ -1,5 +1,7 @@
 // Test di regressione per i difetti individuati dalla revisione del supervisore.
+#include "BottomPanel.h"
 #include "LatexEditor.h"
+#include "LspClient.h"
 #include "MainWindow.h"
 #include "PtyProcess.h"
 #include "RunController.h"
@@ -12,6 +14,7 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QLabel>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -325,6 +328,94 @@ private slots:
             QVERIFY(t.visibleLineCount() <= TerminalWidget::kMaxScrollbackLines);
             QVERIFY(t.droppedLines() > 0);
         }
+    }
+
+    // Difetto 5: nessuna attesa sincrona (waitForStarted / waitForFinished) nel thread grafico!
+    void defect5_noBlockingWaitOnLspOrSearch()
+    {
+        const QString tmpBase = QDir::cleanPath(QDir::currentPath() + "/../.dev/tmp");
+        QDir().mkpath(tmpBase);
+
+        LspClient client("c", tmpBase);
+        QElapsedTimer tStart;
+        tStart.start();
+        // Anche avviando un processo che ignora SIGTERM, start() e shutdown() NON devono bloccare la UI!
+        client.start("bash", {"-c", "trap '' TERM; sleep 10"});
+        const qint64 startMs = tStart.elapsed();
+        QVERIFY2(startMs < 100, qPrintable(QString("LspClient::start blocked for %1 ms").arg(startMs)));
+
+        QTest::qWait(80);
+        QElapsedTimer tStop;
+        tStop.start();
+        client.shutdown();
+        const qint64 stopMs = tStop.elapsed();
+        QVERIFY2(stopMs < 100, qPrintable(QString("LspClient::shutdown blocked for %1 ms").arg(stopMs)));
+    }
+
+    // Difetto 6: CMake File API con add_subdirectory e RUNTIME_OUTPUT_DIRECTORY personalizzata.
+    void defect6_cmakeFileApiSubdirectoryAndCustomOutputDir()
+    {
+        const QString tmpBase = QDir::cleanPath(QDir::currentPath() + "/../.dev/tmp");
+        QDir().mkpath(tmpBase);
+        QTemporaryDir proj(tmpBase + "/cmake-fapi-XXXXXX");
+        QVERIFY(proj.isValid());
+        QDir d(proj.path());
+        QVERIFY(d.mkpath("app"));
+
+        writeFile(d.filePath("CMakeLists.txt"),
+                  "cmake_minimum_required(VERSION 3.21)\n"
+                  "project(DemoFileApi LANGUAGES C)\n"
+                  "add_subdirectory(app)\n");
+        writeFile(d.filePath("app/CMakeLists.txt"),
+                  "add_executable(sub_app main.c)\n"
+                  "set_target_properties(sub_app PROPERTIES RUNTIME_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}/bin/custom\")\n");
+        writeFile(d.filePath("app/main.c"),
+                  "#include <stdio.h>\n"
+                  "int main(void) { printf(\"CMAKE_FAPI_OK\\n\"); return 0; }\n");
+
+        // 1) Rilevamento bersagli tramite CMake File API deve trovare sub_app definito nella sottocartella!
+        const QStringList targets = RunController::detectProjectTargets(proj.path(), "c");
+        QVERIFY2(targets.contains("CMake: sub_app"), qPrintable("Targets trovati: " + targets.join(", ")));
+
+        // 2) Esecuzione F5 deve trovare ed eseguire bin/custom/sub_app!
+        BottomPanel bp;
+        bp.resize(800, 300);
+        bp.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&bp));
+        RunController rc(&bp);
+        RunRequest req;
+        req.languageId = "c";
+        req.filePath = d.filePath("app/main.c");
+        req.projectDir = proj.path();
+        req.selectedTarget = "CMake: sub_app";
+        rc.run(req);
+        QVERIFY2(spinUntil([&] { return !rc.isRunning() && bp.runTerminal()->plainText().contains("CMAKE_FAPI_OK"); }, 15000),
+                 qPrintable("Output CMake run: " + bp.runTerminal()->plainText()));
+        QCOMPARE(rc.lastExitCode(), 0);
+    }
+
+    // Difetto 7: singolare/plurale italiano in SearchPanel ("1 risultato in 1 file").
+    void defect7_italianSingularPlural()
+    {
+        const QString tmpBase = QDir::cleanPath(QDir::currentPath() + "/../.dev/tmp");
+        QDir().mkpath(tmpBase);
+        QTemporaryDir proj(tmpBase + "/it-search-XXXXXX");
+        QVERIFY(proj.isValid());
+        writeFile(proj.path() + "/uno.txt", "parola_unica_xyz\n");
+
+        SearchPanel sp;
+        sp.setRootPath(proj.path());
+        sp.startSearch("parola_unica_xyz");
+        QVERIFY(spinUntil([&] { return !sp.isSearching() && sp.matchCount() == 1; }, 4000));
+        QLabel *statusLbl = nullptr;
+        for (QLabel *l : sp.findChildren<QLabel *>()) {
+            if (l->text().contains("risultat")) {
+                statusLbl = l;
+                break;
+            }
+        }
+        QVERIFY(statusLbl != nullptr);
+        QCOMPARE(statusLbl->text(), QString("1 risultato in 1 file"));
     }
 };
 

@@ -1,5 +1,6 @@
 #include "GitPanel.h"
 
+#include "ItalianDialogs.h"
 #include "ThemeManager.h"
 
 #include <QDialog>
@@ -321,11 +322,10 @@ void GitPanel::triggerPublish(bool skipConfirmDialog)
     const QString dest = st.upstream.isEmpty() ? QStringLiteral("origin/") + branch : st.upstream;
 
     if (!skipConfirmDialog) {
-        const auto ans = QMessageBox::question(
-            this, tr("Pubblica modifiche"),
-            tr("Pubblicare il ramo locale «%1» su «%2»?\n(Push normale, mai forzato.)").arg(branch, dest),
-            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes);
-        if (ans != QMessageBox::Yes)
+        if (!ItalianDialogs::askConfirm(
+                this, tr("Pubblica modifiche"),
+                tr("Pubblicare il ramo locale «%1» su «%2»?\n(Push normale, mai forzato.)").arg(branch, dest),
+                tr("Pubblica"), false, false))
             return;
     }
 
@@ -440,6 +440,7 @@ void GitPanel::openCloneDialog()
     vl->addLayout(form);
 
     auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    ItalianDialogs::localizeButtonBox(bb);
     connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     vl->addWidget(bb);

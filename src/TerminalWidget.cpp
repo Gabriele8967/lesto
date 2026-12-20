@@ -889,9 +889,11 @@ void TerminalWidget::updateDroppedBanner()
     const qint64 dropped = droppedLines();
     if (dropped > 0) {
         m_droppedBanner->setText(
-            tr("Output troncato: %1 righe precedenti scartate (limite storico %2 righe).")
-                .arg(dropped)
-                .arg(kMaxScrollbackLines));
+            dropped == 1
+                ? tr("Output troncato: 1 riga precedente scartata (limite storico %1 righe).").arg(kMaxScrollbackLines)
+                : tr("Output troncato: %1 righe precedenti scartate (limite storico %2 righe).")
+                      .arg(dropped)
+                      .arg(kMaxScrollbackLines));
         m_droppedBanner->show();
     } else {
         m_droppedBanner->hide();

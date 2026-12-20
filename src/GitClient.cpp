@@ -20,8 +20,9 @@ GitClient::~GitClient()
     for (QProcess *p : procs) {
         p->disconnect(this);
         if (p->state() != QProcess::NotRunning) {
+            p->setParent(nullptr);
+            connect(p, &QProcess::finished, p, &QObject::deleteLater);
             p->kill();
-            p->waitForFinished(500);
         }
     }
 }
