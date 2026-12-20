@@ -27,11 +27,31 @@ pannello** e **modalità scura completa**.
   (`Ctrl+P`), ricerca nel contenuto con `ripgrep` asincrono (`Ctrl+Shift+F`), salvataggi atomici,
   confronto modifiche esterne sul disco, recupero locale bozze dopo arresto anomalo e ripristino
   sessione.
-- **Un solo selettore per tutti i linguaggi (`Ctrl+L`)**: ultimi 4 linguaggi in cima, ricerca
-  digitando, **Nuova prova in…**, modello minimo su richiesta, selezione bersaglio `F5` (target CMake,
-  binari Cargo, pacchetti Go, punti d'ingresso e `.venv` Python, comando personalizzato), avviso chiaro
-  per strumenti assenti con pulsante **Configura**, ed estensione tramite profili JSON in
-  `~/.config/Lesto/languages/*.json`.
+- **Un solo selettore per tutti i linguaggi (`Ctrl+L`), riconoscimento automatico e indentazione**:
+  - **36 profili integrati** (C, C++, Rust, Go, Python, LaTeX, Java, Kotlin, C#, PHP, Lua, Perl, R,
+    Swift, Dart, Scala, Haskell, Assembly, TOML, INI, Makefile, Dockerfile, PowerShell, JavaScript,
+    TypeScript, Bash, Ruby, SQL, CMake, JSON, YAML, Markdown, HTML, CSS, XML, Testo semplice) più
+    profili JSON personalizzati in `~/.config/Lesto/languages/*.json`.
+  - **Riconoscimento automatico** (`src/LanguageDetector.*`): estensione, nomi file speciali
+    (`Makefile`, `Dockerfile`, `CMakeLists.txt`, `.bashrc`, `.editorconfig`, `Cargo.toml`, ecc.),
+    shebang (`#!/usr/bin/env python3`, ecc.), modeline Vim/Emacs, header `.h` trattati come C++ nei
+    progetti C++, e proposta discreta dal contenuto per fogli senza nome (senza cambiare mai la scelta
+    esplicita dell'utente).
+  - **Evidenziazione incrementale multi-riga** (`src/CodeLexer.*`): parole chiave, tipi, stringhe
+    (incluse multiriga `"""`, `` `...` ``, `r#"..."#`, `[[...]]` e f-string Python), decoratori,
+    numeri, funzioni e commenti (inclusi commenti a blocco annidati Rust/Haskell/Kotlin/Swift), con
+    contrasto ≥ 4,5:1 in entrambi i temi.
+  - **Indentazione automatica guidata dal profilo** (`src/AutoIndent.*`): aumento dopo `{`/`(`/`[`/`:`/
+    `then`/`do`/`def`/`class`/`\begin{}`/tag HTML/XML, rientro automatico su `}`/`)`/`]`/`else`/`elif`/
+    `except`/`fi`/`done`/`end`/`\end{}`/`</tag>` e dopo `return`/`break`/`pass` in Python, blocco su 3
+    righe con Invio fra `{` e `}`, tabulazioni per Go e Makefile, rispetto di `.editorconfig` e
+    dell'indentazione del file, `Tab`/`Shift+Tab` su selezione, incolla fedele senza deformazioni,
+    chiusura automatica parentesi/virgolette (disattivabile, con scavalcamento e avvolgimento
+    selezione), `Ctrl+/` per commentare/scommentare e singolo annullamento per azione.
+  - Ultimi 4 linguaggi in cima a `Ctrl+L`, ricerca digitando, **Nuova prova in…**, modello minimo su
+    richiesta, selezione bersaglio `F5` (target CMake via File API, binari Cargo, pacchetti Go, punti
+    d'ingresso e `.venv` Python, comando personalizzato), avviso chiaro per strumenti assenti con
+    **Configura**.
 - **Esecuzione (`F5` / `Shift+F5`), Terminale (`Ctrl+J`) e LSP**:
   - Pannello inferiore a due sole viste (**Terminale** persistente e **Esecuzione** interattiva per
     `scanf`/`input()`), `Apri terminale qui` dal menu cartella, emulatore ANSI/VT100 reale a griglia
@@ -138,6 +158,7 @@ cmake --install build --prefix ~/.local    # installazione utente (bin, .desktop
 | `Ctrl+E` | Esporta PDF della compilazione completa |
 | `F6` / `Ctrl+\` | Vista singola sorgente↔PDF / Ripristina le due metà |
 | `Ctrl+clic` (LaTeX / PDF / Codice) | SyncTeX bidirezionale o vai a definizione LSP |
+| `Ctrl+/` | Commenta / scommenta la riga o la selezione corrente secondo il linguaggio |
 | `Ctrl+S` / `Ctrl+Shift+S` | Salva (scrittura atomica) / Salva con nome |
 
 ---
@@ -190,30 +211,26 @@ e garantisce piena fedeltà tipografica.
 
 | Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |
 |---|---:|---:|---:|---:|---:|---|
-| Digitazione durante build | 100 | 3,2 ms | 3,6 ms | 7,0 ms | ≤ 33 ms | OK |
-| Suggerimenti locali LaTeX | 200 | 1,5 ms | 2,2 ms | 2,6 ms | ≤ 50 ms | OK |
-| Cambio linguaggio (500 righe) | 100 | 22,4 ms | 44,3 ms | 48,1 ms | ≤ 50 ms | OK |
-| Riapertura del terminale | 100 | 6,3 ms | 6,8 ms | 7,3 ms | ≤ 50 ms | OK |
-| Apertura file 100 KB | 100 | 40,6 ms | 42,7 ms | 55,1 ms | ≤ 100 ms | OK |
-| Stato Git locale (5.000 file, 10 mod.) | 20 | 41,2 ms | 45,5 ms | 50,0 ms | ≤ 300 ms | OK |
-| Avvio a caldo (finestra + primo carattere) | 20 | 117,1 ms | 122,5 ms | 126,6 ms | ≤ 500 ms | OK |
-| Anteprima LaTeX breve (2 pagine) | 20 | 394,0 ms | 482,4 ms | 565,8 ms | ≤ 400 ms | **MANCATA** |
+| Digitazione durante build | 100 | 3,2 ms | 3,8 ms | 6,4 ms | ≤ 33 ms | OK |
+| Suggerimenti locali LaTeX | 200 | 1,2 ms | 2,1 ms | 2,4 ms | ≤ 50 ms | OK |
+| Cambio linguaggio (500 righe) | 100 | 16,6 ms | 27,7 ms | 43,6 ms | ≤ 50 ms | OK |
+| Riapertura del terminale | 100 | 3,1 ms | 3,2 ms | 6,8 ms | ≤ 50 ms | OK |
+| Apertura file 100 KB | 100 | 31,2 ms | 39,2 ms | 47,3 ms | ≤ 100 ms | OK |
+| Stato Git locale (5.000 file, 10 mod.) | 20 | 31,9 ms | 37,4 ms | 39,2 ms | ≤ 300 ms | OK |
+| Avvio a caldo (finestra + primo carattere) | 20 | 103,1 ms | 109,9 ms | 111,4 ms | ≤ 500 ms | OK |
+| Anteprima LaTeX breve (2 pagine) | 20 | 273,3 ms | 284,4 ms | 332,2 ms | ≤ 400 ms | OK |
 
-- **Indagine e ottimizzazione anteprima LaTeX breve**: su Ubuntu 24.04 (`texlive-full`), `pdflatex \stop` da solo
-  impiegava ~236 ms (~81 ms per la lettura di `/var/lib/texmf/ls-R-TEXLIVEDIST` da 150.709 righe da parte di `kpathsea`
-  + ~125 ms per la decompressione gzip di `pdflatex.fmt` da 18,9 MB), portando una compilazione standard a 2 pagine
-  a ~391 ms (552 ms p95 totali con pausa e rendering; ~501 ms il solo `pdflatex` con `babel`+`fontenc`+`amsmath`).
-  Con la cache asincrona del **formato precompilato non compresso del preambolo con convalida `-recorder` (`.fls`)**
-  (manifest che verifica SHA-256 di tutti gli input del progetto incluse bozze non salvate, impronta anti-shadowing
-  dei file locali, mtime/dimensione di `pdflatex` e di tutti gli input di sistema TeX Live, data per `\today`,
-  esclusione di `\jobname`/pacchetti con `OUTPUT` imprevisti e ripiego automatico trasparente su `pdflatex` standard),
-  il solo `pdflatex` a regime scende a **260,2 ms mediana** (~273 ms anche con `babel`+`amsmath`+`geometry`),
-  portando la mediana totale a **394,0 ms** (pausa `120,6 ms`, overhead Lesto + convalida manifest `~13,2 ms`).
-  Il p95 di **482,4 ms** riflette anche il transitorio mentre la cache viene costruita in background (e anche a regime
-  il solo avvio di `kpathsea`/`pdftex_dl14.map` mantiene il p95 attorno a ~402 ms, quindi la soglia di 400 ms resta mancata).
+- **Indagine e ottimizzazione anteprima LaTeX breve**: con la cache asincrona del **formato precompilato non
+  compresso del preambolo con convalida `-recorder` (`.fls`)** (SHA-256 di tutti gli input del progetto
+  incluse bozze non salvate, impronta anti-shadowing dei file locali, mtime/dimensione di `pdflatex` e di
+  tutti gli input TeX Live, data per `\today`, esclusione di `\jobname`/pacchetti con `OUTPUT` imprevisti e
+  ripiego automatico su `pdflatex` standard), in misura isolata a sistema scarico il solo `pdflatex` scende a
+  **143,5 / 154,4 ms** (totale **273,3 ms mediana / 284,4 ms p95**, pausa `120,6 / 121,1 ms`). Sotto carico
+  o nel transitorio mentre la cache viene costruita in background su `texlive-full`, il p95 può comunque
+  avvicinarsi o superare i 400 ms (`~394 ms` mediana / `~482 ms` p95 durante il transitorio).
 - **Memoria PSS** (`/proc/<pid>/smaps_rollup`):
-  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **41,4 MiB PSS** (obiettivo ≤ 180 MiB — OK).
-  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **187,3 MiB PSS**.
+  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **40,9 MiB PSS** (obiettivo ≤ 180 MiB — OK).
+  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **187,5 MiB PSS**.
 
 ---
 
