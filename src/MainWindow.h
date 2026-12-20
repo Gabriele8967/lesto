@@ -20,6 +20,7 @@ class PdfView;
 class QuickOpenDialog;
 class RunController;
 class SearchPanel;
+class SyncTexRunner;
 
 class QActionGroup;
 class QLabel;
@@ -115,6 +116,14 @@ public:
     void exportPdf(); // Ctrl+E
     void openSampleLatexDocument();
 
+    // Fase 3: LaTeX multi-file & SyncTeX (pubblici anche per test).
+    void syncTexForwardAt(int line1Based, int col0Based, bool isAutomatic = false);
+    void syncTexInverseAt(int page1Based, double xPt, double yPt);
+    void setRememberedLatexMain(const QString &chapterRelPath, const QString &mainRelPath);
+    QString currentLatexMainRelPath() const { return m_preview->mainRelPath(); }
+    bool isSyncTexMapStale() const;
+    SyncTexRunner *syncTex() const { return m_syncTex; }
+
 signals:
     void fileOpened();
     void projectOpened(const QString &dirPath);
@@ -150,6 +159,9 @@ private:
     void showDetails();
     void finishExport(const CompileResult &r);
     void loadBibKeysForTab(EditorTab *tab);
+    void configureLatexProjectForTab(EditorTab *tab, bool interactiveAmbiguity = true);
+    void chooseLatexMainDocumentInteractive();
+    void updateSyncTexStaleIndicator();
     void setTrusted(bool trusted);
     void toggleSingleView();
     void scheduleDraftAutosave();
@@ -171,6 +183,7 @@ private:
     PreviewController *m_preview = nullptr;
     RunController *m_runner = nullptr;
     LspManager *m_lsp = nullptr;
+    SyncTexRunner *m_syncTex = nullptr;
     QFileSystemWatcher m_fileWatcher;
     QTimer m_draftTimer;
     QTimer m_lspChangeTimer;
@@ -194,6 +207,7 @@ private:
     QWidget *m_pdfHeader = nullptr;
     PdfView *m_pdf = nullptr;
     QToolButton *m_invertPdfBtn = nullptr;
+    QToolButton *m_syncStaleBtn = nullptr;
     QToolButton *m_statusChip = nullptr;
     QLabel *m_pdfInfo = nullptr;
 
@@ -247,6 +261,8 @@ private:
     CompileResult m_lastResult;
     double m_lastVisibleMs = -1;
     quint64 m_lastShownRev = 0;
+    QString m_displayedPdfPath;
+    quint64 m_latexGlobalRev = 0;
     bool m_exportRequested = false;
     QString m_exportPathOverride;
     ViewMode m_viewMode = ViewMode::Split;

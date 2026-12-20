@@ -8,12 +8,14 @@
 #include "LanguageSelector.h"
 #include "LatexContext.h"
 #include "LatexEditor.h"
+#include "LatexProject.h"
 #include "LspClient.h"
 #include "PdfView.h"
 #include "QuickOpenDialog.h"
 #include "RunController.h"
 #include "SearchPanel.h"
 #include "SessionManager.h"
+#include "SyncTex.h"
 #include "TerminalWidget.h"
 #include "TimingLog.h"
 
@@ -62,9 +64,28 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
     m_preview = new PreviewController(this);
     m_lsp = new LspManager(this);
+    m_syncTex = new SyncTexRunner(this);
     buildUi();
     buildMenus();
     m_runner = new RunController(m_bottomPanel, this);
+
+    connect(m_syncTex, &SyncTexRunner::forwardReady, this, [this](const SyncTexForwardResult &r) {
+        if (r.ok) {
+            m_pdf->highlightPdfRect(r.page1Based, r.pdfPointRect, true);
+            statusBar()->showMessage(tr("SyncTeX: pagina %1").arg(r.page1Based), 2500);
+        } else if (!r.error.isEmpty()) {
+            statusBar()->showMessage(r.error, 3000);
+        }
+    });
+    connect(m_syncTex, &SyncTexRunner::inverseReady, this, [this](const SyncTexInverseResult &r) {
+        if (r.ok && QFileInfo::exists(r.absSourcePath)) {
+            openFile(r.absSourcePath, m_trusted, false, r.line1Based, r.col0Based);
+            statusBar()->showMessage(tr("SyncTeX: %1, riga %2").arg(QFileInfo(r.absSourcePath).fileName()).arg(r.line1Based), 2500);
+        } else if (!r.error.isEmpty()) {
+            statusBar()->showMessage(r.error, 3000);
+        }
+    });
+    connect(m_pdf, &PdfView::syncTexClicked, this, &MainWindow::syncTexInverseAt);
 
     connect(m_lsp, &LspManager::diagnosticsReady, this, [this](const QString &absPath, const QVector<EditorDiagnostic> &diags) {
         const int idx = findTabByPath(absPath);
@@ -99,6 +120,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
         EditorTab *t = activeTab();
         return (t && t->editor) ? t->editor->utf8Text() : QByteArray();
     });
+    m_preview->setOverlaysProvider([this] { return openLatexOverlays(); });
 
     connect(m_preview, &PreviewController::stateChanged, this, &MainWindow::refreshStatus);
     connect(m_preview, &PreviewController::resultReady, this, &MainWindow::onResult);
@@ -111,6 +133,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     connect(m_pdf, &PdfView::revisionShown, this, [this](quint64 rev, double editedAt, double shownAt) {
         m_lastShownRev = rev;
         m_lastVisibleMs = editedAt > 0 ? shownAt - editedAt : -1;
+        updateSyncTexStaleIndicator();
         refreshStatus();
     });
     connect(m_pdf->verticalScrollBar(), &QScrollBar::valueChanged, this, &MainWindow::refreshStatus);
@@ -373,6 +396,12 @@ void MainWindow::buildUi()
     m_statusChip->setToolTip(tr("Clic per i dettagli della compilazione"));
     connect(m_statusChip, &QToolButton::clicked, this, &MainWindow::showDetails);
     hl->addWidget(m_statusChip);
+    m_syncStaleBtn = new QToolButton;
+    m_syncStaleBtn->setText(tr("Mappa SyncTeX vecchia · Aggiorna"));
+    m_syncStaleBtn->setToolTip(tr("Il sorgente è cambiato dopo l'ultimo PDF: clicca per aggiornare SyncTeX"));
+    m_syncStaleBtn->hide();
+    connect(m_syncStaleBtn, &QToolButton::clicked, this, [this] { m_preview->requestDraftNow(); });
+    hl->addWidget(m_syncStaleBtn);
     hl->addStretch();
     m_invertPdfBtn = new QToolButton;
     m_invertPdfBtn->setText(tr("Inverti pagina"));
@@ -854,7 +883,7 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
     if (tab->editor->isLatex()) {
         const QString viewKey = "view/" + QString::fromUtf8(fi.absolutePath().toUtf8().toBase64());
         setViewMode(ViewMode(settings.value(viewKey, int(ViewMode::Split)).toInt()));
-        m_preview->setProject(fi.absolutePath(), fi.fileName());
+        configureLatexProjectForTab(tab, true);
     }
 
     // Lettura asincrona nel lavoratore (spec §7)
@@ -877,6 +906,7 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         watchFile(absPath);
 
         if (tab == activeTab() && tab->editor->isLatex()) {
+            configureLatexProjectForTab(tab, false);
             loadBibKeysForTab(tab);
             m_preview->notifyEdit(tab->editor->revision());
             m_preview->requestDraftNow();
@@ -980,14 +1010,7 @@ void MainWindow::onCurrentTabChanged(int index)
     updateLatexVisibilityForCurrentTab();
 
     if (tab->editor->isLatex() && tab->loaded) {
-        if (!tab->filePath.isEmpty()) {
-            const QFileInfo fi(tab->filePath);
-            m_preview->setProject(fi.absolutePath(), fi.fileName());
-        } else {
-            const QString scratchDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/lesto/scratch");
-            QDir().mkpath(scratchDir);
-            m_preview->setProject(scratchDir, tab->draftId + QStringLiteral(".tex"));
-        }
+        configureLatexProjectForTab(tab, false);
         loadBibKeysForTab(tab);
         m_preview->notifyEdit(tab->editor->revision());
         m_preview->requestDraftNow();
@@ -1099,7 +1122,9 @@ void MainWindow::onEditorRevisionChanged(EditorTab *tab, quint64 rev)
     scheduleDraftAutosave();
     if (tab == activeTab()) {
         if (tab->editor->isLatex()) {
+            ++m_latexGlobalRev;
             m_preview->notifyEdit(rev);
+            updateSyncTexStaleIndicator();
             refreshStatus();
         }
         if (!tab->filePath.isEmpty())
@@ -1442,6 +1467,8 @@ void MainWindow::openLanguageSelector()
             if (EditorTab *t = activeTab(); t && t->editor->isLatex())
                 m_preview->requestDraftNow();
         });
+        connect(m_langPopup, &LanguageSelectorPopup::latexMainFileChooseRequested, this,
+                &MainWindow::chooseLatexMainDocumentInteractive);
         connect(m_langPopup, &LanguageSelectorPopup::runTargetSelected, this, [this](const QString &target) {
             if (EditorTab *t = activeTab()) {
                 t->runTarget = target;
@@ -1643,7 +1670,7 @@ void MainWindow::wireEditorSignals(EditorTab *tab)
             });
     connect(tab->editor, &LatexEditor::ctrlClicked, this, [this, tab](int line1, int byteCol) {
         if (tab->editor->isLatex()) {
-            // Fase 3: SyncTeX forward sarà collegato qui
+            syncTexForwardAt(line1, byteCol, false);
             return;
         }
         if (tab->filePath.isEmpty() || !m_trusted)
@@ -1825,25 +1852,160 @@ void MainWindow::loadBibKeysForTab(EditorTab *tab)
 {
     if (!tab || !tab->editor || tab->filePath.isEmpty())
         return;
-    const QStringList files = LatexContext::bibliographyFiles(tab->editor->text());
-    const QString dir = QFileInfo(tab->filePath).absolutePath();
-    auto *watcher = new QFutureWatcher<QStringList>(this);
+    const QString projDir = m_preview->projectDir().isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_preview->projectDir();
+    const QString mainRel = m_preview->mainRelPath().isEmpty() ? QFileInfo(tab->filePath).fileName() : m_preview->mainRelPath();
+    const QHash<QString, QByteArray> overlays = openLatexOverlays();
+    auto *watcher = new QFutureWatcher<LatexProjectIndex>(this);
     QPointer<LatexEditor> edGuard(tab->editor);
-    connect(watcher, &QFutureWatcher<QStringList>::finished, this, [watcher, edGuard] {
+    connect(watcher, &QFutureWatcher<LatexProjectIndex>::finished, this, [watcher, edGuard] {
         watcher->deleteLater();
-        if (edGuard)
-            edGuard->setBibKeys(watcher->result());
+        if (!edGuard)
+            return;
+        const LatexProjectIndex idx = watcher->result();
+        edGuard->setBibKeys(idx.bibKeys);
+        edGuard->setProjectLabels(idx.labels);
     });
-    watcher->setFuture(QtConcurrent::run([files, dir] {
-        QStringList keys;
-        for (const QString &f : files) {
-            QFile file(QDir(dir).filePath(f));
-            if (file.open(QIODevice::ReadOnly))
-                keys << LatexContext::bibKeys(QString::fromUtf8(file.readAll()));
-        }
-        keys.removeDuplicates();
-        return keys;
+    watcher->setFuture(QtConcurrent::run([projDir, mainRel, overlays] {
+        return LatexProject::indexProject(projDir, mainRel, overlays);
     }));
+}
+
+QHash<QString, QByteArray> MainWindow::openLatexOverlays() const
+{
+    QHash<QString, QByteArray> overlays;
+    const QString projDir = m_preview->projectDir();
+    if (projDir.isEmpty())
+        return overlays;
+    const QDir dir(projDir);
+    for (const EditorTab *t : m_tabList) {
+        if (!t || !t->editor || !t->loaded)
+            continue;
+        if (t->filePath.isEmpty()) {
+            if (t == activeTab() && t->editor->isLatex())
+                overlays.insert(m_preview->mainRelPath(), t->editor->utf8Text());
+            continue;
+        }
+        const QString rel = QDir::cleanPath(dir.relativeFilePath(t->filePath));
+        if (!rel.startsWith(QLatin1String("..")))
+            overlays.insert(rel, t->editor->utf8Text());
+    }
+    return overlays;
+}
+
+void MainWindow::setRememberedLatexMain(const QString &chapterRelPath, const QString &mainRelPath)
+{
+    if (m_projectDir.isEmpty() || chapterRelPath.isEmpty() || mainRelPath.isEmpty())
+        return;
+    QSettings s;
+    const QString key = QStringLiteral("latexRoot/%1/%2")
+                            .arg(QString::fromUtf8(m_projectDir.toUtf8().toBase64()), chapterRelPath);
+    s.setValue(key, mainRelPath);
+}
+
+void MainWindow::configureLatexProjectForTab(EditorTab *tab, bool interactiveAmbiguity)
+{
+    if (!tab || !tab->editor || !tab->editor->isLatex())
+        return;
+    if (tab->filePath.isEmpty()) {
+        const QString scratchDir =
+            QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/lesto/scratch");
+        QDir().mkpath(scratchDir);
+        m_preview->setProject(scratchDir, tab->draftId + QStringLiteral(".tex"));
+        return;
+    }
+
+    const QFileInfo fi(tab->filePath);
+    const QString projDir = (!m_projectDir.isEmpty() && fi.absoluteFilePath().startsWith(QDir(m_projectDir).absolutePath() + '/'))
+                                ? m_projectDir
+                                : fi.absolutePath();
+    const QString relChapter = QDir::cleanPath(QDir(projDir).relativeFilePath(fi.absoluteFilePath()));
+
+    QSettings s;
+    const QString key = QStringLiteral("latexRoot/%1/%2")
+                            .arg(QString::fromUtf8(projDir.toUtf8().toBase64()), relChapter);
+    const QString remembered = s.value(key).toString();
+
+    const LatexRootResolution res = LatexProject::resolveMainDocument(projDir, fi.absoluteFilePath(), remembered);
+    QString chosenMain = res.mainRelPath;
+
+    if (res.needsUserChoice && interactiveAmbiguity && res.candidateRoots.size() > 1) {
+        bool ok = false;
+        const QString picked = QInputDialog::getItem(
+            this, tr("Scegli il documento principale"),
+            tr("Più documenti includono «%1».\nQuale documento principale compilare? (La scelta verrà ricordata)")
+                .arg(relChapter),
+            res.candidateRoots, 0, false, &ok);
+        if (ok && !picked.isEmpty()) {
+            chosenMain = picked;
+            s.setValue(key, chosenMain);
+        }
+    }
+
+    if (m_preview->projectDir() != projDir || m_preview->mainRelPath() != chosenMain)
+        m_preview->setProject(projDir, chosenMain);
+}
+
+void MainWindow::chooseLatexMainDocumentInteractive()
+{
+    EditorTab *t = activeTab();
+    if (!t || t->filePath.isEmpty())
+        return;
+    const QString projDir = m_preview->projectDir().isEmpty() ? QFileInfo(t->filePath).absolutePath() : m_preview->projectDir();
+    const QString picked = QFileDialog::getOpenFileName(this, tr("Scegli documento principale LaTeX"), projDir,
+                                                        tr("LaTeX (*.tex)"));
+    if (picked.isEmpty())
+        return;
+    const QString relMain = QDir::cleanPath(QDir(projDir).relativeFilePath(picked));
+    const QString relChap = QDir::cleanPath(QDir(projDir).relativeFilePath(t->filePath));
+    setRememberedLatexMain(relChap, relMain);
+    m_preview->setProject(projDir, relMain);
+    loadBibKeysForTab(t);
+    m_preview->requestDraftNow();
+}
+
+bool MainWindow::isSyncTexMapStale() const
+{
+    const EditorTab *t = activeTab();
+    if (!t || !t->editor || !t->editor->isLatex() || !m_pdf->hasDocument())
+        return false;
+    return m_pdf->displayedRevision() != t->editor->revision();
+}
+
+void MainWindow::updateSyncTexStaleIndicator()
+{
+    if (!m_syncStaleBtn)
+        return;
+    // Mostra solo se esiste già un PDF ma la revisione mostrata è superata e non si sta compilando
+    const bool stale = isSyncTexMapStale() && m_preview->state() == PreviewController::State::Idle;
+    m_syncStaleBtn->setVisible(stale);
+}
+
+void MainWindow::syncTexForwardAt(int line1Based, int col0Based, bool isAutomatic)
+{
+    EditorTab *t = activeTab();
+    if (!t || !t->editor || !t->editor->isLatex() || t->filePath.isEmpty() || m_displayedPdfPath.isEmpty())
+        return;
+    // Regola §6.6: lo scorrimento manuale ha precedenza sul movimento automatico
+    if (isAutomatic && m_pdf->manualScrollActive())
+        return;
+    if (isSyncTexMapStale()) {
+        updateSyncTexStaleIndicator();
+        statusBar()->showMessage(tr("La mappa SyncTeX si riferisce alla revisione precedente: aggiorna per precisione esatta."), 4000);
+    }
+    m_syncTex->forwardSearch(m_preview->projectDir(), m_preview->mirrorSrcDir(),
+                             m_displayedPdfPath, t->filePath, line1Based, col0Based);
+}
+
+void MainWindow::syncTexInverseAt(int page1Based, double xPt, double yPt)
+{
+    if (m_displayedPdfPath.isEmpty())
+        return;
+    if (isSyncTexMapStale()) {
+        updateSyncTexStaleIndicator();
+        statusBar()->showMessage(tr("Mappa SyncTeX riferita alla revisione precedente: puoi aggiornarla dalla barra del PDF."), 4000);
+    }
+    m_syncTex->inverseSearch(m_preview->projectDir(), m_preview->mirrorSrcDir(),
+                             m_displayedPdfPath, page1Based, xPt, yPt);
 }
 
 void MainWindow::openSampleLatexDocument()
@@ -1878,6 +2040,7 @@ void MainWindow::onResult(const CompileResult &r)
     LatexEditor *ed = editor();
     if (r.ok) {
         m_lastFailed = false;
+        m_displayedPdfPath = r.pdfPath;
         m_pdf->showRevision(r.pdfPath, r.rev, r.editedAt);
         if (ed)
             ed->clearErrors();

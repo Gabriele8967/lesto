@@ -134,7 +134,18 @@ void PreviewController::onDebounce()
     Job job;
     job.kind = CompileResult::Draft;
     job.rev = m_latestRev;
-    job.text = m_source();
+    if (m_overlaysProvider) {
+        job.overlays = m_overlaysProvider();
+        if (job.overlays.contains(m_mainRel)) {
+            job.text = job.overlays.value(m_mainRel);
+        } else {
+            QFile mf(QDir(m_projectDir).filePath(m_mainRel));
+            job.text = mf.open(QIODevice::ReadOnly) ? mf.readAll() : m_source();
+        }
+    } else {
+        job.text = m_source();
+        job.overlays.insert(m_mainRel, job.text);
+    }
     job.editedAt = m_lastEditAt;
     job.requestedAt = Clock::nowMs();
     m_lastQueuedRev = job.rev;
@@ -148,7 +159,18 @@ void PreviewController::requestFull()
     Job job;
     job.kind = CompileResult::Full;
     job.rev = m_latestRev;
-    job.text = m_source();
+    if (m_overlaysProvider) {
+        job.overlays = m_overlaysProvider();
+        if (job.overlays.contains(m_mainRel)) {
+            job.text = job.overlays.value(m_mainRel);
+        } else {
+            QFile mf(QDir(m_projectDir).filePath(m_mainRel));
+            job.text = mf.open(QIODevice::ReadOnly) ? mf.readAll() : m_source();
+        }
+    } else {
+        job.text = m_source();
+        job.overlays.insert(m_mainRel, job.text);
+    }
     job.editedAt = m_lastEditAt;
     job.requestedAt = Clock::nowMs();
     enqueue(std::move(job));
@@ -208,7 +230,9 @@ void PreviewController::startNext()
 
     // 1) Copia privata, nel lavoratore.
     auto mirror = m_mirror;
-    QHash<QString, QByteArray> overlays{{m_mainRel, a.job.text}};
+    QHash<QString, QByteArray> overlays = a.job.overlays.isEmpty()
+                                              ? QHash<QString, QByteArray>{{m_mainRel, a.job.text}}
+                                              : a.job.overlays;
     const QString outDir = a.outDir;
     auto *watcher = new QFutureWatcher<ProjectMirror::Stats>(this);
     const quint64 serial = a.serial;

@@ -34,6 +34,7 @@ add_library(lesto_core STATIC
   src/LanguageSelector.cpp
   src/LatexContext.cpp
   src/LatexEditor.cpp
+  src/LatexProject.cpp
   src/LogParser.cpp
   src/LspClient.cpp
   src/MainWindow.cpp
@@ -45,6 +46,7 @@ add_library(lesto_core STATIC
   src/RunController.cpp
   src/SearchPanel.cpp
   src/SessionManager.cpp
+  src/SyncTex.cpp
   src/TerminalWidget.cpp
   src/ThemeManager.cpp
   src/TimingLog.cpp
@@ -88,5 +90,9 @@ add_executable(phase2_tests tests/phase2_tests.cpp)
 target_link_libraries(phase2_tests PRIVATE lesto_core Qt6::Test)
 add_test(NAME phase2_tests COMMAND phase2_tests)
 
-set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests PROPERTIES
+add_executable(phase3_tests tests/phase3_tests.cpp)
+target_link_libraries(phase3_tests PRIVATE lesto_core Qt6::Test)
+add_test(NAME phase3_tests COMMAND phase3_tests)
+
+set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

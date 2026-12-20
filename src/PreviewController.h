@@ -58,9 +58,12 @@ public:
     QString projectDir() const { return m_projectDir; }
     QString mainRelPath() const { return m_mainRel; }
     QString cacheDir() const { return m_cacheDir; }
+    QString mirrorSrcDir() const { return m_cacheDir.isEmpty() ? QString() : m_cacheDir + QStringLiteral("/src"); }
 
-    // Funzione che restituisce il testo corrente del documento (chiamata nel thread grafico).
+    // Funzione che restituisce il testo corrente del documento principale (chiamata nel thread grafico).
     void setSourceProvider(std::function<QByteArray()> provider) { m_source = std::move(provider); }
+    // Funzione che restituisce tutte le bozze aperte (relPath → UTF-8) per progetti multi-file (spec §6).
+    void setOverlaysProvider(std::function<QHash<QString, QByteArray>()> provider) { m_overlaysProvider = std::move(provider); }
 
     // Da chiamare a ogni modifica del testo con la nuova revisione.
     void notifyEdit(quint64 rev);
@@ -104,6 +107,7 @@ private:
         CompileResult::Kind kind = CompileResult::Draft;
         quint64 rev = 0;
         QByteArray text;
+        QHash<QString, QByteArray> overlays;
         double editedAt = 0;
         double requestedAt = 0;
     };
@@ -121,6 +125,7 @@ private:
 
     QString m_projectDir, m_mainRel, m_cacheDir;
     std::function<QByteArray()> m_source;
+    std::function<QHash<QString, QByteArray>()> m_overlaysProvider;
     std::shared_ptr<ProjectMirror> m_mirror;
     QThreadPool m_pool; // un solo lavoratore: sincronizzazione e post-elaborazione in ordine
 
