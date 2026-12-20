@@ -140,6 +140,8 @@ void MainWindow::wireCoordinators()
         m_tabs->updateDocumentTitle(id);
         if (id == m_tabs->activeDocId()) {
             activateReadyDocument(d, false);
+            if (d->editor)
+                d->editor->setFocus();
             emit fileOpened();
         }
     });
@@ -744,6 +746,8 @@ LatexEditor *MainWindow::newUntitledTab(const QString &langId, bool insertTempla
 {
     const DocumentId id = m_docs->newUntitled(m_project->id(), projectDir(), langId, insertTemplate);
     DocumentRecord *d = m_docs->record(id);
+    if (d && d->editor)
+        d->editor->setFocus();
     return d ? d->editor : nullptr;
 }
 
@@ -770,6 +774,8 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
 
     if (d && d->loadState == LoadState::Ready) {
         activateReadyDocument(d, false);
+        if (d->editor)
+            d->editor->setFocus();
         emit fileOpened();
     }
     m_session->schedulePersist();
@@ -914,7 +920,10 @@ bool MainWindow::reopenTabWithEncoding(int index, TextEncoding enc)
     if (id == 0)
         return false;
     const bool ok = DocumentDialogs::reopenWithEncodingInteractive(this, m_docs, id, enc, m_dialogHooks);
-    updateBannersForDoc(m_docs->record(id));
+    DocumentRecord *d = m_docs->record(id);
+    updateBannersForDoc(d);
+    if (ok && d && d->editor)
+        d->editor->setFocus();
     return ok;
 }
 
@@ -981,7 +990,7 @@ void MainWindow::persistSession()
 
 void MainWindow::setSidebarVisible(bool visible)
 {
-    if (visible == m_sidebar->isVisible())
+    if (visible == !m_sidebar->isHidden())
         return;
     if (!visible && m_sidebar->width() > 0)
         m_lastSidebarWidth = m_sidebar->width();
@@ -1049,7 +1058,15 @@ void MainWindow::openLanguageSelector()
 {
     if (!m_langPopup) {
         m_langPopup = new LanguageSelectorPopup(this);
-        connect(m_langPopup, &LanguageSelectorPopup::languageSelected, this, &MainWindow::setActiveTabLanguage);
+        connect(m_langPopup, &LanguageSelectorPopup::languageSelected, this, [this](const QString &id) {
+            setActiveTabLanguage(id);
+            if (LatexEditor *ed = editor())
+                ed->setFocus();
+        });
+        connect(m_langPopup, &LanguageSelectorPopup::popupClosed, this, [this] {
+            if (LatexEditor *ed = editor())
+                ed->setFocus();
+        });
         connect(m_langPopup, &LanguageSelectorPopup::newScratchRequested, this,
                 [this](const QString &id) { newUntitledTab(id, false); });
         connect(m_langPopup, &LanguageSelectorPopup::insertTemplateRequested, this, [this](const QString &langId) {
@@ -1196,7 +1213,7 @@ void MainWindow::toggleSingleView()
     setViewMode(m_viewMode == ViewMode::SourceOnly ? ViewMode::PdfOnly : ViewMode::SourceOnly);
 }
 
-bool MainWindow::sidebarVisible() const { return m_sidebar->isVisible(); }
+bool MainWindow::sidebarVisible() const { return !m_sidebar->isHidden(); }
 bool MainWindow::bottomPanelVisible() const { return m_bottomPanel && m_bottomPanel->isVisible(); }
 void MainWindow::toggleBottomPanel() { setBottomPanelVisible(!bottomPanelVisible()); }
 void MainWindow::stopExecution() { m_runCoord->stopExecution(); }

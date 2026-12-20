@@ -306,6 +306,7 @@ bool LanguageSelectorPopup::eventFilter(QObject *obj, QEvent *e)
         }
         if (ke->key() == Qt::Key_Escape) {
             hide();
+            emit popupClosed();
             return true;
         }
     }

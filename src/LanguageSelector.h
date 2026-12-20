@@ -35,6 +35,7 @@ public:
 
 signals:
     void languageSelected(const QString &langId);
+    void popupClosed();
     void newScratchRequested(const QString &langId);
     void insertTemplateRequested(const QString &langId);
     void runTargetSelected(const QString &target);
