@@ -1,7 +1,9 @@
 #include "SessionManager.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -10,6 +12,9 @@
 #include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QUuid>
+
+#include <csignal>
 
 namespace {
 
@@ -19,19 +24,116 @@ QString projectKey(const QString &projectDir)
     return QString::fromLatin1(QCryptographicHash::hash(norm.toUtf8(), QCryptographicHash::Sha1).toHex().left(16));
 }
 
-QString sessionsDir()
+bool isPidAliveNonZombie(qint64 pid)
 {
-    const QString d = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/lesto/sessions");
-    QDir().mkpath(d);
-    return d;
+    if (pid <= 0)
+        return false;
+    if (::kill(pid_t(pid), 0) != 0)
+        return false;
+    QFile statFile(QStringLiteral("/proc/%1/stat").arg(pid));
+    if (statFile.open(QIODevice::ReadOnly)) {
+        const QByteArray d = statFile.readAll();
+        const int rp = d.lastIndexOf(')');
+        if (rp >= 0 && rp + 2 < d.size()) {
+            const char state = d.at(rp + 2);
+            if (state == 'Z' || state == 'X')
+                return false;
+        }
+    }
+    return true;
+}
+
+void copyFileIfMissing(const QString &src, const QString &dst)
+{
+    if (QFileInfo::exists(dst))
+        return;
+    QDir().mkpath(QFileInfo(dst).absolutePath());
+    QFile in(src);
+    if (!in.open(QIODevice::ReadOnly))
+        return;
+    QSaveFile out(dst);
+    if (out.open(QIODevice::WriteOnly)) {
+        out.write(in.readAll());
+        out.commit();
+    }
 }
 
 } // namespace
 
+QString SessionManager::stateBaseDir()
+{
+    const QByteArray xdgState = qgetenv("XDG_STATE_HOME").trimmed();
+    QString base;
+    if (!xdgState.isEmpty()) {
+        base = QString::fromLocal8Bit(xdgState) + QStringLiteral("/lesto");
+    } else {
+        base = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/lesto");
+    }
+    QDir().mkpath(base);
+    return base;
+}
+
+QString SessionManager::sessionsDir()
+{
+    migrateFromLegacyCacheIfNeeded();
+    const QString d = stateBaseDir() + QStringLiteral("/sessions");
+    QDir().mkpath(d);
+    return d;
+}
+
+QString SessionManager::recoveryDir()
+{
+    migrateFromLegacyCacheIfNeeded();
+    const QString d = stateBaseDir() + QStringLiteral("/recovery");
+    QDir().mkpath(d);
+    return d;
+}
+
+QString SessionManager::instancesDir()
+{
+    const QString d = stateBaseDir() + QStringLiteral("/instances");
+    QDir().mkpath(d);
+    return d;
+}
+
+void SessionManager::migrateFromLegacyCacheIfNeeded()
+{
+    const QString cacheBase =
+        QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/lesto");
+    const QString newBase = stateBaseDir();
+    if (QDir(cacheBase).absolutePath() == QDir(newBase).absolutePath())
+        return;
+
+    // Migra sessioni legacy da XDG_CACHE_HOME/lesto/sessions -> stateBaseDir/sessions
+    const QString oldSessions = cacheBase + QStringLiteral("/sessions");
+    if (QFileInfo::exists(oldSessions)) {
+        const QString newSessions = newBase + QStringLiteral("/sessions");
+        QDir().mkpath(newSessions);
+        for (const QFileInfo &fi : QDir(oldSessions).entryInfoList({QStringLiteral("*.json")}, QDir::Files)) {
+            copyFileIfMissing(fi.absoluteFilePath(), QDir(newSessions).filePath(fi.fileName()));
+            QFile::remove(fi.absoluteFilePath());
+        }
+    }
+
+    // Migra bozze legacy da XDG_CACHE_HOME/lesto/recovery -> stateBaseDir/recovery/legacy
+    const QString oldRec = cacheBase + QStringLiteral("/recovery");
+    if (QFileInfo::exists(oldRec)) {
+        const QString legacyDst = newBase + QStringLiteral("/recovery/legacy");
+        QDirIterator di(oldRec, QDir::Files, QDirIterator::Subdirectories);
+        while (di.hasNext()) {
+            const QString src = di.next();
+            const QString rel = QDir(oldRec).relativeFilePath(src);
+            const QString dst = QDir(legacyDst).filePath(rel);
+            copyFileIfMissing(src, dst);
+            QFile::remove(src);
+        }
+    }
+}
+
 QStringList SessionManager::recentProjects()
 {
     QSettings s;
-    QStringList list = s.value(QStringLiteral("projects/recent")).toStringList();
+    const QStringList list = s.value(QStringLiteral("projects/recent")).toStringList();
     QStringList valid;
     for (const QString &p : list) {
         if (QFileInfo::exists(p) && QFileInfo(p).isDir() && !valid.contains(p))
@@ -143,21 +245,61 @@ ProjectSessionState SessionManager::loadProjectSession(const QString &projectDir
     return st;
 }
 
-QString SessionManager::recoveryDir()
+QString SessionManager::createInstanceId()
 {
-    const QString d = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/lesto/recovery");
-    QDir().mkpath(d);
-    return d;
+    const qint64 pid = QCoreApplication::applicationPid();
+    const QString uid = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+    return QStringLiteral("inst-%1-%2").arg(pid).arg(uid);
+}
+
+void SessionManager::registerInstance(const QString &instanceId)
+{
+    if (instanceId.isEmpty())
+        return;
+    QSaveFile f(instancesDir() + '/' + instanceId + QStringLiteral(".pid"));
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QByteArray::number(QCoreApplication::applicationPid()));
+        f.commit();
+    }
+}
+
+void SessionManager::unregisterInstance(const QString &instanceId)
+{
+    if (instanceId.isEmpty())
+        return;
+    QFile::remove(instancesDir() + '/' + instanceId + QStringLiteral(".pid"));
+}
+
+bool SessionManager::isInstanceAlive(const QString &instanceId)
+{
+    if (instanceId.isEmpty() || instanceId == QLatin1String("legacy"))
+        return false;
+    QFile f(instancesDir() + '/' + instanceId + QStringLiteral(".pid"));
+    if (!f.open(QIODevice::ReadOnly))
+        return false;
+    bool ok = false;
+    const qint64 pid = f.readAll().trimmed().toLongLong(&ok);
+    if (!ok || !isPidAliveNonZombie(pid)) {
+        // Pulisce file pid stantio di processo morto
+        QFile::remove(instancesDir() + '/' + instanceId + QStringLiteral(".pid"));
+        return false;
+    }
+    return true;
 }
 
 void SessionManager::saveDraft(const RecoveredDraft &draft)
 {
     if (draft.draftId.isEmpty())
         return;
-    const QString base = recoveryDir() + '/' + draft.draftId;
+    const QString inst = draft.instanceId.isEmpty() ? QStringLiteral("legacy") : draft.instanceId;
+    const QString dir = recoveryDir() + '/' + inst;
+    QDir().mkpath(dir);
+    const QString base = dir + '/' + draft.draftId;
 
     QJsonObject meta;
+    meta.insert(QStringLiteral("instanceId"), inst);
     meta.insert(QStringLiteral("draftId"), draft.draftId);
+    meta.insert(QStringLiteral("projectDir"), draft.projectDir);
     meta.insert(QStringLiteral("filePath"), draft.filePath);
     meta.insert(QStringLiteral("languageId"), draft.languageId);
     meta.insert(QStringLiteral("cursorLine"), draft.cursorLine);
@@ -175,59 +317,143 @@ void SessionManager::saveDraft(const RecoveredDraft &draft)
     }
 }
 
+void SessionManager::removeDraft(const QString &instanceId, const QString &draftId)
+{
+    if (draftId.isEmpty())
+        return;
+    const QString inst = instanceId.isEmpty() ? QStringLiteral("legacy") : instanceId;
+    const QString dir = recoveryDir() + '/' + inst;
+    QFile::remove(dir + '/' + draftId + QStringLiteral(".meta.json"));
+    QFile::remove(dir + '/' + draftId + QStringLiteral(".content"));
+    // Rimuove la cartella istanza se ora è vuota
+    QDir d(dir);
+    if (d.exists() && d.entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot).isEmpty())
+        d.rmdir(dir);
+}
+
 void SessionManager::removeDraft(const QString &draftId)
 {
     if (draftId.isEmpty())
         return;
-    const QString base = recoveryDir() + '/' + draftId;
-    QFile::remove(base + QStringLiteral(".meta.json"));
-    QFile::remove(base + QStringLiteral(".content"));
+    // Rimuove in eventuali sottocartelle legacy
+    const QString root = recoveryDir();
+    QFile::remove(root + '/' + draftId + QStringLiteral(".meta.json"));
+    QFile::remove(root + '/' + draftId + QStringLiteral(".content"));
+    removeDraft(QStringLiteral("legacy"), draftId);
+}
+
+void SessionManager::clearInstanceDrafts(const QString &instanceId)
+{
+    if (instanceId.isEmpty())
+        return;
+    QDir d(recoveryDir() + '/' + instanceId);
+    if (d.exists())
+        d.removeRecursively();
+}
+
+static bool loadDraftFromMeta(const QString &metaPath, const QString &fallbackInst, RecoveredDraft &out)
+{
+    QFile mf(metaPath);
+    if (!mf.open(QIODevice::ReadOnly))
+        return false;
+    const QJsonObject meta = QJsonDocument::fromJson(mf.readAll()).object();
+    const QString id = meta.value(QStringLiteral("draftId")).toString();
+    if (id.isEmpty())
+        return false;
+    const QString contentPath = QFileInfo(metaPath).absolutePath() + '/' + id + QStringLiteral(".content");
+    QFile cf(contentPath);
+    if (!cf.open(QIODevice::ReadOnly))
+        return false;
+    out.instanceId = meta.value(QStringLiteral("instanceId")).toString(fallbackInst);
+    out.draftId = id;
+    out.projectDir = meta.value(QStringLiteral("projectDir")).toString();
+    out.filePath = meta.value(QStringLiteral("filePath")).toString();
+    out.languageId = meta.value(QStringLiteral("languageId")).toString();
+    out.cursorLine = meta.value(QStringLiteral("cursorLine")).toInt(0);
+    out.cursorCol = meta.value(QStringLiteral("cursorCol")).toInt(0);
+    out.content = cf.readAll();
+    return true;
+}
+
+QVector<RecoveredDraft> SessionManager::loadRecoverableDrafts(const QString &currentInstanceId,
+                                                              const QString &projectDir,
+                                                              const QString &filePathFilter)
+{
+    QVector<RecoveredDraft> out;
+    const QString rootPath = recoveryDir();
+    const QDir root(rootPath);
+    const QString normProj = projectDir.isEmpty() ? QString() : QDir(projectDir).absolutePath();
+    const QString normFile = filePathFilter.isEmpty() ? QString() : QFileInfo(filePathFilter).absoluteFilePath();
+
+    auto matches = [&](const RecoveredDraft &d) {
+        if (!normFile.isEmpty()) {
+            return (!d.filePath.isEmpty() && QFileInfo(d.filePath).absoluteFilePath() == normFile) ||
+                   (!normProj.isEmpty() && !d.projectDir.isEmpty() && QDir(d.projectDir).absolutePath() == normProj);
+        }
+        if (!normProj.isEmpty()) {
+            if (!d.projectDir.isEmpty() && QDir(d.projectDir).absolutePath() == normProj)
+                return true;
+            if (!d.filePath.isEmpty() && QFileInfo(d.filePath).absoluteFilePath().startsWith(normProj + '/'))
+                return true;
+            return false;
+        }
+        // Avvio senza argomenti: recupera bozze globali o rimaste orfane
+        return true;
+    };
+
+    // 1) File piatti legacy nella radice recovery/
+    for (const QFileInfo &fi : root.entryInfoList({QStringLiteral("*.meta.json")}, QDir::Files, QDir::Time)) {
+        RecoveredDraft d;
+        if (loadDraftFromMeta(fi.absoluteFilePath(), QStringLiteral("legacy"), d) && matches(d))
+            out.push_back(d);
+    }
+
+    // 2) Sottocartelle per istanza recovery/<instId>/ (solo istanze morte o "legacy", mai un'altra istanza viva!)
+    for (const QFileInfo &sub : root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        const QString inst = sub.fileName();
+        if (inst == currentInstanceId)
+            continue;
+        if (inst != QLatin1String("legacy") && isInstanceAlive(inst))
+            continue; // un'altra istanza Lesto è attiva: non toccare le sue bozze!
+        QDir sd(sub.absoluteFilePath());
+        for (const QFileInfo &fi : sd.entryInfoList({QStringLiteral("*.meta.json")}, QDir::Files, QDir::Time)) {
+            RecoveredDraft d;
+            if (loadDraftFromMeta(fi.absoluteFilePath(), inst, d) && matches(d))
+                out.push_back(d);
+        }
+    }
+    return out;
+}
+
+void SessionManager::adoptDraft(const RecoveredDraft &oldDraft, const QString &newInstanceId)
+{
+    if (oldDraft.draftId.isEmpty() || newInstanceId.isEmpty())
+        return;
+    RecoveredDraft adopted = oldDraft;
+    adopted.instanceId = newInstanceId;
+    // Scrive atomicamente sotto la nuova istanza PRIMA di rimuovere la vecchia copia!
+    saveDraft(adopted);
+    if (oldDraft.instanceId != newInstanceId) {
+        removeDraft(oldDraft.instanceId, oldDraft.draftId);
+        // Rimuove anche eventuale file piatto legacy nella radice
+        const QString root = recoveryDir();
+        QFile::remove(root + '/' + oldDraft.draftId + QStringLiteral(".meta.json"));
+        QFile::remove(root + '/' + oldDraft.draftId + QStringLiteral(".content"));
+    }
 }
 
 QVector<RecoveredDraft> SessionManager::loadAllDrafts()
 {
-    QVector<RecoveredDraft> out;
-    QDir dir(recoveryDir());
-    const QFileInfoList metas = dir.entryInfoList({QStringLiteral("*.meta.json")}, QDir::Files, QDir::Time);
-    for (const QFileInfo &fi : metas) {
-        QFile mf(fi.absoluteFilePath());
-        if (!mf.open(QIODevice::ReadOnly))
-            continue;
-        const QJsonObject meta = QJsonDocument::fromJson(mf.readAll()).object();
-        const QString id = meta.value(QStringLiteral("draftId")).toString();
-        if (id.isEmpty())
-            continue;
-        QFile cf(dir.filePath(id + QStringLiteral(".content")));
-        if (!cf.open(QIODevice::ReadOnly))
-            continue;
-        RecoveredDraft d;
-        d.draftId = id;
-        d.filePath = meta.value(QStringLiteral("filePath")).toString();
-        d.languageId = meta.value(QStringLiteral("languageId")).toString();
-        d.cursorLine = meta.value(QStringLiteral("cursorLine")).toInt(0);
-        d.cursorCol = meta.value(QStringLiteral("cursorCol")).toInt(0);
-        d.content = cf.readAll();
-        out.push_back(d);
-    }
-    return out;
+    return loadRecoverableDrafts({});
 }
 
 void SessionManager::clearAllDrafts()
 {
     QDir dir(recoveryDir());
-    for (const QFileInfo &fi : dir.entryInfoList(QDir::Files))
-        QFile::remove(fi.absoluteFilePath());
-}
-
-void SessionManager::markSessionRunning(bool running)
-{
-    QSettings s;
-    s.setValue(QStringLiteral("session/running"), running);
-    s.sync();
-}
-
-bool SessionManager::hadUncleanShutdown()
-{
-    QSettings s;
-    return s.value(QStringLiteral("session/running"), false).toBool();
+    for (const QFileInfo &fi : dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (fi.isDir())
+            QDir(fi.absoluteFilePath()).removeRecursively();
+        else
+            QFile::remove(fi.absoluteFilePath());
+    }
 }

@@ -29,7 +29,9 @@ struct ProjectSessionState {
 };
 
 struct RecoveredDraft {
+    QString instanceId; // istanza proprietaria (per isolamento multi-istanza)
     QString draftId;
+    QString projectDir; // progetto a cui appartiene la bozza (o vuoto se globale)
     QString filePath;   // vuoto se foglio senza nome
     QString languageId;
     QByteArray content;
@@ -38,9 +40,19 @@ struct RecoveredDraft {
 };
 
 // Gestisce progetti recenti (ultimi 3), ripristino sessione (schede, cursori,
-// cartelle espanse) e recupero locale delle bozze dopo un arresto anomalo (spec §2, §4).
+// cartelle espanse) e recupero locale delle bozze dopo arresto anomalo (spec §2, §4).
+// I dati vengono salvati in XDG_STATE_HOME / XDG_DATA_HOME (non nella cache),
+// con migrazione automatica da eventuali file legacy in XDG_CACHE_HOME e isolamento multi-istanza.
 class SessionManager {
 public:
+    static QString stateBaseDir();
+    static QString sessionsDir();
+    static QString recoveryDir();
+    static QString instancesDir();
+
+    // Migra eventuali sessioni/bozze legacy da XDG_CACHE_HOME senza sovrascrivere file più recenti.
+    static void migrateFromLegacyCacheIfNeeded();
+
     static QStringList recentProjects();
     static void addRecentProject(const QString &dirPath);
 
@@ -50,14 +62,28 @@ public:
     static QString lastProjectDir();
     static void setLastProjectDir(const QString &dirPath);
 
-    // Recupero bozze locale (~/.cache/lesto/recovery/)
-    static QString recoveryDir();
+    // Gestione istanze (supporto sicuro a due o più istanze aperte contemporaneamente).
+    static QString createInstanceId();
+    static void registerInstance(const QString &instanceId);
+    static void unregisterInstance(const QString &instanceId);
+    static bool isInstanceAlive(const QString &instanceId);
+
+    // Recupero bozze: ogni istanza salva nella propria sottocartella recovery/<instanceId>/.
     static void saveDraft(const RecoveredDraft &draft);
+    static void removeDraft(const QString &instanceId, const QString &draftId);
+    // Rimuove solo le bozze dell'istanza specificata (mai quelle non ancora recuperate di altre istanze).
+    static void clearInstanceDrafts(const QString &instanceId);
+
+    // Carica le bozze di istanze morte (o legacy) compatibili con projectDir (se vuoto: tutte).
+    static QVector<RecoveredDraft> loadRecoverableDrafts(const QString &currentInstanceId,
+                                                         const QString &projectDir = {},
+                                                         const QString &filePathFilter = {});
+
+    // Adotta una bozza recuperata sotto la nuova istanza in modo atomico (scrive prima di rimuovere la vecchia).
+    static void adoptDraft(const RecoveredDraft &oldDraft, const QString &newInstanceId);
+
+    // Helper di compatibilità per i test esistenti
     static void removeDraft(const QString &draftId);
     static QVector<RecoveredDraft> loadAllDrafts();
     static void clearAllDrafts();
-
-    // Flag per distinguere chiusura pulita da arresto anomalo
-    static void markSessionRunning(bool running);
-    static bool hadUncleanShutdown();
 };

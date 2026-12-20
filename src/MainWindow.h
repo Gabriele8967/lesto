@@ -81,8 +81,9 @@ public:
     // Salvataggio e recupero.
     bool saveTab(int index, bool saveAs = false);
     void saveAll();
-    void recoverDraftsIfAny();
+    void recoverDraftsIfAny(const QString &projectFilter = {}, const QString &fileFilter = {});
     void persistSession();
+    QString instanceId() const { return m_instanceId; }
 
     // Vista / pannelli.
     ViewMode viewMode() const { return m_viewMode; }
@@ -170,6 +171,7 @@ private:
     void toggleSingleView();
     void scheduleDraftAutosave();
     void flushDraftAutosave();
+    void scheduleSessionPersist();
     QHash<QString, QByteArray> openLatexOverlays() const;
     int findTabByPath(const QString &absPath) const;
     int findPreviewTab() const;
@@ -190,7 +192,9 @@ private:
     SyncTexRunner *m_syncTex = nullptr;
     QFileSystemWatcher m_fileWatcher;
     QTimer m_draftTimer;
+    QTimer m_sessionTimer;
     QTimer m_lspChangeTimer;
+    QString m_instanceId;
 
     // Layout principale
     QSplitter *m_outerSplit = nullptr;    // [sidebar | rightArea]

@@ -1,6 +1,5 @@
 #include "PtyProcess.h"
 
-#include <QByteArray>
 #include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
@@ -17,52 +16,410 @@
 #include <unistd.h>
 #include <vector>
 
-PtyProcess::PtyProcess(QObject *parent) : QObject(parent)
-{
-    m_reapTimer.setInterval(25);
-    connect(&m_reapTimer, &QTimer::timeout, this, &PtyProcess::pollReap);
+// Sessione isolata per una singola esecuzione PTY.
+class PtyProcess::Session : public QObject {
+public:
+    explicit Session(QObject *parent = nullptr) : QObject(parent)
+    {
+        reapTimer.setInterval(20);
+        connect(&reapTimer, &QTimer::timeout, this, &Session::pollReap);
 
-    m_killTimer.setSingleShot(true);
-    m_killTimer.setInterval(250);
-    connect(&m_killTimer, &QTimer::timeout, this, [this] {
-        if (m_running && m_pid > 0) {
-            ::kill(-pid_t(m_pid), SIGKILL);
-            pollReap();
+        killTimer.setSingleShot(true);
+        killTimer.setInterval(250);
+        connect(&killTimer, &QTimer::timeout, this, &Session::escalateSigkill);
+    }
+
+    ~Session() override
+    {
+        forceKillSync();
+        closeResources();
+    }
+
+    bool start(const QString &resolvedProg, const QStringList &args, const QString &workingDir,
+               const QStringList &extraEnv, int cols, int rows, QString &errOut)
+    {
+        int master = -1, slave = -1;
+        struct winsize ws {};
+        ws.ws_col = static_cast<unsigned short>(qBound(20, cols, 500));
+        ws.ws_row = static_cast<unsigned short>(qBound(5, rows, 200));
+
+        if (::openpty(&master, &slave, nullptr, nullptr, &ws) < 0) {
+            errOut = QObject::tr("Impossibile aprire lo pseudoterminale: %1")
+                         .arg(QString::fromLocal8Bit(std::strerror(errno)));
+            return false;
         }
-    });
-}
+        ::fcntl(master, F_SETFD, FD_CLOEXEC);
+        ::fcntl(slave, F_SETFD, FD_CLOEXEC);
+
+        const QByteArray progBytes = resolvedProg.toLocal8Bit();
+        const QByteArray cwdBytes = workingDir.isEmpty() ? QByteArray() : QDir(workingDir).absolutePath().toLocal8Bit();
+        std::vector<QByteArray> argStorage;
+        argStorage.reserve(size_t(args.size()) + 1);
+        argStorage.push_back(progBytes);
+        for (const QString &a : args)
+            argStorage.push_back(a.toLocal8Bit());
+        std::vector<char *> argv;
+        argv.reserve(argStorage.size() + 1);
+        for (QByteArray &b : argStorage)
+            argv.push_back(b.data());
+        argv.push_back(nullptr);
+
+        std::vector<QByteArray> envStorage;
+        for (const QString &e : extraEnv)
+            envStorage.push_back(e.toLocal8Bit());
+
+        const pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(master);
+            ::close(slave);
+            errOut = QObject::tr("Impossibile avviare il processo (fork fallita).");
+            return false;
+        }
+
+        if (pid == 0) {
+            ::setsid();
+            ::ioctl(slave, TIOCSCTTY, 0);
+            ::dup2(slave, STDIN_FILENO);
+            ::dup2(slave, STDOUT_FILENO);
+            ::dup2(slave, STDERR_FILENO);
+            if (slave > STDERR_FILENO)
+                ::close(slave);
+            ::close(master);
+
+            ::signal(SIGINT, SIG_DFL);
+            ::signal(SIGQUIT, SIG_DFL);
+            ::signal(SIGTERM, SIG_DFL);
+            ::signal(SIGHUP, SIG_DFL);
+            ::signal(SIGPIPE, SIG_DFL);
+
+            ::setenv("TERM", "xterm-256color", 1);
+            ::setenv("COLORTERM", "truecolor", 1);
+            for (const QByteArray &kv : envStorage) {
+                const int eq = kv.indexOf('=');
+                if (eq > 0) {
+                    QByteArray k = kv.left(eq);
+                    QByteArray v = kv.mid(eq + 1);
+                    ::setenv(k.constData(), v.constData(), 1);
+                }
+            }
+            if (!cwdBytes.isEmpty() && ::chdir(cwdBytes.constData()) != 0) {
+                // Mantiene cwd ereditata
+            }
+            ::execv(progBytes.constData(), argv.data());
+            _exit(127);
+        }
+
+        ::close(slave);
+        const int flags = ::fcntl(master, F_GETFL, 0);
+        if (flags >= 0)
+            ::fcntl(master, F_SETFL, flags | O_NONBLOCK);
+
+        masterFd = master;
+        leaderPid = pid;
+        pgid = pid;
+        active = true;
+
+        readNotifier = new QSocketNotifier(masterFd, QSocketNotifier::Read, this);
+        connect(readNotifier, &QSocketNotifier::activated, this, &Session::onReadable);
+
+        writeNotifier = new QSocketNotifier(masterFd, QSocketNotifier::Write, this);
+        writeNotifier->setEnabled(false);
+        connect(writeNotifier, &QSocketNotifier::activated, this, &Session::flushWrites);
+
+        reapTimer.start();
+        return true;
+    }
+
+    void writeBytes(const QByteArray &data)
+    {
+        if (!active || stopping || masterFd < 0 || data.isEmpty())
+            return;
+        writeQueue.append(data);
+        flushWrites();
+    }
+
+    void resize(int cols, int rows)
+    {
+        if (masterFd < 0)
+            return;
+        struct winsize ws {};
+        ws.ws_col = static_cast<unsigned short>(qBound(20, cols, 500));
+        ws.ws_row = static_cast<unsigned short>(qBound(5, rows, 200));
+        ::ioctl(masterFd, TIOCSWINSZ, &ws);
+    }
+
+    // Avvia la terminazione ordinata dell'intero gruppo -pgid:
+    // SIGTERM subito, poi SIGKILL garantito dopo 250 ms anche se il capogruppo muore prima.
+    void beginStop()
+    {
+        if (stopping)
+            return;
+        stopping = true;
+        active = false;
+        if (readNotifier)
+            readNotifier->setEnabled(false);
+        if (writeNotifier)
+            writeNotifier->setEnabled(false);
+        writeQueue.clear();
+
+        if (pgid > 0) {
+            ::kill(-pgid, SIGTERM);
+            killTimer.start();
+        }
+        if (!reapTimer.isActive())
+            reapTimer.start();
+        pollReap();
+    }
+
+    void forceKillSync()
+    {
+        killTimer.stop();
+        reapTimer.stop();
+        if (pgid > 0)
+            ::kill(-pgid, SIGKILL);
+        if (leaderPid > 0 && !leaderReaped) {
+            int st = 0;
+            if (::waitpid(leaderPid, &st, 0) > 0)
+                leaderReaped = true;
+        }
+        active = false;
+        stopping = true;
+    }
+
+    void closeResources()
+    {
+        reapTimer.stop();
+        killTimer.stop();
+        if (readNotifier) {
+            readNotifier->setEnabled(false);
+            readNotifier->deleteLater();
+            readNotifier = nullptr;
+        }
+        if (writeNotifier) {
+            writeNotifier->setEnabled(false);
+            writeNotifier->deleteLater();
+            writeNotifier = nullptr;
+        }
+        if (masterFd >= 0) {
+            ::close(masterFd);
+            masterFd = -1;
+        }
+    }
+
+    bool groupStillAlive() const
+    {
+        if (pgid <= 0)
+            return false;
+        return ::kill(-pgid, 0) == 0 || errno == EPERM;
+    }
+
+    void onReadable()
+    {
+        if (masterFd < 0 || stopping)
+            return;
+        QByteArray chunk;
+        char buf[8192];
+        int total = 0;
+        while (total < 65536) {
+            const ssize_t n = ::read(masterFd, buf, sizeof(buf));
+            if (n > 0) {
+                chunk.append(buf, int(n));
+                total += int(n);
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+                break;
+            if (!chunk.isEmpty() && onOutput)
+                onOutput(chunk);
+            if (readNotifier)
+                readNotifier->setEnabled(false);
+            pollReap();
+            return;
+        }
+        if (!chunk.isEmpty() && onOutput)
+            onOutput(chunk);
+    }
+
+    void flushWrites()
+    {
+        if (masterFd < 0 || writeQueue.isEmpty()) {
+            if (writeNotifier)
+                writeNotifier->setEnabled(false);
+            return;
+        }
+        while (!writeQueue.isEmpty()) {
+            const ssize_t w = ::write(masterFd, writeQueue.constData(), size_t(writeQueue.size()));
+            if (w > 0) {
+                writeQueue.remove(0, int(w));
+            } else if (w < 0 && errno == EINTR) {
+                continue;
+            } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (writeNotifier)
+                    writeNotifier->setEnabled(true);
+                return;
+            } else {
+                writeQueue.clear();
+                break;
+            }
+        }
+        if (writeNotifier)
+            writeNotifier->setEnabled(!writeQueue.isEmpty());
+    }
+
+    void escalateSigkill()
+    {
+        if (pgid > 0 && groupStillAlive())
+            ::kill(-pgid, SIGKILL);
+        pollReap();
+    }
+
+    void pollReap()
+    {
+        // 1) Raccoglie il capogruppo se terminato
+        if (leaderPid > 0 && !leaderReaped) {
+            int status = 0;
+            const pid_t r = ::waitpid(leaderPid, &status, WNOHANG);
+            if (r > 0) {
+                leaderReaped = true;
+                if (WIFEXITED(status)) {
+                    exitCode = WEXITSTATUS(status);
+                    crashed = false;
+                } else if (WIFSIGNALED(status)) {
+                    exitCode = 128 + WTERMSIG(status);
+                    crashed = true;
+                }
+                // Drena eventuali byte finali dal PTY se non siamo in stop forzato
+                if (!stopping && masterFd >= 0) {
+                    char buf[4096];
+                    QByteArray tail;
+                    for (int tries = 0; tries < 16; ++tries) {
+                        const ssize_t n = ::read(masterFd, buf, sizeof(buf));
+                        if (n > 0)
+                            tail.append(buf, int(n));
+                        else
+                            break;
+                    }
+                    if (!tail.isEmpty() && onOutput)
+                        onOutput(tail);
+                }
+                // Chiude il lato master subito (invia SIGHUP ai figli se non l'ignorano),
+                // ma NON ferma killTimer se ci sono ancora figli nel gruppo -pgid!
+                if (readNotifier)
+                    readNotifier->setEnabled(false);
+                if (writeNotifier)
+                    writeNotifier->setEnabled(false);
+                if (masterFd >= 0) {
+                    ::close(masterFd);
+                    masterFd = -1;
+                }
+                if (active) {
+                    active = false;
+                    if (!finishedNotified && onFinished) {
+                        finishedNotified = true;
+                        onFinished(exitCode, crashed);
+                    }
+                }
+            }
+        }
+
+        // 2) Se il processo è in arresto, attende che TUTTO il gruppo -pgid sia sparito
+        if (stopping) {
+            if (leaderReaped && !groupStillAlive()) {
+                closeResources();
+                if (!finishedNotified && onFinished) {
+                    finishedNotified = true;
+                    onFinished(exitCode, crashed);
+                }
+                if (onFullyDead)
+                    onFullyDead(this);
+            }
+        } else if (leaderReaped) {
+            // Fine naturale del processo principale
+            closeResources();
+            if (onFullyDead)
+                onFullyDead(this);
+        }
+    }
+
+    int masterFd = -1;
+    pid_t leaderPid = -1;
+    pid_t pgid = -1;
+    bool active = false;
+    bool stopping = false;
+    bool leaderReaped = false;
+    bool finishedNotified = false;
+    int exitCode = 0;
+    bool crashed = false;
+
+    QSocketNotifier *readNotifier = nullptr;
+    QSocketNotifier *writeNotifier = nullptr;
+    QByteArray writeQueue;
+    QTimer reapTimer;
+    QTimer killTimer;
+
+    std::function<void(const QByteArray &)> onOutput;
+    std::function<void(int, bool)> onFinished;
+    std::function<void(Session *)> onFullyDead;
+};
+
+// ------------------------------------------------------------------ PtyProcess
+
+PtyProcess::PtyProcess(QObject *parent) : QObject(parent) {}
 
 PtyProcess::~PtyProcess()
 {
-    if (m_running && m_pid > 0) {
-        ::kill(-pid_t(m_pid), SIGKILL);
-        int st = 0;
-        ::waitpid(pid_t(m_pid), &st, 0);
-        m_running = false;
+    if (m_active) {
+        m_active->onOutput = nullptr;
+        m_active->onFinished = nullptr;
+        m_active->onFullyDead = nullptr;
+        delete m_active;
+        m_active = nullptr;
     }
-    cleanupFd();
+    const auto retiring = m_retiring;
+    m_retiring.clear();
+    for (Session *s : retiring) {
+        s->onOutput = nullptr;
+        s->onFinished = nullptr;
+        s->onFullyDead = nullptr;
+        delete s;
+    }
 }
 
-void PtyProcess::cleanupFd()
+bool PtyProcess::isRunning() const
 {
-    m_reapTimer.stop();
-    m_killTimer.stop();
-    if (m_readNotifier) {
-        m_readNotifier->setEnabled(false);
-        m_readNotifier->deleteLater();
-        m_readNotifier = nullptr;
-    }
-    if (m_masterFd >= 0) {
-        ::close(m_masterFd);
-        m_masterFd = -1;
-    }
+    return m_active != nullptr && m_active->active;
+}
+
+qint64 PtyProcess::pid() const
+{
+    return m_active ? qint64(m_active->leaderPid) : -1;
+}
+
+void PtyProcess::retireActiveSession(bool emitFinishedSignal)
+{
+    if (!m_active)
+        return;
+    Session *old = m_active;
+    m_active = nullptr;
+
+    old->onOutput = nullptr;
+    if (!emitFinishedSignal)
+        old->onFinished = nullptr;
+    m_retiring.push_back(old);
+    old->onFullyDead = [this](Session *dead) {
+        m_retiring.removeAll(dead);
+        dead->deleteLater();
+    };
+    old->beginStop();
 }
 
 bool PtyProcess::start(const QString &program, const QStringList &args, const QString &workingDir,
                        const QStringList &extraEnv, int cols, int rows)
 {
-    if (m_running)
-        stopProcessTree();
+    // Isola e termina l'eventuale sessione precedente senza interferire con la nuova!
+    m_stoppingNotified = nullptr;
+    if (m_active)
+        retireActiveSession(false);
 
     QString resolved = program;
     if (!program.contains('/')) {
@@ -76,212 +433,72 @@ bool PtyProcess::start(const QString &program, const QStringList &args, const QS
         return false;
     }
 
-    int master = -1, slave = -1;
-    struct winsize ws {};
-    ws.ws_col = static_cast<unsigned short>(qBound(20, cols, 500));
-    ws.ws_row = static_cast<unsigned short>(qBound(5, rows, 200));
+    auto *sess = new Session(this);
+    sess->onOutput = [this, sess](const QByteArray &data) {
+        if (m_active == sess)
+            emit outputReady(data);
+    };
+    sess->onFinished = [this, sess](int code, bool crashed) {
+        if (m_active == sess) {
+            m_active = nullptr;
+            emit finished(code, crashed);
+        }
+    };
+    sess->onFullyDead = [this](Session *dead) {
+        if (m_active == dead)
+            m_active = nullptr;
+        m_retiring.removeAll(dead);
+        dead->deleteLater();
+    };
 
-    if (::openpty(&master, &slave, nullptr, nullptr, &ws) < 0) {
-        emit startFailed(tr("Impossibile aprire lo pseudoterminale: %1").arg(QString::fromLocal8Bit(std::strerror(errno))));
+    QString err;
+    if (!sess->start(resolved, args, workingDir, extraEnv, cols, rows, err)) {
+        delete sess;
+        emit startFailed(err);
         return false;
     }
-
-    // Chiudi i descrittori su exec
-    ::fcntl(master, F_SETFD, FD_CLOEXEC);
-    ::fcntl(slave, F_SETFD, FD_CLOEXEC);
-
-    // Prepara argv e cwd prima di fork() (async-signal-safe nel figlio)
-    const QByteArray progBytes = resolved.toLocal8Bit();
-    const QByteArray cwdBytes = workingDir.isEmpty() ? QByteArray() : QDir(workingDir).absolutePath().toLocal8Bit();
-    std::vector<QByteArray> argStorage;
-    argStorage.reserve(size_t(args.size()) + 1);
-    argStorage.push_back(progBytes);
-    for (const QString &a : args)
-        argStorage.push_back(a.toLocal8Bit());
-    std::vector<char *> argv;
-    argv.reserve(argStorage.size() + 1);
-    for (QByteArray &b : argStorage)
-        argv.push_back(b.data());
-    argv.push_back(nullptr);
-
-    std::vector<QByteArray> envStorage;
-    for (const QString &e : extraEnv)
-        envStorage.push_back(e.toLocal8Bit());
-
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        ::close(master);
-        ::close(slave);
-        emit startFailed(tr("Impossibile avviare il processo (fork fallita)."));
-        return false;
-    }
-
-    if (pid == 0) {
-        // Figlio: nuova sessione e proprio gruppo di processi
-        ::setsid();
-        ::ioctl(slave, TIOCSCTTY, 0);
-        ::dup2(slave, STDIN_FILENO);
-        ::dup2(slave, STDOUT_FILENO);
-        ::dup2(slave, STDERR_FILENO);
-        if (slave > STDERR_FILENO)
-            ::close(slave);
-        ::close(master);
-
-        // Ripristina gestori segnali predefiniti
-        ::signal(SIGINT, SIG_DFL);
-        ::signal(SIGQUIT, SIG_DFL);
-        ::signal(SIGTERM, SIG_DFL);
-        ::signal(SIGPIPE, SIG_DFL);
-
-        ::setenv("TERM", "xterm-256color", 1);
-        ::setenv("COLORTERM", "truecolor", 1);
-        for (const QByteArray &kv : envStorage) {
-            const int eq = kv.indexOf('=');
-            if (eq > 0) {
-                QByteArray k = kv.left(eq);
-                QByteArray v = kv.mid(eq + 1);
-                ::setenv(k.constData(), v.constData(), 1);
-            }
-        }
-        if (!cwdBytes.isEmpty() && ::chdir(cwdBytes.constData()) != 0) {
-            // Prosegue nella directory ereditata se chdir fallisce
-        }
-
-        ::execv(progBytes.constData(), argv.data());
-        _exit(127);
-    }
-
-    // Padre
-    ::close(slave);
-    const int flags = ::fcntl(master, F_GETFL, 0);
-    if (flags >= 0)
-        ::fcntl(master, F_SETFL, flags | O_NONBLOCK);
-
-    m_masterFd = master;
-    m_pid = pid;
-    m_running = true;
-
-    m_readNotifier = new QSocketNotifier(m_masterFd, QSocketNotifier::Read, this);
-    connect(m_readNotifier, &QSocketNotifier::activated, this, &PtyProcess::onMasterReadable);
-    m_reapTimer.start();
+    m_active = sess;
     return true;
-}
-
-void PtyProcess::onMasterReadable()
-{
-    if (m_masterFd < 0)
-        return;
-
-    // Legge al massimo 64 KiB per ciclo eventi: anche un flood continuo non blocca mai il thread grafico!
-    QByteArray chunk;
-    char buf[8192];
-    int total = 0;
-    while (total < 65536) {
-        const ssize_t n = ::read(m_masterFd, buf, sizeof(buf));
-        if (n > 0) {
-            chunk.append(buf, int(n));
-            total += int(n);
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-            break;
-        // EOF o EIO: il lato slave è stato chiuso
-        if (!chunk.isEmpty())
-            emit outputReady(chunk);
-        if (m_readNotifier)
-            m_readNotifier->setEnabled(false);
-        pollReap();
-        return;
-    }
-    if (!chunk.isEmpty())
-        emit outputReady(chunk);
-}
-
-void PtyProcess::pollReap()
-{
-    if (!m_running || m_pid <= 0)
-        return;
-    int status = 0;
-    const pid_t r = ::waitpid(pid_t(m_pid), &status, WNOHANG);
-    if (r == 0)
-        return; // ancora in esecuzione
-
-    // Drena eventuali byte residui prima di chiudere il fd
-    if (m_masterFd >= 0) {
-        char buf[4096];
-        QByteArray tail;
-        for (int tries = 0; tries < 8; ++tries) {
-            const ssize_t n = ::read(m_masterFd, buf, sizeof(buf));
-            if (n > 0)
-                tail.append(buf, int(n));
-            else
-                break;
-        }
-        if (!tail.isEmpty())
-            emit outputReady(tail);
-    }
-
-    m_running = false;
-    m_pid = -1;
-    cleanupFd();
-
-    int code = 0;
-    bool crashed = false;
-    if (r > 0) {
-        if (WIFEXITED(status)) {
-            code = WEXITSTATUS(status);
-        } else if (WIFSIGNALED(status)) {
-            code = 128 + WTERMSIG(status);
-            crashed = true;
-        }
-    }
-    emit finished(code, crashed);
 }
 
 void PtyProcess::writeInput(const QByteArray &data)
 {
-    if (!m_running || m_masterFd < 0 || data.isEmpty())
-        return;
-    const char *p = data.constData();
-    ssize_t left = data.size();
-    while (left > 0) {
-        const ssize_t w = ::write(m_masterFd, p, size_t(left));
-        if (w > 0) {
-            p += w;
-            left -= w;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
+    if (m_active)
+        m_active->writeBytes(data);
 }
 
 void PtyProcess::resize(int cols, int rows)
 {
-    if (m_masterFd < 0)
-        return;
-    struct winsize ws {};
-    ws.ws_col = static_cast<unsigned short>(qBound(20, cols, 500));
-    ws.ws_row = static_cast<unsigned short>(qBound(5, rows, 200));
-    ::ioctl(m_masterFd, TIOCSWINSZ, &ws);
+    if (m_active)
+        m_active->resize(cols, rows);
 }
 
 void PtyProcess::sendInterrupt()
 {
-    if (!m_running)
-        return;
-    writeInput(QByteArray("\x03", 1));
+    if (m_active)
+        m_active->writeBytes(QByteArray("\x03", 1));
 }
 
 void PtyProcess::stopProcessTree()
 {
-    if (!m_running || m_pid <= 0)
+    if (!m_active)
         return;
-    // Disabilita subito le letture dal PTY così un flood non occupa la coda di eventi
-    if (m_readNotifier)
-        m_readNotifier->setEnabled(false);
-    ::kill(-pid_t(m_pid), SIGTERM);
-    m_killTimer.start();
-    pollReap();
+    Session *old = m_active;
+    m_active = nullptr;
+    m_stoppingNotified = old;
+    old->onOutput = nullptr;
+    old->onFinished = [this, old](int code, bool crashed) {
+        if (m_stoppingNotified == old) {
+            m_stoppingNotified = nullptr;
+            emit finished(code, crashed);
+        }
+    };
+    m_retiring.push_back(old);
+    old->onFullyDead = [this](Session *dead) {
+        if (m_stoppingNotified == dead)
+            m_stoppingNotified = nullptr;
+        m_retiring.removeAll(dead);
+        dead->deleteLater();
+    };
+    old->beginStop();
 }

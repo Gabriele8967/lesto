@@ -6,7 +6,10 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QFileInfo>
+#include <QLibraryInfo>
+#include <QLocale>
 #include <QProcess>
+#include <QTranslator>
 
 #include <vector>
 
@@ -17,6 +20,21 @@ int main(int argc, char **argv)
     QApplication::setOrganizationName(QStringLiteral("Lesto"));
     QApplication::setApplicationVersion(QStringLiteral("0.2.0"));
 
+    // Carica le traduzioni italiane standard di Qt (dialoghi, QFileDialog, QMessageBox, QDialogButtonBox)
+    QTranslator qtTranslator;
+    const QStringList transDirs{
+        QLibraryInfo::path(QLibraryInfo::TranslationsPath),
+        QStringLiteral("/usr/share/qt6/translations"),
+    };
+    for (const QString &dir : transDirs) {
+        if (qtTranslator.load(QStringLiteral("qtbase_it"), dir)) {
+            app.installTranslator(&qtTranslator);
+            break;
+        }
+    }
+
+    // Migra eventuali dati/bozze legacy dalla cache a XDG_STATE_HOME / XDG_DATA_HOME
+    SessionManager::migrateFromLegacyCacheIfNeeded();
     ThemeManager::instance().loadFromSettings();
 
     QCommandLineParser parser;
@@ -50,9 +68,6 @@ int main(int argc, char **argv)
         hogs.push_back(p);
     }
 
-    const bool hadCrash = SessionManager::hadUncleanShutdown();
-    SessionManager::markSessionRunning(true);
-
     MainWindow w;
     w.setSimulatedDelay(parser.value(slow).toInt());
     w.preview()->setBaseDebounceMs(parser.value(debounce).toInt());
@@ -64,21 +79,23 @@ int main(int argc, char **argv)
         w.openSampleLatexDocument();
     } else if (!arg.isEmpty()) {
         const QFileInfo fi(arg);
-        if (fi.isDir())
+        if (fi.isDir()) {
+            // openFolder ripristina sessione + recupera eventuali bozze del progetto
             w.openFolder(fi.absoluteFilePath(), trusted);
-        else
+        } else {
             w.openFile(fi.absoluteFilePath(), trusted);
-    } else if (hadCrash) {
+            w.recoverDraftsIfAny(fi.absolutePath(), fi.absoluteFilePath());
+        }
+    } else {
+        // Avvio senza argomenti: recupera eventuali bozze non ancora recuperate da istanze terminate
         w.recoverDraftsIfAny();
     }
-    // Nessun argomento e nessun arresto anomalo: resta il foglio vuoto pronto subito (spec §2).
 
     const int rc = app.exec();
     for (QProcess *p : hogs) {
         p->kill();
         p->waitForFinished(1000);
     }
-    SessionManager::markSessionRunning(false);
     TimingLog::instance().flush();
     return rc;
 }

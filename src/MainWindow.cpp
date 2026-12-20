@@ -63,6 +63,8 @@ constexpr int kMinSplitHalfPx = 440; // Regola schermi piccoli (spec §2)
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
+    m_instanceId = SessionManager::createInstanceId();
+    SessionManager::registerInstance(m_instanceId);
     m_preview = new PreviewController(this);
     m_lsp = new LspManager(this);
     m_syncTex = new SyncTexRunner(this);
@@ -148,8 +150,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     connect(&LanguageRegistry::instance(), &LanguageRegistry::toolsChanged, this, &MainWindow::updateTopBar);
 
     m_draftTimer.setSingleShot(true);
-    m_draftTimer.setInterval(1200);
+    m_draftTimer.setInterval(800);
     connect(&m_draftTimer, &QTimer::timeout, this, &MainWindow::flushDraftAutosave);
+
+    m_sessionTimer.setSingleShot(true);
+    m_sessionTimer.setInterval(800);
+    connect(&m_sessionTimer, &QTimer::timeout, this, &MainWindow::persistSession);
 
     // Carica opzione PDF invertito (bianca di default!)
     QSettings s;
@@ -169,6 +175,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 MainWindow::~MainWindow()
 {
     m_draftTimer.stop();
+    m_sessionTimer.stop();
 }
 
 void MainWindow::buildUi()
@@ -806,6 +813,9 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
     setSidebarVisible(st.sidebarVisible);
     setViewMode(ViewMode(st.viewMode));
 
+    // Recupera eventuali bozze non salvate di istanze terminate in modo anomalo per questo progetto!
+    recoverDraftsIfAny(m_projectDir);
+
     updateTopBar();
     updateProjectMenu();
     emit projectOpened(m_projectDir);
@@ -837,6 +847,7 @@ LatexEditor *MainWindow::newUntitledTab(const QString &langId, bool insertTempla
     updateTabTitle(idx);
     m_tabs->setCurrentIndex(idx);
     tab->editor->setFocus();
+    scheduleSessionPersist();
     return tab->editor;
 }
 
@@ -967,6 +978,7 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         }
         ensureLspForTab(tab);
         updateTabTitle(m_tabList.indexOf(tab));
+        scheduleSessionPersist();
         emit fileOpened();
     });
     watcher->setFuture(QtConcurrent::run([absPath] {
@@ -1071,6 +1083,7 @@ void MainWindow::onCurrentTabChanged(int index)
     }
     if (tab->loaded)
         ensureLspForTab(tab);
+    scheduleSessionPersist();
     refreshStatus();
 }
 
@@ -1208,7 +1221,7 @@ void MainWindow::closeTab(int index)
         if (LspClient *c = m_lsp->existingClientFor(t->languageId, rootDir))
             c->didClose(t->filePath);
     }
-    SessionManager::removeDraft(t->draftId);
+    SessionManager::removeDraft(m_instanceId, t->draftId);
     m_mruOrder.removeAll(t);
     m_tabList.removeAt(index);
     m_tabs->removeTab(index);
@@ -1217,6 +1230,7 @@ void MainWindow::closeTab(int index)
 
     if (m_tabList.isEmpty())
         newUntitledTab(QStringLiteral("text"));
+    scheduleSessionPersist();
 }
 
 bool MainWindow::saveTab(int index, bool saveAs)
@@ -1274,7 +1288,7 @@ bool MainWindow::saveTab(int index, bool saveAs)
     t->externalChanged = false;
     t->editor->setModified(false);
     watchFile(t->filePath);
-    SessionManager::removeDraft(t->draftId);
+    SessionManager::removeDraft(m_instanceId, t->draftId);
 
     if (t == activeTab())
         m_conflictBar->hide();
@@ -1417,7 +1431,7 @@ void MainWindow::reloadTabFromDisk(EditorTab *tab)
     tab->editor->setText(QString::fromUtf8(data));
     tab->editor->setModified(false);
     tab->editor->setCursorPosition(qMin(line, qMax(0, tab->editor->lines() - 1)), col);
-    SessionManager::removeDraft(tab->draftId);
+    SessionManager::removeDraft(m_instanceId, tab->draftId);
     updateTabTitle(m_tabList.indexOf(tab));
     if (tab == activeTab())
         m_conflictBar->hide();
@@ -1801,6 +1815,13 @@ void MainWindow::setSavedRunTargetFor(const QString &langId, const QString &targ
 void MainWindow::scheduleDraftAutosave()
 {
     m_draftTimer.start();
+    m_sessionTimer.start();
+}
+
+void MainWindow::scheduleSessionPersist()
+{
+    if (!m_projectDir.isEmpty())
+        m_sessionTimer.start();
 }
 
 void MainWindow::flushDraftAutosave()
@@ -1812,7 +1833,9 @@ void MainWindow::flushDraftAutosave()
             int line = 0, col = 0;
             t->editor->getCursorPosition(&line, &col);
             RecoveredDraft d;
+            d.instanceId = m_instanceId;
             d.draftId = t->draftId;
+            d.projectDir = m_projectDir;
             d.filePath = t->filePath;
             d.languageId = t->languageId;
             d.content = t->editor->utf8Text();
@@ -1821,14 +1844,21 @@ void MainWindow::flushDraftAutosave()
             SessionManager::saveDraft(d);
         }
     }
+    if (!m_projectDir.isEmpty())
+        persistSession();
 }
 
-void MainWindow::recoverDraftsIfAny()
+void MainWindow::recoverDraftsIfAny(const QString &projectFilter, const QString &fileFilter)
 {
-    const QVector<RecoveredDraft> drafts = SessionManager::loadAllDrafts();
+    const QVector<RecoveredDraft> drafts =
+        SessionManager::loadRecoverableDrafts(m_instanceId, projectFilter, fileFilter);
     if (drafts.isEmpty())
         return;
+    int recoveredCount = 0;
     for (const RecoveredDraft &d : drafts) {
+        // Adotta subito atomicamente sotto questa istanza: un eventuale secondo crash non perde nulla!
+        SessionManager::adoptDraft(d, m_instanceId);
+
         EditorTab *tab = nullptr;
         int idx = -1;
         if (!d.filePath.isEmpty()) {
@@ -1836,8 +1866,17 @@ void MainWindow::recoverDraftsIfAny()
             if (idx >= 0)
                 tab = m_tabList[idx];
         }
+        // Evita duplicati se la stessa draftId è già aperta
         if (!tab) {
-            // Riusa la scheda vuota iniziale se presente
+            for (int i = 0; i < m_tabList.size(); ++i) {
+                if (m_tabList[i]->draftId == d.draftId) {
+                    tab = m_tabList[i];
+                    idx = i;
+                    break;
+                }
+            }
+        }
+        if (!tab) {
             if (m_tabList.size() == 1 && m_tabList[0]->filePath.isEmpty() && m_tabList[0]->editor->length() == 0) {
                 tab = m_tabList[0];
                 idx = 0;
@@ -1856,8 +1895,14 @@ void MainWindow::recoverDraftsIfAny()
         tab->editor->setCursorPosition(d.cursorLine, d.cursorCol);
         tab->loaded = true;
         updateTabTitle(idx);
+        ++recoveredCount;
     }
-    statusBar()->showMessage(tr("Recuperate %1 bozze dalla sessione precedente.").arg(drafts.size()), 6000);
+    if (recoveredCount > 0) {
+        statusBar()->showMessage(recoveredCount == 1
+                                     ? tr("Recuperata 1 bozza dalla sessione precedente.")
+                                     : tr("Recuperate %1 bozze dalla sessione precedente.").arg(recoveredCount),
+                                 6000);
+    }
 }
 
 void MainWindow::persistSession()
@@ -2348,8 +2393,9 @@ void MainWindow::closeEvent(QCloseEvent *e)
     if (m_lsp)
         m_lsp->shutdownAll();
     persistSession();
-    SessionManager::clearAllDrafts();
-    SessionManager::markSessionRunning(false);
+    // Pulisce SOLO le bozze e la registrazione di QUESTA istanza (mai le bozze di altre istanze o non recuperate!)
+    SessionManager::clearInstanceDrafts(m_instanceId);
+    SessionManager::unregisterInstance(m_instanceId);
     TimingLog::instance().flush();
     e->accept();
 }
