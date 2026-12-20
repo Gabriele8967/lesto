@@ -84,4 +84,5 @@ private:
     bool m_lastPushFailed = false;
     QString m_selectedRelPath;
     QString m_pendingCommitMessage;
+    quint64 m_pendingCommitRepoGen = 0;
 };

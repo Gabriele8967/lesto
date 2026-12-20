@@ -82,9 +82,9 @@ Le voci vengono spuntate `[x]` solo dopo esecuzione e verifica reale.
 | 1 | Caricamento disco cancella bozza appena recuperata | Chiuso (ctest; live in passo 7) | `4d7a298` | `arch_migration_tests::doc1_namedFileRecoverySurvivesAsyncLoad` |
 | 2 | «Salva con nome» sovrascrive file con estensione aggiunta senza conferma | Chiuso | `4d7a298` | `arch_migration_tests::doc2_saveAsAppendedExtensionConfirmsOverwrite` |
 | 3 | Lettura fallita diventa documento vuoto salvabile | Chiuso (ctest; live in passo 7) | `4d7a298` | `arch_migration_tests::doc3_unreadableFileStaysReadOnlyUnsavable` |
-| 4 | Cartella in sola modifica avvia `git` (`core.fsmonitor`) prima del consenso | Chiuso (ctest; live in passo 7) | Passo 3 | `arch_migration_tests::sec4_untrustedRepoNeverExecutesGitFsmonitor` |
-| 5 | Esempio LaTeX / profilo JSON concede fiducia permanente al progetto corrente | Chiuso | Passo 3 | `arch_migration_tests::sec5_sampleLatexDoesNotTrustCurrentProject` |
-| 6 | F5 su prova Python senza nome usa `.venv` del progetto non attendibile | Chiuso | Passo 3 | `arch_migration_tests::sec6_scratchPythonIgnoresUntrustedProjectVenv` |
+| 4 | Cartella in sola modifica avvia `git` (`core.fsmonitor`) prima del consenso | Chiuso (ctest; live in passo 7) | `2670008` | `arch_migration_tests::sec4_untrustedRepoNeverExecutesGitFsmonitor` |
+| 5 | Esempio LaTeX / profilo JSON concede fiducia permanente al progetto corrente | Chiuso | `2670008` | `arch_migration_tests::sec5_sampleLatexDoesNotTrustCurrentProject` |
+| 6 | F5 su prova Python senza nome usa `.venv` del progetto non attendibile | Chiuso | `2670008` | `arch_migration_tests::sec6_scratchPythonIgnoresUntrustedProjectVenv` |
 | 7 | Dopo trascinamento scheda, Salva/Chiudi agiscono su un altro documento | Chiuso (ctest; live in passo 7) | `4d7a298` | `arch_migration_tests::doc7_dragReorderTabsSavesAndClosesDisplayedDoc` |
 | 8 | Salvataggio altera codifica (Windows-1252/BOM) e fine riga (CRLF/CR) | Chiuso (ctest; live in passo 7) | `4d7a298` | `arch_migration_tests::doc8_preservesEncodingBomAndCrlf` |
 | 9 | Recupero elimina bozza originale anche se adozione fallisce | Chiuso | `4072615` | `arch_migration_tests::draft9_failedAdoptionKeepsOriginal` |
@@ -92,15 +92,15 @@ Le voci vengono spuntate `[x]` solo dopo esecuzione e verifica reale.
 | 11 | Confronto esterno autorizza sovrascrittura di versione C mai mostrata | Chiuso | `4d7a298` | `arch_migration_tests::doc11_externalConflictRejectsStaleOverwrite` |
 | 12 | Autosalvataggio bozza rinviato indefinitamente durante digitazione continua | Chiuso (ctest; live in passo 7) | `4072615` | `arch_migration_tests::draft12_continuousTypingPersistsWithinMaxWait` |
 | 13 | Rinomina file modificato lascia bozza/sessione/LSP al vecchio percorso | Chiuso | `4072615` | `arch_migration_tests::draft13_renameUpdatesDraftMetadataAndSession` |
-| 14 | Commit pendente richiesto in A eseguito in B al cambio progetto | Aperto | — | — |
-| 15 | «Pubblica» ignora `pushRemote`/`remote.pushDefault` rispetto al dialogo | Aperto | — | — |
-| 16 | Sottocartella di repo prepara file sbagliato (cwd != workTreeRoot) | Aperto | — | — |
-| 17 | Spunta su singolo file con glob (`foo[1].c`) altera più voci nell'indice | Aperto | — | — |
+| 14 | Commit pendente richiesto in A eseguito in B al cambio progetto | Chiuso | Passo 4 | `arch_migration_tests::git14_commitPendingCancelledOnRepoSwitch` |
+| 15 | «Pubblica» ignora `pushRemote`/`remote.pushDefault` rispetto al dialogo | Chiuso | Passo 4 | `arch_migration_tests::git15_publishUsesResolvedPushRemoteAndRef` |
+| 16 | Sottocartella di repo prepara file sbagliato (cwd != workTreeRoot) | Chiuso | Passo 4 | `arch_migration_tests::git16_subdirProjectStagesCorrectRepoRootPath` |
+| 17 | Spunta su singolo file con glob (`foo[1].c`) altera più voci nell'indice | Chiuso | Passo 4 | `arch_migration_tests::git17_literalPathspecsSingleFileOnly` |
 | 18 | Due istanze condividono la stessa `workDir` LaTeX | Aperto | — | — |
 | 19 | Revisioni di documenti LaTeX diversi si sopprimono a vicenda | Aperto | — | — |
 | 20 | Salvare un capitolo LaTeX lo trasforma nel documento principale | Aperto | — | — |
 | 21 | Distruzione immediata PTY può bloccare la GUI in `waitpid` | Aperto | — | — |
-| 22 | Nome file iniziante con `-` interpretato come opzione (`latexmk`/`git clone`) | Chiuso | Passo 3 | `arch_migration_tests::sec22_leadingDashLatexAndGitCloneSafe` |
+| 22 | Nome file iniziante con `-` interpretato come opzione (`latexmk`/`git clone`) | Chiuso | `2670008` | `arch_migration_tests::sec22_leadingDashLatexAndGitCloneSafe` |
 | 23 | Server LSP prolisso accumula stderr/stdout senza limite | Aperto | — | — |
 | 24 | Scansione albero file sincrona sul thread grafico | Aperto | — | — |
-| 25 | Cambio progetto riassegna schede/bozze/sessione alla cartella sbagliata | Chiuso | Passo 3 | `arch_migration_tests::ctx25_projectSwitchIsolatesTabsDraftsAndSessions` |
+| 25 | Cambio progetto riassegna schede/bozze/sessione alla cartella sbagliata | Chiuso | `2670008` | `arch_migration_tests::ctx25_projectSwitchIsolatesTabsDraftsAndSessions` |

@@ -251,6 +251,9 @@ void GitPanel::setProjectContext(quint64 projectId, const QString &dirPath, bool
 {
     m_lastPushFailed = false;
     m_selectedRelPath.clear();
+    // #14: annulla sempre qualsiasi commit pendente al cambio/chiusura di repository!
+    m_pendingCommitMessage.clear();
+    m_pendingCommitRepoGen = 0;
     m_feedback->hide();
     updatePublishButton();
     m_git->setContext(projectId, dirPath, trusted);
@@ -298,6 +301,8 @@ void GitPanel::setFeedback(const QString &text, bool isError)
 
 void GitPanel::onStatusUpdated(const GitStatusSnapshot &st)
 {
+    if (st.repoGen != 0 && st.repoGen != m_git->repoGen())
+        return;
     if (st.untrustedRepoDetected) {
         m_stack->setCurrentWidget(m_untrustedPage);
         emit statusSummaryChanged({}, 0, false);
@@ -358,14 +363,18 @@ void GitPanel::onStatusUpdated(const GitStatusSnapshot &st)
 
     emit statusSummaryChanged(st.branch, st.modifiedCount(), true);
 
-    // Se c'era un commit in attesa di verifica indice aggiornato, ora esegui
+    // #14: esegue il commit pendente SOLO se appartiene ancora alla stessa generazione di repository!
     if (!m_pendingCommitMessage.isEmpty()) {
         const QString msg = m_pendingCommitMessage;
+        const quint64 commitGen = m_pendingCommitRepoGen;
         m_pendingCommitMessage.clear();
-        if (staged.isEmpty()) {
-            setFeedback(tr("Nessuna modifica preparata nell'indice: seleziona almeno un file prima del commit."), true);
-        } else {
-            m_git->commitStaged(msg);
+        m_pendingCommitRepoGen = 0;
+        if (commitGen == m_git->repoGen()) {
+            if (staged.isEmpty()) {
+                setFeedback(tr("Nessuna modifica preparata nell'indice: seleziona almeno un file prima del commit."), true);
+            } else {
+                m_git->commitStaged(msg);
+            }
         }
     }
 }
@@ -401,8 +410,9 @@ void GitPanel::triggerCommit(const QString &message)
         m_commitMsg->setFocus();
         return;
     }
-    // Prima del commit aggiorna sempre il riepilogo dell'indice (spec §5)
+    // Prima del commit aggiorna sempre il riepilogo dell'indice (spec §5), legato a repoGen (#14)
     m_pendingCommitMessage = msg;
+    m_pendingCommitRepoGen = m_git->repoGen();
     m_git->refreshStatusNow();
 }
 
@@ -411,21 +421,27 @@ void GitPanel::triggerPublish(bool skipConfirmDialog)
     const auto &st = m_git->lastStatus();
     if (!st.isRepo)
         return;
-    const QString branch = st.branch.isEmpty() ? QStringLiteral("HEAD") : st.branch;
-    const QString dest = st.upstream.isEmpty() ? QStringLiteral("origin/") + branch : st.upstream;
-
-    if (!skipConfirmDialog) {
-        if (!ItalianDialogs::askConfirm(
-                this, tr("Pubblica modifiche"),
-                tr("Pubblicare il ramo locale «%1» su «%2»?\n(Push normale, mai forzato.)").arg(branch, dest),
-                tr("Pubblica"), false, false))
+    const quint64 gen = m_git->repoGen();
+    // #15: risolve il bersaglio effettivo di push (pushRemote / remote.pushDefault / @{push})
+    // PRIMA della conferma e spinge esplicitamente quel remoto e ref!
+    m_git->resolvePushTarget([this, gen, skipConfirmDialog](const GitPushTarget &target) {
+        if (gen != m_git->repoGen())
             return;
-    }
-
-    if (st.upstream.isEmpty())
-        m_git->pushExplicit(QStringLiteral("origin"), branch);
-    else
-        m_git->pushExplicit();
+        if (!target.ok) {
+            setFeedback(target.error, true);
+            return;
+        }
+        if (!skipConfirmDialog) {
+            const QString urlNote = target.remoteUrl.isEmpty() ? QString() : QStringLiteral("\n(%1)").arg(target.remoteUrl);
+            if (!ItalianDialogs::askConfirm(
+                    this, tr("Pubblica modifiche"),
+                    tr("Pubblicare il ramo locale «%1» su «%2»?%3\n(Push normale, mai forzato.)")
+                        .arg(target.localBranch, target.displayDest(), urlNote),
+                    tr("Pubblica"), false, false))
+                return;
+        }
+        m_git->pushResolved(target);
+    });
 }
 
 void GitPanel::triggerUpdate()

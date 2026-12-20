@@ -31,10 +31,12 @@ struct GitFileEntry {
 };
 
 struct GitStatusSnapshot {
+    quint64 repoGen = 0;
     bool isRepo = false;
     bool untrustedRepoDetected = false;
     bool gitAvailable = true;
     QString repoRoot;
+    QString workTreeRoot;
     QString branch;
     QString upstream;
     int ahead = 0;
@@ -51,6 +53,23 @@ struct GitStatusSnapshot {
             if (f.hasStaged())
                 out << f.relPath;
         return out;
+    }
+};
+
+struct GitPushTarget {
+    bool ok = false;
+    QString remote;
+    QString localBranch;
+    QString remoteBranch;
+    QString remoteUrl;
+    bool setUpstream = false;
+    QString error;
+
+    QString displayDest() const
+    {
+        if (remote.isEmpty())
+            return remoteBranch;
+        return remote + QLatin1Char('/') + remoteBranch;
     }
 };
 
@@ -78,8 +97,10 @@ public:
     void setContext(quint64 projectId, const QString &dirPath, bool trusted);
     void setRepositoryDir(const QString &dirPath);
     QString repositoryDir() const { return m_repoDir; }
+    QString workTreeRoot() const { return m_workTreeRoot.isEmpty() ? m_repoDir : m_workTreeRoot; }
     bool isTrusted() const { return m_trusted; }
     quint64 projectId() const { return m_projectId; }
+    quint64 repoGen() const { return m_repoGen; }
     const GitStatusSnapshot &lastStatus() const { return m_lastStatus; }
     bool isWriteBusy() const { return m_writeActive; }
 
@@ -96,6 +117,8 @@ public:
     void stageFile(const QString &relPath);
     void unstageFile(const QString &relPath);
     void commitStaged(const QString &message);
+    void resolvePushTarget(std::function<void(const GitPushTarget &)> cb);
+    void pushResolved(const GitPushTarget &target);
     void pushExplicit(const QString &remote = {}, const QString &branch = {});
     void updateFastForward();
     void listBranches();
@@ -120,12 +143,16 @@ private:
     using DoneCallback = std::function<void(const GitCommandResult &)>;
 
     void runGitAsync(const QString &cwd, const QStringList &args, DoneCallback cb);
+    void runStatusWithWorkTree(quint64 gen, const QString &workTree);
     void enqueueWrite(std::function<void(std::function<void()>)> task);
     void drainWriteQueue();
 
     quint64 m_projectId = 0;
+    quint64 m_repoGen = 0;
     bool m_trusted = true;
     QString m_repoDir;
+    QString m_workTreeRoot;
+    bool m_workTreeResolved = false;
     QString m_gitExe;
     GitStatusSnapshot m_lastStatus;
     QTimer m_refreshTimer;

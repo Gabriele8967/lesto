@@ -3,6 +3,7 @@
 
 #include "FileExplorer.h"
 #include "GitClient.h"
+#include "GitPanel.h"
 #include "LatexEditor.h"
 #include "MainWindow.h"
 #include "PreviewController.h"
@@ -637,6 +638,181 @@ private slots:
                          "La bozza di a.py è stata riassegnata al progetto B dopo il cambio progetto!");
             }
         }
+    }
+
+    // #14: Commit pendente richiesto su repo A NON deve mai eseguirsi su repo B al cambio progetto!
+    void git14_commitPendingCancelledOnRepoSwitch()
+    {
+        auto initRepo = [&](const QString &dir, const QString &fname, bool stageChange) {
+            auto run = [&](const QStringList &args) {
+                QProcess p;
+                p.setWorkingDirectory(dir);
+                p.start(QStringLiteral("git"), args);
+                QVERIFY(p.waitForFinished(10000));
+                QCOMPARE(p.exitCode(), 0);
+            };
+            run({"init", "-q", "-b", "main"});
+            run({"config", "user.name", "Test"});
+            run({"config", "user.email", "t@example.com"});
+            writeBytes(dir + '/' + fname, "base\n");
+            run({"add", fname});
+            run({"commit", "-q", "-m", "init"});
+            writeBytes(dir + '/' + fname, "modificato\n");
+            if (stageChange)
+                run({"add", fname});
+        };
+
+        QTemporaryDir repoA, repoB;
+        initRepo(repoA.path(), "a.txt", true);
+        initRepo(repoB.path(), "b.txt", true);
+
+        GitPanel panel;
+        panel.setProjectDir(repoA.path());
+        QVERIFY(spinUntil([&] { return panel.client()->lastStatus().isRepo; }, 5000));
+
+        // Richiede commit in A e cambia IMMEDIATAMENTE a B prima che il refresh completi!
+        panel.triggerCommit(QStringLiteral("COMMIT_SOLO_DI_A"));
+        panel.setProjectDir(repoB.path());
+        QTest::qWait(800);
+
+        QProcess logB;
+        logB.setWorkingDirectory(repoB.path());
+        logB.start(QStringLiteral("git"), {"log", "--format=%s"});
+        QVERIFY(logB.waitForFinished(5000));
+        const QString logStr = QString::fromUtf8(logB.readAllStandardOutput());
+        QVERIFY2(!logStr.contains("COMMIT_SOLO_DI_A"),
+                 qPrintable("Il commit pendente di A è stato eseguito per errore in B! Log B:\n" + logStr));
+    }
+
+    // #15: Pubblica risolve pushRemote / remote.pushDefault e spinge esplicitamente sul remoto/ref risolto!
+    void git15_publishUsesResolvedPushRemoteAndRef()
+    {
+        QTemporaryDir originBare, pubBare, work;
+        auto run = [](const QString &cwd, const QStringList &args) {
+            QProcess p;
+            p.setWorkingDirectory(cwd);
+            p.start(QStringLiteral("git"), args);
+            QVERIFY(p.waitForFinished(10000));
+            QCOMPARE(p.exitCode(), 0);
+        };
+        run(originBare.path(), {"init", "--bare", "-q", "-b", "main"});
+        run(pubBare.path(), {"init", "--bare", "-q", "-b", "main"});
+        run(work.path(), {"init", "-q", "-b", "main"});
+        run(work.path(), {"config", "user.name", "Test"});
+        run(work.path(), {"config", "user.email", "t@example.com"});
+        run(work.path(), {"remote", "add", "origin", originBare.path()});
+        run(work.path(), {"remote", "add", "pubrem", pubBare.path()});
+        writeBytes(work.path() + "/f.txt", "v1\n");
+        run(work.path(), {"add", "f.txt"});
+        run(work.path(), {"commit", "-q", "-m", "v1"});
+        run(work.path(), {"push", "-u", "origin", "main"});
+        // Configura branch.main.pushRemote = pubrem (triangolare: upstream=origin/main, pushRemote=pubrem)
+        run(work.path(), {"config", "branch.main.pushRemote", "pubrem"});
+        writeBytes(work.path() + "/f.txt", "v2\n");
+        run(work.path(), {"add", "f.txt"});
+        run(work.path(), {"commit", "-q", "-m", "v2_triangolare"});
+
+        // Rimuove branch.main.merge così upstream è vuoto ma pushRemote è pubrem!
+        run(work.path(), {"config", "--unset", "branch.main.merge"});
+        run(work.path(), {"config", "--unset", "branch.main.remote"});
+
+        GitPanel panel;
+        panel.setProjectDir(work.path());
+        QVERIFY(spinUntil([&] { return panel.client()->lastStatus().isRepo; }, 5000));
+
+        bool pushDone = false, pushOk = false;
+        QObject::connect(panel.client(), &GitClient::pushFinished, [&](bool ok, const QString &) {
+            pushOk = ok;
+            pushDone = true;
+        });
+        panel.triggerPublish(true);
+        QVERIFY(spinUntil([&] { return pushDone; }, 10000));
+        QVERIFY(pushOk);
+
+        // Il commit v2_triangolare DEVE essere arrivato su pubBare (pushRemote), NON su originBare!
+        QProcess logPub;
+        logPub.setWorkingDirectory(pubBare.path());
+        logPub.start(QStringLiteral("git"), {"log", "--all", "--format=%s"});
+        QVERIFY(logPub.waitForFinished(5000));
+        const QString pubLog = QString::fromUtf8(logPub.readAllStandardOutput());
+        QVERIFY2(pubLog.contains("v2_triangolare"),
+                 qPrintable("Pubblica ha ignorato branch.main.pushRemote=pubrem! Log pubrem:\n" + pubLog));
+    }
+
+    // #16: Aprendo una sottocartella repo/src, preparare `a.c` (in radice) deve preparare `repo/a.c`, NON `repo/src/a.c`!
+    void git16_subdirProjectStagesCorrectRepoRootPath()
+    {
+        QTemporaryDir repo;
+        auto run = [&](const QStringList &args) {
+            QProcess p;
+            p.setWorkingDirectory(repo.path());
+            p.start(QStringLiteral("git"), args);
+            QVERIFY(p.waitForFinished(10000));
+            QCOMPARE(p.exitCode(), 0);
+        };
+        run({"init", "-q", "-b", "main"});
+        run({"config", "user.name", "Test"});
+        run({"config", "user.email", "t@example.com"});
+        writeBytes(repo.path() + "/a.c", "int root = 1;\n");
+        writeBytes(repo.path() + "/src/a.c", "int sub = 1;\n");
+        run({"add", "."});
+        run({"commit", "-q", "-m", "init"});
+
+        // Modifica entrambi i file
+        writeBytes(repo.path() + "/a.c", "int root = 2;\n");
+        writeBytes(repo.path() + "/src/a.c", "int sub = 2;\n");
+
+        // Apre GitClient nella sottocartella repo/src!
+        GitClient gc;
+        gc.setRepositoryDir(repo.path() + "/src");
+        QVERIFY(spinUntil([&] { return gc.lastStatus().isRepo && gc.lastStatus().files.size() == 2; }, 5000));
+
+        // Prepara `a.c` (relPath restituito da porcelain v2, ovvero il file nella radice del repo!)
+        gc.stageFile(QStringLiteral("a.c"));
+        QVERIFY(spinUntil([&] {
+            for (const auto &f : gc.lastStatus().files)
+                if (f.hasStaged())
+                    return true;
+            return false;
+        }, 5000));
+
+        const QStringList staged = gc.lastStatus().stagedFiles();
+        QVERIFY2(staged.contains("a.c") && !staged.contains("src/a.c"),
+                 qPrintable("Preparato il file sbagliato dalla sottocartella! Staged: " + staged.join(", ")));
+    }
+
+    // #17: Con `foo[1].c` e `foo1.c` entrambi modificati, preparare `foo[1].c` DEVE preparare SOLO `foo[1].c` (--literal-pathspecs)!
+    void git17_literalPathspecsSingleFileOnly()
+    {
+        QTemporaryDir repo;
+        auto run = [&](const QStringList &args) {
+            QProcess p;
+            p.setWorkingDirectory(repo.path());
+            p.start(QStringLiteral("git"), args);
+            QVERIFY(p.waitForFinished(10000));
+            QCOMPARE(p.exitCode(), 0);
+        };
+        run({"init", "-q", "-b", "main"});
+        run({"config", "user.name", "Test"});
+        run({"config", "user.email", "t@example.com"});
+        writeBytes(repo.path() + "/foo[1].c", "int a = 1;\n");
+        writeBytes(repo.path() + "/foo1.c", "int b = 1;\n");
+        run({"--literal-pathspecs", "add", "."});
+        run({"commit", "-q", "-m", "init"});
+
+        writeBytes(repo.path() + "/foo[1].c", "int a = 2;\n");
+        writeBytes(repo.path() + "/foo1.c", "int b = 2;\n");
+
+        GitClient gc;
+        gc.setRepositoryDir(repo.path());
+        QVERIFY(spinUntil([&] { return gc.lastStatus().isRepo && gc.lastStatus().files.size() == 2; }, 5000));
+
+        gc.stageFile(QStringLiteral("foo[1].c"));
+        QVERIFY(spinUntil([&] { return !gc.lastStatus().stagedFiles().isEmpty(); }, 5000));
+
+        const QStringList staged = gc.lastStatus().stagedFiles();
+        QVERIFY2(staged.size() == 1 && staged.first() == QLatin1String("foo[1].c"),
+                 qPrintable("git add ha espanso il glob foo[1].c su altri file! Staged: " + staged.join(", ")));
     }
 };
 

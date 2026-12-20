@@ -44,10 +44,20 @@ static bool hasDotGitUpward(const QString &dirPath)
 void GitClient::setContext(quint64 projectId, const QString &dirPath, bool trusted)
 {
     m_refreshTimer.stop();
+    // #14: incrementa repoGen e svuota la coda di scrittura pendente così nessuna operazione
+    // in volo del vecchio repository può applicarsi o emettere eventi sul nuovo!
+    ++m_repoGen;
+    m_writeQueue.clear();
+    m_statusInFlight = false;
+    m_statusQueued = false;
+
     m_projectId = projectId;
     m_trusted = trusted;
     m_repoDir = dirPath.isEmpty() ? QString() : QDir(dirPath).absolutePath();
+    m_workTreeRoot.clear();
+    m_workTreeResolved = false;
     m_lastStatus = GitStatusSnapshot{};
+    m_lastStatus.repoGen = m_repoGen;
     m_lastStatus.gitAvailable = !m_gitExe.isEmpty();
 
     if (m_repoDir.isEmpty()) {
@@ -85,7 +95,10 @@ void GitClient::runGitAsync(const QString &cwd, const QStringList &args, DoneCal
     auto *p = new QProcess(this);
     p->setWorkingDirectory(cwd);
     p->setProgram(m_gitExe);
-    p->setArguments(args);
+    QStringList fullArgs;
+    fullArgs << QStringLiteral("-c") << QStringLiteral("core.pager=cat");
+    fullArgs << args;
+    p->setArguments(fullArgs);
 
     // Usa il gestore di credenziali di sistema senza bloccarsi su prompt da terminale
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -280,41 +293,81 @@ void GitClient::refreshStatusNow()
     m_statusInFlight = true;
     m_statusQueued = false;
 
+    const quint64 gen = m_repoGen;
     const QString cwd = m_repoDir;
-    // Lettura diretta con --porcelain=v2 --branch -z (spec §5): veloce e non contatta il remoto!
     if (m_gitExe.isEmpty()) {
         m_statusInFlight = false;
         m_lastStatus = GitStatusSnapshot{};
+        m_lastStatus.repoGen = gen;
         m_lastStatus.gitAvailable = false;
         emit statusUpdated(m_lastStatus);
         return;
     }
 
+    // #16: risolve una sola volta la vera radice del worktree (`rev-parse --show-toplevel`)
+    // così tutti i comandi successivi (add/reset/diff/status) usano `workTreeRoot` come cwd!
+    if (!m_workTreeResolved) {
+        runGitAsync(cwd, {QStringLiteral("rev-parse"), QStringLiteral("--show-toplevel")},
+                    [this, gen](const GitCommandResult &r) {
+                        if (gen != m_repoGen)
+                            return;
+                        if (r.ok && !r.stdoutText.trimmed().isEmpty()) {
+                            m_workTreeRoot = QDir(r.stdoutText.trimmed()).absolutePath();
+                            m_workTreeResolved = true;
+                            runStatusWithWorkTree(gen, m_workTreeRoot);
+                        } else {
+                            m_statusInFlight = false;
+                            m_workTreeRoot.clear();
+                            m_workTreeResolved = false;
+                            m_lastStatus = GitStatusSnapshot{};
+                            m_lastStatus.repoGen = gen;
+                            m_lastStatus.isRepo = false;
+                            m_lastStatus.error = r.stderrText.trimmed();
+                            emit statusUpdated(m_lastStatus);
+                            if (m_statusQueued)
+                                refreshStatusNow();
+                        }
+                    });
+        return;
+    }
+
+    runStatusWithWorkTree(gen, m_workTreeRoot);
+}
+
+void GitClient::runStatusWithWorkTree(quint64 gen, const QString &workTree)
+{
+    // Lettura diretta con --porcelain=v2 --branch -z (spec §5): veloce e non contatta il remoto!
     auto *p = new QProcess(this);
-    p->setWorkingDirectory(cwd);
+    p->setWorkingDirectory(workTree);
     p->setProgram(m_gitExe);
     p->setArguments({QStringLiteral("--no-optional-locks"), QStringLiteral("status"),
                      QStringLiteral("--porcelain=v2"), QStringLiteral("--branch"), QStringLiteral("-z")});
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
     env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
     p->setProcessEnvironment(env);
 
-    connect(p, &QProcess::finished, this, [this, p, cwd](int code, QProcess::ExitStatus st) {
+    connect(p, &QProcess::finished, this, [this, p, gen, workTree](int code, QProcess::ExitStatus st) {
         const QByteArray out = p->readAllStandardOutput();
         const QString err = QString::fromUtf8(p->readAllStandardError());
         p->deleteLater();
 
+        if (gen != m_repoGen)
+            return;
         m_statusInFlight = false;
-        if (cwd == m_repoDir) {
-            if (st == QProcess::NormalExit && code == 0) {
-                m_lastStatus = parsePorcelainV2(out, cwd);
-            } else {
-                m_lastStatus = GitStatusSnapshot{};
-                m_lastStatus.isRepo = false;
-                m_lastStatus.error = err.trimmed();
-            }
-            emit statusUpdated(m_lastStatus);
+        if (st == QProcess::NormalExit && code == 0) {
+            m_lastStatus = parsePorcelainV2(out, workTree);
+            m_lastStatus.repoGen = gen;
+            m_lastStatus.workTreeRoot = workTree;
+        } else {
+            m_workTreeResolved = false;
+            m_workTreeRoot.clear();
+            m_lastStatus = GitStatusSnapshot{};
+            m_lastStatus.repoGen = gen;
+            m_lastStatus.isRepo = false;
+            m_lastStatus.error = err.trimmed();
         }
+        emit statusUpdated(m_lastStatus);
         if (m_statusQueued)
             refreshStatusNow();
     });
@@ -326,8 +379,10 @@ void GitClient::requestFileDiff(const QString &relPath, bool untracked)
     if (m_repoDir.isEmpty() || relPath.isEmpty() || !m_trusted)
         return;
 
+    const quint64 gen = m_repoGen;
+    const QString wt = workTreeRoot();
     if (untracked) {
-        QFile f(QDir(m_repoDir).filePath(relPath));
+        QFile f(QDir(wt).filePath(relPath));
         QString fakeDiff;
         if (f.open(QIODevice::ReadOnly)) {
             const QByteArray data = f.read(512 * 1024);
@@ -349,18 +404,23 @@ void GitClient::requestFileDiff(const QString &relPath, bool untracked)
 
     auto state = std::make_shared<std::pair<QString, QString>>();
     auto remaining = std::make_shared<int>(2);
-    auto finish = [this, relPath, state, remaining] {
-        if (--(*remaining) == 0)
+    auto finish = [this, gen, relPath, state, remaining] {
+        if (--(*remaining) == 0 && gen == m_repoGen)
             emit fileDiffReady(relPath, state->first, state->second);
     };
 
-    runGitAsync(m_repoDir, {QStringLiteral("diff"), QStringLiteral("--cached"), QStringLiteral("--no-color"),
-                            QStringLiteral("--"), relPath},
+    // #16, #17: esegue in `workTreeRoot` con `--literal-pathspecs`, `--no-ext-diff`, `--no-textconv`
+    runGitAsync(wt, {QStringLiteral("--literal-pathspecs"), QStringLiteral("diff"),
+                     QStringLiteral("--no-ext-diff"), QStringLiteral("--no-textconv"),
+                     QStringLiteral("--cached"), QStringLiteral("--no-color"),
+                     QStringLiteral("--"), relPath},
                 [state, finish](const GitCommandResult &r) {
                     state->first = r.stdoutText;
                     finish();
                 });
-    runGitAsync(m_repoDir, {QStringLiteral("diff"), QStringLiteral("--no-color"), QStringLiteral("--"), relPath},
+    runGitAsync(wt, {QStringLiteral("--literal-pathspecs"), QStringLiteral("diff"),
+                     QStringLiteral("--no-ext-diff"), QStringLiteral("--no-textconv"),
+                     QStringLiteral("--no-color"), QStringLiteral("--"), relPath},
                 [state, finish](const GitCommandResult &r) {
                     state->second = r.stdoutText;
                     finish();
@@ -369,12 +429,21 @@ void GitClient::requestFileDiff(const QString &relPath, bool untracked)
 
 void GitClient::initRepository()
 {
-    if (m_repoDir.isEmpty())
+    if (m_repoDir.isEmpty() || !m_trusted)
         return;
-    enqueueWrite([this, dir = m_repoDir](std::function<void()> done) {
-        runGitAsync(dir, {QStringLiteral("init")}, [this, done](const GitCommandResult &r) {
-            emit operationFinished(tr("Inizializza"), r.ok, r.ok ? tr("Repository Git inizializzato.") : r.stderrText.trimmed());
-            refreshStatusNow();
+    const quint64 gen = m_repoGen;
+    enqueueWrite([this, gen, dir = m_repoDir](std::function<void()> done) {
+        if (gen != m_repoGen) {
+            done();
+            return;
+        }
+        runGitAsync(dir, {QStringLiteral("init")}, [this, gen, done](const GitCommandResult &r) {
+            if (gen == m_repoGen) {
+                m_workTreeResolved = false;
+                emit operationFinished(tr("Inizializza"), r.ok,
+                                       r.ok ? tr("Repository Git inizializzato.") : r.stderrText.trimmed());
+                refreshStatusNow();
+            }
             done();
         });
     });
@@ -406,29 +475,44 @@ void GitClient::cloneRepository(const QString &url, const QString &destDir)
 
 void GitClient::stageFile(const QString &relPath)
 {
-    if (m_repoDir.isEmpty() || relPath.isEmpty())
+    if (m_repoDir.isEmpty() || relPath.isEmpty() || !m_trusted)
         return;
-    enqueueWrite([this, dir = m_repoDir, relPath](std::function<void()> done) {
-        runGitAsync(dir, {QStringLiteral("add"), QStringLiteral("--"), relPath}, [this, done](const GitCommandResult &r) {
-            if (!r.ok)
-                emit operationFinished(tr("Prepara file"), false, r.stderrText.trimmed());
+    const quint64 gen = m_repoGen;
+    const QString wt = workTreeRoot();
+    enqueueWrite([this, gen, wt, relPath](std::function<void()> done) {
+        if (gen != m_repoGen) {
             done();
-        });
+            return;
+        }
+        // #16, #17: `workTreeRoot` come cwd + `--literal-pathspecs` così `foo[1].c` non espande mai glob!
+        runGitAsync(wt, {QStringLiteral("--literal-pathspecs"), QStringLiteral("add"), QStringLiteral("--"), relPath},
+                    [this, gen, done](const GitCommandResult &r) {
+                        if (gen == m_repoGen && !r.ok)
+                            emit operationFinished(tr("Prepara file"), false, r.stderrText.trimmed());
+                        done();
+                    });
     });
 }
 
 void GitClient::unstageFile(const QString &relPath)
 {
-    if (m_repoDir.isEmpty() || relPath.isEmpty())
+    if (m_repoDir.isEmpty() || relPath.isEmpty() || !m_trusted)
         return;
+    const quint64 gen = m_repoGen;
+    const QString wt = workTreeRoot();
     const bool unborn = m_lastStatus.unbornHead;
-    enqueueWrite([this, dir = m_repoDir, relPath, unborn](std::function<void()> done) {
-        const QStringList args = unborn
-                                     ? QStringList{QStringLiteral("rm"), QStringLiteral("--cached"), QStringLiteral("--"), relPath}
-                                     : QStringList{QStringLiteral("reset"), QStringLiteral("-q"), QStringLiteral("HEAD"),
-                                                   QStringLiteral("--"), relPath};
-        runGitAsync(dir, args, [this, done](const GitCommandResult &r) {
-            if (!r.ok)
+    enqueueWrite([this, gen, wt, relPath, unborn](std::function<void()> done) {
+        if (gen != m_repoGen) {
+            done();
+            return;
+        }
+        const QStringList args =
+            unborn ? QStringList{QStringLiteral("--literal-pathspecs"), QStringLiteral("rm"),
+                                 QStringLiteral("--cached"), QStringLiteral("--"), relPath}
+                   : QStringList{QStringLiteral("--literal-pathspecs"), QStringLiteral("reset"),
+                                 QStringLiteral("-q"), QStringLiteral("HEAD"), QStringLiteral("--"), relPath};
+        runGitAsync(wt, args, [this, gen, done](const GitCommandResult &r) {
+            if (gen == m_repoGen && !r.ok)
                 emit operationFinished(tr("Rimuovi dall'indice"), false, r.stderrText.trimmed());
             done();
         });
@@ -437,13 +521,134 @@ void GitClient::unstageFile(const QString &relPath)
 
 void GitClient::commitStaged(const QString &message)
 {
-    if (m_repoDir.isEmpty() || message.trimmed().isEmpty())
+    if (m_repoDir.isEmpty() || message.trimmed().isEmpty() || !m_trusted)
         return;
-    enqueueWrite([this, dir = m_repoDir, msg = message.trimmed()](std::function<void()> done) {
-        runGitAsync(dir, {QStringLiteral("commit"), QStringLiteral("-m"), msg}, [this, done](const GitCommandResult &r) {
-            const QString info = r.ok ? r.stdoutText.section('\n', 0, 0).trimmed() : r.stderrText.trimmed();
-            emit operationFinished(tr("Commit locale"), r.ok, info);
-            refreshStatusNow();
+    const quint64 gen = m_repoGen;
+    const QString wt = workTreeRoot();
+    enqueueWrite([this, gen, wt, msg = message.trimmed()](std::function<void()> done) {
+        if (gen != m_repoGen) {
+            done();
+            return;
+        }
+        runGitAsync(wt, {QStringLiteral("commit"), QStringLiteral("-m"), msg}, [this, gen, done](const GitCommandResult &r) {
+            if (gen == m_repoGen) {
+                const QString info = r.ok ? r.stdoutText.section('\n', 0, 0).trimmed() : r.stderrText.trimmed();
+                emit operationFinished(tr("Commit locale"), r.ok, info);
+                refreshStatusNow();
+            }
+            done();
+        });
+    });
+}
+
+void GitClient::resolvePushTarget(std::function<void(const GitPushTarget &)> cb)
+{
+    if (m_repoDir.isEmpty() || !m_trusted || !m_lastStatus.isRepo) {
+        cb({false, {}, {}, {}, {}, false, tr("Repository Git non attivo.")});
+        return;
+    }
+    const QString branch = m_lastStatus.branch;
+    if (branch.isEmpty() || branch == QLatin1String("HEAD scollegato")) {
+        cb({false, {}, {}, {}, {}, false, tr("Impossibile pubblicare da HEAD scollegato: crea o attiva un ramo.")});
+        return;
+    }
+
+    const quint64 gen = m_repoGen;
+    const QString wt = workTreeRoot();
+    const bool noUpstream = m_lastStatus.upstream.isEmpty();
+
+    auto finishWithRemote = [this, gen, wt, branch, noUpstream, cb](const QString &remote, const QString &remoteBranch) {
+        if (gen != m_repoGen)
+            return;
+        const QString effRemote = remote.isEmpty() ? QStringLiteral("origin") : remote;
+        const QString effRemBranch = remoteBranch.isEmpty() ? branch : remoteBranch;
+        runGitAsync(wt, {QStringLiteral("remote"), QStringLiteral("get-url"), effRemote},
+                    [this, gen, effRemote, branch, effRemBranch, noUpstream, cb](const GitCommandResult &ur) {
+                        if (gen != m_repoGen)
+                            return;
+                        GitPushTarget t;
+                        t.localBranch = branch;
+                        t.remote = effRemote;
+                        t.remoteBranch = effRemBranch;
+                        t.setUpstream = noUpstream;
+                        if (ur.ok) {
+                            t.ok = true;
+                            t.remoteUrl = ur.stdoutText.trimmed();
+                        } else {
+                            t.ok = false;
+                            t.error = tr("Remoto «%1» non configurato.").arg(effRemote);
+                        }
+                        cb(t);
+                    });
+    };
+
+    // #15: interroga la risoluzione reale di Git (`@{push}` -> `branch.<cur>.pushRemote` -> `remote.pushDefault` -> `branch.<cur>.remote` -> `origin`)
+    runGitAsync(wt, {QStringLiteral("rev-parse"), QStringLiteral("--abbrev-ref"), QStringLiteral("--symbolic-full-name"),
+                     QStringLiteral("@{push}")},
+                [this, gen, wt, branch, finishWithRemote](const GitCommandResult &pr) {
+                    if (gen != m_repoGen)
+                        return;
+                    const QString pushRef = pr.stdoutText.trimmed();
+                    if (pr.ok && pushRef.contains(QLatin1Char('/'))) {
+                        const int slash = pushRef.indexOf(QLatin1Char('/'));
+                        finishWithRemote(pushRef.left(slash), pushRef.mid(slash + 1));
+                        return;
+                    }
+                    // Controlla branch.<cur>.pushRemote, poi remote.pushDefault, poi branch.<cur>.remote
+                    runGitAsync(wt, {QStringLiteral("config"), QStringLiteral("--get"),
+                                     QStringLiteral("branch.%1.pushRemote").arg(branch)},
+                                [this, gen, wt, branch, finishWithRemote](const GitCommandResult &r1) {
+                                    if (gen != m_repoGen)
+                                        return;
+                                    if (r1.ok && !r1.stdoutText.trimmed().isEmpty()) {
+                                        finishWithRemote(r1.stdoutText.trimmed(), branch);
+                                        return;
+                                    }
+                                    runGitAsync(wt, {QStringLiteral("config"), QStringLiteral("--get"),
+                                                     QStringLiteral("remote.pushDefault")},
+                                                [this, gen, wt, branch, finishWithRemote](const GitCommandResult &r2) {
+                                                    if (gen != m_repoGen)
+                                                        return;
+                                                    if (r2.ok && !r2.stdoutText.trimmed().isEmpty()) {
+                                                        finishWithRemote(r2.stdoutText.trimmed(), branch);
+                                                        return;
+                                                    }
+                                                    runGitAsync(wt, {QStringLiteral("config"), QStringLiteral("--get"),
+                                                                     QStringLiteral("branch.%1.remote").arg(branch)},
+                                                                [this, gen, branch, finishWithRemote](const GitCommandResult &r3) {
+                                                                    if (gen != m_repoGen)
+                                                                        return;
+                                                                    finishWithRemote(r3.ok ? r3.stdoutText.trimmed() : QString(), branch);
+                                                                });
+                                                });
+                                });
+                });
+}
+
+void GitClient::pushResolved(const GitPushTarget &target)
+{
+    if (m_repoDir.isEmpty() || !m_trusted || !target.ok || target.remote.isEmpty() || target.localBranch.isEmpty())
+        return;
+    const quint64 gen = m_repoGen;
+    const QString wt = workTreeRoot();
+    const QString remBranch = target.remoteBranch.isEmpty() ? target.localBranch : target.remoteBranch;
+    const QString refspec = QStringLiteral("refs/heads/%1:refs/heads/%2").arg(target.localBranch, remBranch);
+    // MAI push forzato (--force)! Push esplicito sul remoto e ref risolti e mostrati all'utente (#15).
+    enqueueWrite([this, gen, wt, remote = target.remote, refspec, setUp = target.setUpstream](std::function<void()> done) {
+        if (gen != m_repoGen) {
+            done();
+            return;
+        }
+        QStringList args{QStringLiteral("push")};
+        if (setUp)
+            args << QStringLiteral("-u");
+        args << QStringLiteral("--") << remote << refspec;
+        runGitAsync(wt, args, [this, gen, done](const GitCommandResult &r) {
+            if (gen == m_repoGen) {
+                const QString msg = (r.stderrText + '\n' + r.stdoutText).trimmed();
+                emit pushFinished(r.ok, r.ok ? tr("Pubblicazione riuscita.") : msg);
+                refreshStatusNow();
+            }
             done();
         });
     });
@@ -451,57 +656,73 @@ void GitClient::commitStaged(const QString &message)
 
 void GitClient::pushExplicit(const QString &remote, const QString &branch)
 {
-    if (m_repoDir.isEmpty())
+    if (m_repoDir.isEmpty() || !m_trusted)
         return;
-    // MAI push forzato (--force)! (spec §5)
-    enqueueWrite([this, dir = m_repoDir, remote, branch](std::function<void()> done) {
-        QStringList args{QStringLiteral("push")};
-        if (!remote.isEmpty() && !branch.isEmpty())
-            args << QStringLiteral("-u") << remote << branch;
-        runGitAsync(dir, args, [this, done](const GitCommandResult &r) {
-            const QString msg = (r.stderrText + '\n' + r.stdoutText).trimmed();
-            emit pushFinished(r.ok, r.ok ? tr("Pubblicazione riuscita.") : msg);
-            refreshStatusNow();
-            done();
-        });
+    if (!remote.isEmpty() && !branch.isEmpty()) {
+        GitPushTarget t;
+        t.ok = true;
+        t.remote = remote;
+        t.localBranch = branch;
+        t.remoteBranch = branch;
+        t.setUpstream = true;
+        pushResolved(t);
+        return;
+    }
+    resolvePushTarget([this](const GitPushTarget &t) {
+        if (t.ok)
+            pushResolved(t);
+        else
+            emit pushFinished(false, t.error);
     });
 }
 
 void GitClient::updateFastForward()
 {
-    if (m_repoDir.isEmpty())
+    if (m_repoDir.isEmpty() || !m_trusted)
         return;
-    enqueueWrite([this, dir = m_repoDir](std::function<void()> done) {
+    const quint64 gen = m_repoGen;
+    const QString wt = workTreeRoot();
+    enqueueWrite([this, gen, wt](std::function<void()> done) {
+        if (gen != m_repoGen) {
+            done();
+            return;
+        }
         // 1) Fetch remoto
-        runGitAsync(dir, {QStringLiteral("fetch"), QStringLiteral("--prune")}, [this, dir, done](const GitCommandResult &fr) {
+        runGitAsync(wt, {QStringLiteral("fetch"), QStringLiteral("--prune")}, [this, gen, wt, done](const GitCommandResult &fr) {
+            if (gen != m_repoGen) {
+                done();
+                return;
+            }
             if (!fr.ok) {
                 emit updateFinished(UpdateOutcome::Error, fr.stderrText.trimmed());
                 done();
                 return;
             }
             // 2) Avanza SOLO se fast-forward possibile; se i rami divergono conserva lo stato!
-            runGitAsync(dir, {QStringLiteral("merge"), QStringLiteral("--ff-only"), QStringLiteral("@{u}")},
-                        [this, done](const GitCommandResult &mr) {
-                            if (mr.ok) {
-                                const bool already = mr.stdoutText.contains(QLatin1String("Already up to date"));
-                                emit updateFinished(already ? UpdateOutcome::UpToDate : UpdateOutcome::FastForwarded,
-                                                    already ? tr("Il ramo è già aggiornato.")
-                                                            : tr("Aggiornamento fast-forward completato."));
-                            } else if (mr.stderrText.contains(QLatin1String("no upstream")) ||
-                                       mr.stderrText.contains(QLatin1String("no tracking"))) {
-                                emit updateFinished(UpdateOutcome::NoUpstream,
-                                                    tr("Questo ramo non ha un ramo remoto collegato: usa Pubblica per impostarlo."));
-                            } else if (mr.stderrText.contains(QLatin1String("Not possible to fast-forward")) ||
-                                       mr.stderrText.contains(QLatin1String("diverged"))) {
-                                emit updateFinished(
-                                    UpdateOutcome::Diverged,
-                                    tr("I rami locale e remoto divergono: nessuna modifica è stata toccata.\n"
-                                       "Opzioni dal terminale: 'git rebase @{u}' per riapplicare i commit locali "
-                                       "oppure 'git merge @{u}' per creare un commit di unione."));
-                            } else {
-                                emit updateFinished(UpdateOutcome::Error, mr.stderrText.trimmed());
+            runGitAsync(wt, {QStringLiteral("merge"), QStringLiteral("--ff-only"), QStringLiteral("@{u}")},
+                        [this, gen, done](const GitCommandResult &mr) {
+                            if (gen == m_repoGen) {
+                                if (mr.ok) {
+                                    const bool already = mr.stdoutText.contains(QLatin1String("Already up to date"));
+                                    emit updateFinished(already ? UpdateOutcome::UpToDate : UpdateOutcome::FastForwarded,
+                                                        already ? tr("Il ramo è già aggiornato.")
+                                                                : tr("Aggiornamento fast-forward completato."));
+                                } else if (mr.stderrText.contains(QLatin1String("no upstream")) ||
+                                           mr.stderrText.contains(QLatin1String("no tracking"))) {
+                                    emit updateFinished(UpdateOutcome::NoUpstream,
+                                                        tr("Questo ramo non ha un ramo remoto collegato: usa Pubblica per impostarlo."));
+                                } else if (mr.stderrText.contains(QLatin1String("Not possible to fast-forward")) ||
+                                           mr.stderrText.contains(QLatin1String("diverged"))) {
+                                    emit updateFinished(
+                                        UpdateOutcome::Diverged,
+                                        tr("I rami locale e remoto divergono: nessuna modifica è stata toccata.\n"
+                                           "Opzioni dal terminale: 'git rebase @{u}' per riapplicare i commit locali "
+                                           "oppure 'git merge @{u}' per creare un commit di unione."));
+                                } else {
+                                    emit updateFinished(UpdateOutcome::Error, mr.stderrText.trimmed());
+                                }
+                                refreshStatusNow();
                             }
-                            refreshStatusNow();
                             done();
                         });
         });
@@ -510,10 +731,13 @@ void GitClient::updateFastForward()
 
 void GitClient::listBranches()
 {
-    if (m_repoDir.isEmpty())
+    if (m_repoDir.isEmpty() || !m_trusted)
         return;
-    runGitAsync(m_repoDir, {QStringLiteral("branch"), QStringLiteral("--format=%(HEAD)|%(refname:short)")},
-                [this](const GitCommandResult &r) {
+    const quint64 gen = m_repoGen;
+    runGitAsync(workTreeRoot(), {QStringLiteral("branch"), QStringLiteral("--format=%(HEAD)|%(refname:short)")},
+                [this, gen](const GitCommandResult &r) {
+                    if (gen != m_repoGen)
+                        return;
                     QStringList branches;
                     QString current;
                     if (r.ok) {
@@ -533,13 +757,21 @@ void GitClient::listBranches()
 
 void GitClient::createBranch(const QString &branchName)
 {
-    if (m_repoDir.isEmpty() || branchName.trimmed().isEmpty())
+    if (m_repoDir.isEmpty() || branchName.trimmed().isEmpty() || !m_trusted)
         return;
-    enqueueWrite([this, dir = m_repoDir, b = branchName.trimmed()](std::function<void()> done) {
-        runGitAsync(dir, {QStringLiteral("checkout"), QStringLiteral("-b"), b}, [this, b, done](const GitCommandResult &r) {
-            emit operationFinished(tr("Nuovo ramo"), r.ok,
-                                   r.ok ? tr("Creato e attivato il ramo %1.").arg(b) : r.stderrText.trimmed());
-            refreshStatusNow();
+    const quint64 gen = m_repoGen;
+    const QString wt = workTreeRoot();
+    enqueueWrite([this, gen, wt, b = branchName.trimmed()](std::function<void()> done) {
+        if (gen != m_repoGen) {
+            done();
+            return;
+        }
+        runGitAsync(wt, {QStringLiteral("checkout"), QStringLiteral("-b"), b}, [this, gen, b, done](const GitCommandResult &r) {
+            if (gen == m_repoGen) {
+                emit operationFinished(tr("Nuovo ramo"), r.ok,
+                                       r.ok ? tr("Creato e attivato il ramo %1.").arg(b) : r.stderrText.trimmed());
+                refreshStatusNow();
+            }
             done();
         });
     });
@@ -547,20 +779,28 @@ void GitClient::createBranch(const QString &branchName)
 
 void GitClient::checkoutBranch(const QString &branchName)
 {
-    if (m_repoDir.isEmpty() || branchName.trimmed().isEmpty())
+    if (m_repoDir.isEmpty() || branchName.trimmed().isEmpty() || !m_trusted)
         return;
-    enqueueWrite([this, dir = m_repoDir, b = branchName.trimmed()](std::function<void()> done) {
-        runGitAsync(dir, {QStringLiteral("checkout"), b}, [this, b, done](const GitCommandResult &r) {
-            if (r.ok) {
-                emit operationFinished(tr("Cambia ramo"), true, tr("Passato al ramo %1.").arg(b));
-            } else {
-                const QStringList conflicts = parseCheckoutConflictFiles(r.stderrText);
-                if (!conflicts.isEmpty())
-                    emit checkoutConflict(b, conflicts, r.stderrText.trimmed());
-                else
-                    emit operationFinished(tr("Cambia ramo"), false, r.stderrText.trimmed());
+    const quint64 gen = m_repoGen;
+    const QString wt = workTreeRoot();
+    enqueueWrite([this, gen, wt, b = branchName.trimmed()](std::function<void()> done) {
+        if (gen != m_repoGen) {
+            done();
+            return;
+        }
+        runGitAsync(wt, {QStringLiteral("checkout"), b}, [this, gen, b, done](const GitCommandResult &r) {
+            if (gen == m_repoGen) {
+                if (r.ok) {
+                    emit operationFinished(tr("Cambia ramo"), true, tr("Passato al ramo %1.").arg(b));
+                } else {
+                    const QStringList conflicts = parseCheckoutConflictFiles(r.stderrText);
+                    if (!conflicts.isEmpty())
+                        emit checkoutConflict(b, conflicts, r.stderrText.trimmed());
+                    else
+                        emit operationFinished(tr("Cambia ramo"), false, r.stderrText.trimmed());
+                }
+                refreshStatusNow();
             }
-            refreshStatusNow();
             done();
         });
     });
