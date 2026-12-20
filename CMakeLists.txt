@@ -162,11 +162,15 @@ add_executable(arch_migration_tests tests/arch_migration_tests.cpp)
 target_link_libraries(arch_migration_tests PRIVATE lesto_core Qt6::Test)
 add_test(NAME arch_migration_tests COMMAND arch_migration_tests)
 
+add_executable(find_edit_tests tests/find_edit_tests.cpp)
+target_link_libraries(find_edit_tests PRIVATE lesto_core Qt6::Test)
+add_test(NAME find_edit_tests COMMAND find_edit_tests)
+
 add_executable(bench_suite tests/bench_suite.cpp)
 target_link_libraries(bench_suite PRIVATE lesto_core Qt6::Test)
 
 add_executable(gui_visual_check tests/gui_visual_check.cpp)
 target_link_libraries(gui_visual_check PRIVATE lesto_core Qt6::Test)
 
-set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests regression_tests phase2_all_languages_live item10_edgecases_tests language_indent_tests arch_migration_tests PROPERTIES
+set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests regression_tests phase2_all_languages_live item10_edgecases_tests language_indent_tests arch_migration_tests find_edit_tests PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
