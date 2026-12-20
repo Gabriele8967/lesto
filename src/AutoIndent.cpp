@@ -3,6 +3,8 @@
 #include <QRegularExpression>
 #include <QSet>
 
+#include <optional>
+
 namespace AutoIndent {
 
 namespace {
@@ -86,6 +88,112 @@ bool isClosingChar(QChar ch)
 bool isQuoteChar(QChar ch)
 {
     return ch == '"' || ch == '\'' || ch == '`';
+}
+
+QString firstWordOf(const QString &s)
+{
+    static const QRegularExpression re(QStringLiteral("^([A-Za-z_][A-Za-z0-9_]*)\\b"));
+    const auto m = re.match(s);
+    return m.hasMatch() ? m.captured(1) : QString();
+}
+
+// Trova l'indentazione del blocco di apertura corrispondente per una parola chiave di rientro
+// (evita il doppio rientro dopo return/break/continue/raise/pass in Python e allinea Ruby/shell/Lua/LaTeX/HTML).
+std::optional<QString> findMatchingOpenerIndent(const QStringList &prevLines,
+                                                const QString &currentIndent,
+                                                const QString &closingKw,
+                                                const LanguageProfile &profile,
+                                                const IndentStyle &style)
+{
+    if (prevLines.isEmpty())
+        return std::nullopt;
+
+    // 1) Linguaggi a blocchi con ':' (es. Python: else/elif/except/finally/case)
+    if (profile.indent.increaseAfterChars.contains(QStringLiteral(":"))) {
+        QSet<QString> openers;
+        if (closingKw == QLatin1String("elif")) {
+            openers = {QStringLiteral("if"), QStringLiteral("elif")};
+        } else if (closingKw == QLatin1String("else")) {
+            openers = {QStringLiteral("if"), QStringLiteral("elif"), QStringLiteral("for"),
+                       QStringLiteral("while"), QStringLiteral("try"), QStringLiteral("except")};
+        } else if (closingKw == QLatin1String("except") || closingKw == QLatin1String("finally")) {
+            openers = {QStringLiteral("try"), QStringLiteral("except")};
+        } else if (closingKw == QLatin1String("case")) {
+            openers = {QStringLiteral("match"), QStringLiteral("case")};
+        }
+        if (openers.isEmpty())
+            return std::nullopt;
+
+        int ceilIndent = currentIndent.size();
+        for (int i = prevLines.size() - 1; i >= 0; --i) {
+            const QString clean = stripStringsAndComments(prevLines.at(i), profile);
+            const QString trimmed = clean.trimmed();
+            if (trimmed.isEmpty())
+                continue;
+            const QString lead = leadingWhitespace(prevLines.at(i));
+            const int ind = lead.size();
+            if (ind > ceilIndent)
+                continue;
+            ceilIndent = ind;
+            const QString fw = firstWordOf(trimmed);
+            if (openers.contains(fw)) {
+                if (closingKw == QLatin1String("case") && fw == QLatin1String("match"))
+                    return lead + indentUnit(style);
+                return lead;
+            }
+            if (ind == 0)
+                break;
+        }
+        return std::nullopt;
+    }
+
+    // 2) Linguaggi con parole chiave di blocco (shell, Ruby, Lua, CMake, Makefile)
+    QSet<QString> blockClosers;
+    for (const QString &kw : profile.indent.decreaseOnKeywords) {
+        if (kw != QLatin1String("else") && kw != QLatin1String("elif") && kw != QLatin1String("elsif") &&
+            kw != QLatin1String("elseif") && kw != QLatin1String("when") && kw != QLatin1String("rescue") &&
+            kw != QLatin1String("ensure"))
+            blockClosers.insert(kw);
+    }
+
+    int depth = 0;
+    for (int i = prevLines.size() - 1; i >= 0; --i) {
+        const QString clean = stripStringsAndComments(prevLines.at(i), profile);
+        const QString trimmed = clean.trimmed();
+        if (trimmed.isEmpty())
+            continue;
+        const QString fw = firstWordOf(trimmed);
+
+        if (blockClosers.contains(fw)) {
+            ++depth;
+            continue;
+        }
+
+        // Se la riga apre E chiude un blocco intero sulla stessa riga (es. "if x; then echo 1; fi"), non cambia profondità
+        if (lineAlreadyClosedSingleLineBlock(trimmed, profile))
+            continue;
+
+        // Verifica se la riga apre un blocco secondo i pattern del profilo (escludendo i soli mid-block else/elif/...)
+        bool opensBlock = false;
+        if (fw != QLatin1String("else") && fw != QLatin1String("elif") && fw != QLatin1String("elsif") &&
+            fw != QLatin1String("elseif") && fw != QLatin1String("when") && fw != QLatin1String("rescue") &&
+            fw != QLatin1String("ensure")) {
+            for (const QString &pat : profile.indent.increaseAfterPatterns) {
+                if (QRegularExpression(pat).match(trimmed).hasMatch()) {
+                    opensBlock = true;
+                    break;
+                }
+            }
+        }
+        if (opensBlock) {
+            if (depth > 0) {
+                --depth;
+            } else {
+                return leadingWhitespace(prevLines.at(i));
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -302,7 +410,8 @@ DedentEdit computeElectricDedent(const QString &currentLine,
                                  const QString &typedChar,
                                  const LanguageProfile &profile,
                                  const IndentStyle &style,
-                                 bool balancedBraceAhead)
+                                 bool balancedBraceAhead,
+                                 const QStringList &prevLines)
 {
     DedentEdit out;
     if (typedChar.size() != 1)
@@ -340,14 +449,30 @@ DedentEdit computeElectricDedent(const QString &currentLine,
 
     // 2. LaTeX \end{...} (attivato quando si digita '}')
     if (profile.indent.latexEnvs && typedChar == QLatin1String("}")) {
-        static const QRegularExpression latexEndRe(QStringLiteral("^\\\\end\\{[^}]+\\}$"));
-        if (latexEndRe.match(trimmedAfterIndent).hasMatch()) {
-            const QString dedented = dedentOneLevel(baseIndent, style);
-            if (dedented != baseIndent) {
+        static const QRegularExpression latexEndRe(QStringLiteral("^\\\\end\\{([^}]+)\\}$"));
+        const auto m = latexEndRe.match(trimmedAfterIndent);
+        if (m.hasMatch()) {
+            QString targetIndent = dedentOneLevel(baseIndent, style);
+            if (!prevLines.isEmpty()) {
+                const QString env = m.captured(1);
+                const QString openTok = QStringLiteral("\\begin{") + env + '}';
+                const QString closeTok = QStringLiteral("\\end{") + env + '}';
+                int depth = 0;
+                for (int i = prevLines.size() - 1; i >= 0; --i) {
+                    const QString c = stripStringsAndComments(prevLines.at(i), profile);
+                    if (c.contains(closeTok) && !c.contains(openTok))
+                        ++depth;
+                    else if (c.contains(openTok) && !c.contains(closeTok)) {
+                        if (depth > 0) --depth;
+                        else { targetIndent = leadingWhitespace(prevLines.at(i)); break; }
+                    }
+                }
+            }
+            if (targetIndent != baseIndent) {
                 out.kind = DedentEdit::ReplaceLinePrefix;
                 out.replaceStartCol = 0;
                 out.replaceEndCol = cursorCol;
-                out.replacement = dedented + trimmedAfterIndent;
+                out.replacement = targetIndent + trimmedAfterIndent;
                 return out;
             }
         }
@@ -355,45 +480,59 @@ DedentEdit computeElectricDedent(const QString &currentLine,
 
     // 3. Tag di chiusura HTML/XML </tag> (attivato quando si digita '>')
     if (profile.indent.htmlXmlTags && typedChar == QLatin1String(">")) {
-        static const QRegularExpression closeTagRe(QStringLiteral("^</[A-Za-z][A-Za-z0-9:_-]*>$"));
-        if (closeTagRe.match(trimmedAfterIndent).hasMatch()) {
-            const QString dedented = dedentOneLevel(baseIndent, style);
-            if (dedented != baseIndent) {
+        static const QRegularExpression closeTagRe(QStringLiteral("^</([A-Za-z][A-Za-z0-9:_-]*)>$"));
+        const auto m = closeTagRe.match(trimmedAfterIndent);
+        if (m.hasMatch()) {
+            QString targetIndent = dedentOneLevel(baseIndent, style);
+            if (!prevLines.isEmpty()) {
+                const QString tag = m.captured(1);
+                int depth = 0;
+                for (int i = prevLines.size() - 1; i >= 0; --i) {
+                    const QString c = stripStringsAndComments(prevLines.at(i), profile).trimmed();
+                    if (c.contains(QStringLiteral("</") + tag + '>') && trailingOpenHtmlXmlTag(c) != tag)
+                        ++depth;
+                    else if (trailingOpenHtmlXmlTag(c) == tag) {
+                        if (depth > 0) --depth;
+                        else { targetIndent = leadingWhitespace(prevLines.at(i)); break; }
+                    }
+                }
+            }
+            if (targetIndent != baseIndent) {
                 out.kind = DedentEdit::ReplaceLinePrefix;
                 out.replaceStartCol = 0;
                 out.replaceEndCol = cursorCol;
-                out.replacement = dedented + trimmedAfterIndent;
+                out.replacement = targetIndent + trimmedAfterIndent;
                 return out;
             }
         }
     }
 
     // 4. Parole chiave di rientro (else, elif, except, finally, fi, done, esac, end, elsif, when, rescue, ensure, endif...)
+    // Allinea sempre al blocco di apertura corrispondente (mai "un livello in meno" cieco!)
     if (!profile.indent.decreaseOnKeywords.isEmpty() && after.trimmed().isEmpty()) {
+        QString matchedKw;
         // Caso 4a: attivato da ':' o spazio (es. Python "else:", "elif ", "except ", "finally:")
         if (typedChar == QLatin1String(":") || typedChar == QLatin1String(" ")) {
             const QString wordBefore = before.mid(baseIndent.size());
             if (profile.indent.decreaseOnKeywords.contains(wordBefore) &&
                 profile.indent.increaseAfterChars.contains(QStringLiteral(":"))) {
-                const QString dedented = dedentOneLevel(baseIndent, style);
-                if (dedented != baseIndent) {
-                    out.kind = DedentEdit::ReplaceLinePrefix;
-                    out.replaceStartCol = 0;
-                    out.replaceEndCol = cursorCol;
-                    out.replacement = dedented + trimmedAfterIndent;
-                    return out;
-                }
+                matchedKw = wordBefore;
             }
         }
         // Caso 4b: attivato sull'ultima lettera della parola chiave in linguaggi non-colons (shell, ruby, lua, cmake, makefile)
-        if (!profile.indent.increaseAfterChars.contains(QStringLiteral(":")) &&
+        if (matchedKw.isEmpty() &&
+            !profile.indent.increaseAfterChars.contains(QStringLiteral(":")) &&
             profile.indent.decreaseOnKeywords.contains(trimmedAfterIndent)) {
-            const QString dedented = dedentOneLevel(baseIndent, style);
-            if (dedented != baseIndent) {
+            matchedKw = trimmedAfterIndent;
+        }
+        if (!matchedKw.isEmpty()) {
+            const auto matched = findMatchingOpenerIndent(prevLines, baseIndent, matchedKw, profile, style);
+            const QString targetIndent = matched.has_value() ? *matched : dedentOneLevel(baseIndent, style);
+            if (targetIndent != baseIndent) {
                 out.kind = DedentEdit::ReplaceLinePrefix;
                 out.replaceStartCol = 0;
                 out.replaceEndCol = cursorCol;
-                out.replacement = dedented + trimmedAfterIndent;
+                out.replacement = targetIndent + trimmedAfterIndent;
                 return out;
             }
         }

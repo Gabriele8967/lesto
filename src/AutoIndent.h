@@ -55,13 +55,15 @@ NewlineEdit computeNewline(const QString &currentLine,
                            const IndentStyle &style);
 
 // Calcola il rientro automatico alla digitazione di }, ), ], else/elif/except/fi/done/end, \end{}, </tag>.
+// prevLines contiene le righe precedenti del documento per allineare la chiusura al blocco di apertura corrispondente.
 DedentEdit computeElectricDedent(const QString &currentLine,
                                  int cursorCol,
                                  const QString &nextLine,
                                  const QString &typedChar,
                                  const LanguageProfile &profile,
                                  const IndentStyle &style,
-                                 bool balancedBraceAhead = false);
+                                 bool balancedBraceAhead = false,
+                                 const QStringList &prevLines = {});
 
 // Calcola chiusura automatica parentesi/virgolette, scavalcamento chiusura già presente e avvolgimento selezione.
 AutoCloseEdit computeAutoClose(const QString &currentLine,

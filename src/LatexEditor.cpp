@@ -602,8 +602,13 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
                 }
                 balancedAhead = (openCnt <= closeCnt);
             }
+            QStringList prevLines;
+            const int prevStart = qMax(0, line0 - 200);
+            prevLines.reserve(line0 - prevStart);
+            for (int ln = prevStart; ln < line0; ++ln)
+                prevLines.push_back(readLineClean(ln));
             const AutoIndent::DedentEdit de = AutoIndent::computeElectricDedent(
-                lineStr, charCol, nextLineStr, typed, *prof, m_indentStyle, balancedAhead);
+                lineStr, charCol, nextLineStr, typed, *prof, m_indentStyle, balancedAhead, prevLines);
             if (de.kind == AutoIndent::DedentEdit::SkipToNextLineEnd) {
                 const int nextLineStart = int(sci(SCI_POSITIONFROMLINE, line0 + 1));
                 const int nextLineEnd = int(sci(SCI_GETLINEENDPOSITION, line0 + 1));

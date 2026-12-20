@@ -472,6 +472,72 @@ private slots:
         ed.toggleComment();
         QCOMPARE(ed.text(), QString("<div>ciao</div>"));
     }
+
+    // ------------------------------------------------------------------ 5. Regressione l2.sh: niente doppio rientro dopo return/break/continue/raise/pass
+    void noDoubleDedentSequencesTable()
+    {
+        struct SeqCase {
+            const char *name;
+            const char *langId;
+            QStringList typedLines;
+            QString expectedText;
+        };
+        const QList<SeqCase> cases{
+            {"py_return_else", "python",
+             {"def f(x):", "if x:", "return {\"a\": 1}", "else:", "pass"},
+             "def f(x):\n    if x:\n        return {\"a\": 1}\n    else:\n        pass"},
+            {"py_break_else", "python",
+             {"def f(xs):", "for x in xs:", "if x:", "break", "else:", "pass"},
+             "def f(xs):\n    for x in xs:\n        if x:\n            break\n        else:\n            pass"},
+            {"py_continue_elif", "python",
+             {"def f(xs):", "for x in xs:", "if x == 1:", "continue", "elif x == 2:", "pass"},
+             "def f(xs):\n    for x in xs:\n        if x == 1:\n            continue\n        elif x == 2:\n            pass"},
+            {"py_raise_except_finally", "python",
+             {"def f():", "try:", "raise ValueError()", "except ValueError:", "pass", "finally:", "pass"},
+             "def f():\n    try:\n        raise ValueError()\n    except ValueError:\n        pass\n    finally:\n        pass"},
+            {"py_pass_else", "python",
+             {"def f(x):", "if x:", "pass", "else:", "pass"},
+             "def f(x):\n    if x:\n        pass\n    else:\n        pass"},
+            {"py_nested_if_return_else", "python",
+             {"def f(a, b):", "if a:", "if b:", "return 1", "else:", "return 2"},
+             "def f(a, b):\n    if a:\n        if b:\n            return 1\n        else:\n            return 2"},
+            {"sh_if_else_fi", "bash",
+             {"if true; then", "echo \"ciao\"", "else", "echo \"no\"", "fi"},
+             "if true; then\n    echo \"ciao\"\nelse\n    echo \"no\"\nfi"},
+            {"sh_for_break_done", "bash",
+             {"for i in 1 2; do", "break", "done"},
+             "for i in 1 2; do\n    break\ndone"},
+            {"rb_def_if_return_else_end", "ruby",
+             {"def f(x)", "if x", "return 1", "else", "2", "end", "end"},
+             "def f(x)\n  if x\n    return 1\n  else\n    2\n  end\nend"},
+            {"lua_func_if_return_else_end", "lua",
+             {"function f(x)", "if x then", "return 1", "else", "return 2", "end", "end"},
+             "function f(x)\n    if x then\n        return 1\n    else\n        return 2\n    end\nend"},
+            {"js_template_literal_return", "javascript",
+             {"function f() {", "return `a${1}`;", "}"},
+             "function f() {\n  return `a${1}`;\n}"},
+        };
+
+        LatexEditor ed;
+        ed.resize(600, 300);
+        ed.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&ed));
+        ed.setAutoCloseEnabled(true);
+
+        for (const SeqCase &c : cases) {
+            ed.setLanguage(QString::fromUtf8(c.langId));
+            ed.setText("");
+            for (int i = 0; i < c.typedLines.size(); ++i) {
+                QTest::keyClicks(&ed, c.typedLines.at(i));
+                QTest::keyClick(&ed, Qt::Key_Escape); // chiude eventuale popup
+                if (i + 1 < c.typedLines.size())
+                    QTest::keyClick(&ed, Qt::Key_Return);
+            }
+            QVERIFY2(ed.text() == c.expectedText,
+                     qPrintable(QString("Caso %1 (%2):\nATTESO:\n%3\nOTTENUTO:\n%4")
+                                    .arg(c.name, c.langId, c.expectedText, ed.text())));
+        }
+    }
 };
 
 QTEST_MAIN(LanguageIndentTests)
