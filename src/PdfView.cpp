@@ -141,8 +141,37 @@ void PdfRenderWorker::selectText(int docId, quint64 selGen, int page, QPointF st
         emit textSelected(docId, selGen, page, {}, {});
         return;
     }
-    const QPdfSelection sel = doc->getSelection(page, startPt, endPt);
-    if (!sel.isValid()) {
+    QPdfSelection sel = doc->getSelection(page, startPt, endPt);
+    if (!sel.isValid() || sel.text().isEmpty()) {
+        // Qt PDF 6.4 (PDFium) richiede che startPt/endPt tocchino direttamente un glifo:
+        // se il drag parte/termina nel margine bianco, individua le parole che intersecano il rettangolo.
+        const QRectF box = QRectF(startPt, endPt).normalized();
+        if (box.width() > 4.0 || box.height() > 4.0) {
+            const QString all = doc->getAllText(page).text();
+            int minIdx = -1, maxEnd = -1;
+            int i = 0;
+            const int n = all.size();
+            while (i < n) {
+                while (i < n && all.at(i).isSpace())
+                    ++i;
+                if (i >= n)
+                    break;
+                int j = i;
+                while (j < n && !all.at(j).isSpace())
+                    ++j;
+                const QPdfSelection ws = doc->getSelectionAtIndex(page, i, j - i);
+                if (ws.isValid() && ws.boundingRectangle().intersects(box)) {
+                    if (minIdx < 0)
+                        minIdx = i;
+                    maxEnd = j;
+                }
+                i = j;
+            }
+            if (minIdx >= 0 && maxEnd > minIdx)
+                sel = doc->getSelectionAtIndex(page, minIdx, maxEnd - minIdx);
+        }
+    }
+    if (!sel.isValid() || sel.text().isEmpty()) {
         emit textSelected(docId, selGen, page, {}, {});
         return;
     }
@@ -394,9 +423,11 @@ int PdfView::scrollYFor(const Doc &doc, int page, double fraction) const
         return 0;
     ensureLayoutCache(doc);
     page = qBound(0, page, int(doc.sizes.size()) - 1);
+    if (page == 0 && fraction <= 0.0)
+        return 0;
     const double top = doc.pageTops[page];
     const double h = doc.sizes.at(page).height() * m_scale;
-    return qMax(0, int(std::lround(top + fraction * h)));
+    return qMax(0, int(std::ceil(top + fraction * h)));
 }
 
 void PdfView::maybeSwap()
@@ -1013,8 +1044,15 @@ void PdfView::mouseReleaseEvent(QMouseEvent *e)
     if (m_selecting && e->button() == Qt::LeftButton) {
         m_selecting = false;
         m_selThrottle.stop();
-        if (m_cur.id && m_selPage >= 0 && (m_selEndPt - m_selStartPt).manhattanLength() > 2.0)
-            requestSelectionAt(m_selPage, m_selStartPt, m_selEndPt);
+        if (m_cur.id && m_selPage >= 0) {
+            const QRectF r = pageRect(m_cur, m_selPage);
+            const double cx = e->position().x() + horizontalScrollBar()->value();
+            const double cy = e->position().y() + verticalScrollBar()->value();
+            m_selEndPt = QPointF(qBound(0.0, (cx - r.left()) / m_scale, m_cur.sizes[m_selPage].width()),
+                                 qBound(0.0, (cy - r.top()) / m_scale, m_cur.sizes[m_selPage].height()));
+            if ((m_selEndPt - m_selStartPt).manhattanLength() > 2.0)
+                requestSelectionAt(m_selPage, m_selStartPt, m_selEndPt);
+        }
         e->accept();
         return;
     }

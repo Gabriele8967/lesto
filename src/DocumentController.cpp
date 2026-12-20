@@ -811,10 +811,13 @@ void DocumentController::startAsyncRead(DocumentId id,
         }
 
         if (r->forceReadOnly) {
-            // File binario aperto esplicitamente come testo in sola lettura (mai modificabile né salvabile)
+            // File binario aperto esplicitamente come testo in sola lettura (mai modificabile né salvabile):
+            // sostituisce eventuali byte NUL (che troncherebbero SCI_SETTEXT) con il simbolo visibile ␀.
+            QString safeText = toDisplayText(out.decoded);
+            safeText.replace(QChar(0), QChar(0x2400));
             r->decodeLossy = false;
             r->editor->setReadOnly(true);
-            r->editor->setText(toDisplayText(out.decoded));
+            r->editor->setText(safeText);
             r->editor->setModified(false);
             r->editor->setCursorPosition(0, 0);
             r->loadState = LoadState::Ready;

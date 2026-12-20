@@ -907,8 +907,10 @@ void LatexEditor::onModified(int pos, int type, const char *, int length, int, i
 
 void LatexEditor::onUpdateUi(int updated)
 {
-    if (m_hasFindHighlights && (updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL)))
-        emit viewportChanged();
+    if (updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL)) {
+        if (m_hasFindHighlights || m_langId == QLatin1String("markdown"))
+            emit viewportChanged();
+    }
     if (!(updated & SC_UPDATE_SELECTION) || m_fields.empty())
         return;
     const int pos = cursorPosition();
@@ -1508,6 +1510,8 @@ void LatexEditor::scrollToDocLine(int line0)
     const int l = qBound(0, line0, qMax(0, lines() - 1));
     const int vis = int(sci(SCI_VISIBLEFROMDOCLINE, l));
     sci(SCI_SETFIRSTVISIBLELINE, vis);
+    if (m_hasFindHighlights || m_langId == QLatin1String("markdown"))
+        emit viewportChanged();
 }
 
 QPair<int, int> LatexEditor::visibleByteRange(int marginLines) const

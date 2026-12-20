@@ -933,7 +933,7 @@ void MainWindow::updateLatexVisibilityForCurrentTab()
         m_editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
         pane->setVisible(m_viewMode != ViewMode::SourceOnly);
         LatexEditor *ed = d->editor.data();
-        m_mdScrollConn = connect(ed->verticalScrollBar(), &QScrollBar::valueChanged, this, [this, ed](int) {
+        m_mdScrollConn = connect(ed, &LatexEditor::viewportChanged, this, [this, ed] {
             if (m_syncingMdFromPreview || !m_mdPane || !m_mdPane->isVisible() || ed != editor())
                 return;
             m_mdPane->syncFromEditorScroll(ed->firstVisibleDocLine(), ed->lines());
