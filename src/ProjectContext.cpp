@@ -3,12 +3,16 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
+#include <QMutex>
 #include <QSettings>
 
 #include <atomic>
 
 namespace {
 std::atomic<ProjectId> s_nextProjectId{1};
+QMutex s_rootIdMutex;
+QHash<QString, ProjectId> s_stableRootIds;
 }
 
 ProjectContext::ProjectContext(QObject *parent) : QObject(parent)
@@ -19,6 +23,19 @@ ProjectContext::ProjectContext(QObject *parent) : QObject(parent)
 ProjectId ProjectContext::nextProjectId()
 {
     return s_nextProjectId.fetch_add(1, std::memory_order_relaxed);
+}
+
+static ProjectId stableIdForCanonicalRoot(const QString &canonicalRoot)
+{
+    if (canonicalRoot.isEmpty())
+        return 0;
+    QMutexLocker lk(&s_rootIdMutex);
+    auto it = s_stableRootIds.constFind(canonicalRoot);
+    if (it != s_stableRootIds.constEnd())
+        return it.value();
+    const ProjectId fresh = s_nextProjectId.fetch_add(1, std::memory_order_relaxed);
+    s_stableRootIds.insert(canonicalRoot, fresh);
+    return fresh;
 }
 
 QString ProjectContext::canonicalizeDir(const QString &dirPath)
@@ -114,11 +131,10 @@ ProjectIdentity ProjectContext::openProject(const QString &dirPath, bool explici
     if (explicitTrust && !persisted)
         persistDirTrust(canon, true);
 
-    const bool sameProject = (!m_current.isScratch() && m_current.canonicalRoot == canon);
-    if (!sameProject) {
-        m_current.id = nextProjectId();
-        m_current.canonicalRoot = canon;
-    }
+    // #25: usa un ProjectId stabile per canonicalRoot così tornare B -> A mantiene
+    // l'appartenenza delle eventuali schede sporche trattenute di A!
+    m_current.id = stableIdForCanonicalRoot(canon);
+    m_current.canonicalRoot = canon;
     m_current.trust = (explicitTrust || persisted) ? TrustState::Trusted : TrustState::Untrusted;
     emit projectChanged(m_current);
     emit trustChanged(m_current);

@@ -170,49 +170,11 @@ void SessionManager::setLastProjectDir(const QString &dirPath)
     s.setValue(QStringLiteral("projects/last"), dirPath.isEmpty() ? QString() : QDir(dirPath).absolutePath());
 }
 
-void SessionManager::saveProjectSession(const ProjectSessionState &state)
-{
-    QJsonObject root;
-    root.insert(QStringLiteral("projectDir"), state.projectDir);
-    root.insert(QStringLiteral("activeTabIndex"), state.activeTabIndex);
-    root.insert(QStringLiteral("sidebarVisible"), state.sidebarVisible);
-    root.insert(QStringLiteral("viewMode"), state.viewMode);
-    root.insert(QStringLiteral("pdfPage"), state.pdfPage);
-    root.insert(QStringLiteral("pdfZoom"), state.pdfZoom);
-    root.insert(QStringLiteral("pdfFitWidth"), state.pdfFitWidth);
-    root.insert(QStringLiteral("runTarget"), state.runTarget);
-    root.insert(QStringLiteral("latexMainFile"), state.latexMainFile);
-
-    QJsonArray expanded;
-    for (const QString &e : state.expandedFolders)
-        expanded.append(e);
-    root.insert(QStringLiteral("expandedFolders"), expanded);
-
-    QJsonArray tabs;
-    for (const TabSessionState &t : state.tabs) {
-        QJsonObject o;
-        o.insert(QStringLiteral("filePath"), t.filePath);
-        o.insert(QStringLiteral("draftId"), t.draftId);
-        o.insert(QStringLiteral("languageId"), t.languageId);
-        o.insert(QStringLiteral("cursorLine"), t.cursorLine);
-        o.insert(QStringLiteral("cursorCol"), t.cursorCol);
-        o.insert(QStringLiteral("isPreview"), t.isPreview);
-        tabs.append(o);
-    }
-    root.insert(QStringLiteral("tabs"), tabs);
-
-    QSaveFile f(sessionsDir() + '/' + projectKey(state.projectDir) + QStringLiteral(".json"));
-    if (f.open(QIODevice::WriteOnly)) {
-        f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-        f.commit();
-    }
-}
-
-ProjectSessionState SessionManager::loadProjectSession(const QString &projectDir)
+static ProjectSessionState parseSessionJsonFile(const QString &filePath, const QString &projectDir)
 {
     ProjectSessionState st;
     st.projectDir = projectDir;
-    QFile f(sessionsDir() + '/' + projectKey(projectDir) + QStringLiteral(".json"));
+    QFile f(filePath);
     if (!f.open(QIODevice::ReadOnly))
         return st;
     const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
@@ -243,6 +205,115 @@ ProjectSessionState SessionManager::loadProjectSession(const QString &projectDir
         st.tabs.push_back(t);
     }
     return st;
+}
+
+QString SessionManager::sessionFilePath(const QString &projectDir, const QString &windowId)
+{
+    const QString key = projectKey(projectDir);
+    if (windowId.isEmpty())
+        return sessionsDir() + '/' + key + QStringLiteral(".json");
+    return sessionsDir() + '/' + key + QLatin1Char('.') + windowId + QStringLiteral(".json");
+}
+
+void SessionManager::saveProjectSession(const ProjectSessionState &state, const QString &windowId)
+{
+    QJsonObject root;
+    root.insert(QStringLiteral("projectDir"), state.projectDir);
+    root.insert(QStringLiteral("windowId"), windowId);
+    root.insert(QStringLiteral("activeTabIndex"), state.activeTabIndex);
+    root.insert(QStringLiteral("sidebarVisible"), state.sidebarVisible);
+    root.insert(QStringLiteral("viewMode"), state.viewMode);
+    root.insert(QStringLiteral("pdfPage"), state.pdfPage);
+    root.insert(QStringLiteral("pdfZoom"), state.pdfZoom);
+    root.insert(QStringLiteral("pdfFitWidth"), state.pdfFitWidth);
+    root.insert(QStringLiteral("runTarget"), state.runTarget);
+    root.insert(QStringLiteral("latexMainFile"), state.latexMainFile);
+
+    QJsonArray expanded;
+    for (const QString &e : state.expandedFolders)
+        expanded.append(e);
+    root.insert(QStringLiteral("expandedFolders"), expanded);
+
+    QJsonArray tabs;
+    for (const TabSessionState &t : state.tabs) {
+        QJsonObject o;
+        o.insert(QStringLiteral("filePath"), t.filePath);
+        o.insert(QStringLiteral("draftId"), t.draftId);
+        o.insert(QStringLiteral("languageId"), t.languageId);
+        o.insert(QStringLiteral("cursorLine"), t.cursorLine);
+        o.insert(QStringLiteral("cursorCol"), t.cursorCol);
+        o.insert(QStringLiteral("isPreview"), t.isPreview);
+        tabs.append(o);
+    }
+    root.insert(QStringLiteral("tabs"), tabs);
+
+    const QString dst = sessionFilePath(state.projectDir, windowId);
+    QSaveFile f(dst);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+        if (f.commit() && !windowId.isEmpty()) {
+            // #25: aggiorna puntatore `latest` per questo progetto senza sovrascrivere file di altre finestre!
+            QJsonObject ptr;
+            ptr.insert(QStringLiteral("windowId"), windowId);
+            ptr.insert(QStringLiteral("file"), QFileInfo(dst).fileName());
+            QSaveFile lf(sessionsDir() + '/' + projectKey(state.projectDir) + QStringLiteral(".latest.json"));
+            if (lf.open(QIODevice::WriteOnly)) {
+                lf.write(QJsonDocument(ptr).toJson(QJsonDocument::Compact));
+                lf.commit();
+            }
+        }
+    }
+}
+
+ProjectSessionState SessionManager::loadProjectSession(const QString &projectDir, const QString &currentWindowId)
+{
+    const QString dir = sessionsDir();
+    const QString key = projectKey(projectDir);
+
+    // 1) Se questa finestra ha già una propria sessione salvata, usala
+    if (!currentWindowId.isEmpty()) {
+        const QString own = sessionFilePath(projectDir, currentWindowId);
+        if (QFileInfo::exists(own))
+            return parseSessionJsonFile(own, projectDir);
+    }
+
+    // 2) Controlla il puntatore `latest` (regola esplicita #25: preferisce l'ultima finestra chiusa/non occupata)
+    QString latestFallbackFile;
+    {
+        QFile lf(dir + '/' + key + QStringLiteral(".latest.json"));
+        if (lf.open(QIODevice::ReadOnly)) {
+            const QJsonObject ptr = QJsonDocument::fromJson(lf.readAll()).object();
+            const QString win = ptr.value(QStringLiteral("windowId")).toString();
+            const QString fileName = ptr.value(QStringLiteral("file")).toString();
+            const QString fullPath = fileName.isEmpty() ? QString() : (dir + '/' + fileName);
+            if (!fullPath.isEmpty() && QFileInfo::exists(fullPath)) {
+                latestFallbackFile = fullPath;
+                if (win.isEmpty() || win == currentWindowId || !isInstanceAlive(win))
+                    return parseSessionJsonFile(fullPath, projectDir);
+            }
+        }
+    }
+
+    // 3) Cerca la sessione più recente di una finestra non più viva sullo stesso progetto
+    const QFileInfoList perWin =
+        QDir(dir).entryInfoList({key + QStringLiteral(".inst-*.json")}, QDir::Files, QDir::Time);
+    for (const QFileInfo &fi : perWin) {
+        const QString name = fi.fileName();
+        const QString win = name.mid(key.size() + 1, name.size() - key.size() - 6); // toglie "<key>." e ".json"
+        if (win == currentWindowId || !isInstanceAlive(win))
+            return parseSessionJsonFile(fi.absoluteFilePath(), projectDir);
+    }
+
+    // 4) Ripiego su sessione legacy `<key>.json` oppure sull'ultima disponibile
+    const QString legacy = dir + '/' + key + QStringLiteral(".json");
+    if (QFileInfo::exists(legacy))
+        return parseSessionJsonFile(legacy, projectDir);
+    if (!latestFallbackFile.isEmpty())
+        return parseSessionJsonFile(latestFallbackFile, projectDir);
+
+    ProjectSessionState empty;
+    empty.projectDir = projectDir;
+    return empty;
 }
 
 QString SessionManager::createInstanceId()
@@ -339,14 +410,42 @@ static bool loadDraftFromMeta(const QString &metaPath, const QString &fallbackIn
 
     out.instanceId = meta.value(QStringLiteral("instanceId")).toString(fallbackInst);
     out.draftId = id;
+    out.originInstanceId = meta.value(QStringLiteral("originInstanceId")).toString();
+    out.originDraftId = meta.value(QStringLiteral("originDraftId")).toString();
     out.projectDir = meta.value(QStringLiteral("projectDir")).toString();
     out.filePath = meta.value(QStringLiteral("filePath")).toString();
+    if (!out.filePath.isEmpty()) {
+        const QString mapped = SessionManager::resolveRenameFallback(out.filePath);
+        if (!mapped.isEmpty())
+            out.filePath = mapped;
+    }
     out.languageId = meta.value(QStringLiteral("languageId")).toString();
     out.cursorLine = meta.value(QStringLiteral("cursorLine")).toInt(0);
     out.cursorCol = meta.value(QStringLiteral("cursorCol")).toInt(0);
     out.generation = quint64(meta.value(QStringLiteral("generation")).toVariant().toULongLong());
     out.content = raw;
     out.contentSha256 = actualSha;
+
+    // #8, N2: formato persistito nella bozza
+    if (meta.contains(QStringLiteral("encoding")) || meta.contains(QStringLiteral("eol"))) {
+        out.hasFormatMeta = true;
+        out.encodingName = meta.value(QStringLiteral("encoding")).toString();
+        out.hasBom = meta.value(QStringLiteral("hasBom")).toBool(false);
+        out.eolName = meta.value(QStringLiteral("eol")).toString();
+    } else {
+        out.hasFormatMeta = false;
+    }
+
+    // N1 (c1.sh): versione di base su disco da cui è partita la bozza
+    const QByteArray baseSha = meta.value(QStringLiteral("baseDiskSha256")).toString().toLatin1();
+    if (!baseSha.isEmpty()) {
+        out.hasBaseDiskVersion = true;
+        out.baseDiskSha256 = baseSha;
+        out.baseDiskSize = meta.value(QStringLiteral("baseDiskSize")).toVariant().toLongLong();
+        out.baseDiskMtimeNs = meta.value(QStringLiteral("baseDiskMtimeNs")).toVariant().toLongLong();
+    } else {
+        out.hasBaseDiskVersion = false;
+    }
     return true;
 }
 
@@ -376,6 +475,10 @@ bool SessionManager::saveDraft(const RecoveredDraft &draft)
     QJsonObject meta;
     meta.insert(QStringLiteral("instanceId"), inst);
     meta.insert(QStringLiteral("draftId"), draft.draftId);
+    if (!draft.originInstanceId.isEmpty())
+        meta.insert(QStringLiteral("originInstanceId"), draft.originInstanceId);
+    if (!draft.originDraftId.isEmpty())
+        meta.insert(QStringLiteral("originDraftId"), draft.originDraftId);
     meta.insert(QStringLiteral("generation"), qint64(nextGen));
     meta.insert(QStringLiteral("contentFile"), contentFileName);
     meta.insert(QStringLiteral("size"), qint64(draft.content.size()));
@@ -385,6 +488,17 @@ bool SessionManager::saveDraft(const RecoveredDraft &draft)
     meta.insert(QStringLiteral("languageId"), draft.languageId);
     meta.insert(QStringLiteral("cursorLine"), draft.cursorLine);
     meta.insert(QStringLiteral("cursorCol"), draft.cursorCol);
+
+    if (draft.hasFormatMeta) {
+        meta.insert(QStringLiteral("encoding"), draft.encodingName);
+        meta.insert(QStringLiteral("hasBom"), draft.hasBom);
+        meta.insert(QStringLiteral("eol"), draft.eolName);
+    }
+    if (draft.hasBaseDiskVersion && !draft.baseDiskSha256.isEmpty()) {
+        meta.insert(QStringLiteral("baseDiskSha256"), QString::fromLatin1(draft.baseDiskSha256));
+        meta.insert(QStringLiteral("baseDiskSize"), qint64(draft.baseDiskSize));
+        meta.insert(QStringLiteral("baseDiskMtimeNs"), qint64(draft.baseDiskMtimeNs));
+    }
 
     // 2) Scrive i metadati atomicamente solo dopo che il contenuto è stato committato
     {
@@ -517,18 +631,27 @@ QVector<RecoveredDraft> SessionManager::loadRecoverableDrafts(const QString &cur
     return out;
 }
 
-bool SessionManager::adoptDraft(const RecoveredDraft &oldDraft, const QString &newInstanceId)
+bool SessionManager::adoptDraft(const RecoveredDraft &oldDraft,
+                                const QString &newInstanceId,
+                                QString *newLocalDraftIdOut)
 {
     if (oldDraft.draftId.isEmpty() || newInstanceId.isEmpty())
         return false;
     RecoveredDraft adopted = oldDraft;
+    // #10: assegna SEMPRE un nuovo draftId locale ad ogni adozione e preserva separatamente
+    // la coppia di origine (originInstanceId, originDraftId) così due istanze che adottano la
+    // stessa bozza orfana non collassano mai al recupero successivo!
+    const QString freshLocalId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    adopted.originInstanceId = oldDraft.originInstanceId.isEmpty() ? oldDraft.instanceId : oldDraft.originInstanceId;
+    adopted.originDraftId = oldDraft.originDraftId.isEmpty() ? oldDraft.draftId : oldDraft.originDraftId;
     adopted.instanceId = newInstanceId;
+    adopted.draftId = freshLocalId;
     adopted.generation = 0; // assegna generazione valida nella nuova cartella
     // I7 (#9): scrive e verifica la nuova copia PRIMA di toccare l'originale!
     // Se il salvataggio fallisce, l'originale rimane INTATTO su disco.
     if (!saveDraft(adopted))
         return false;
-    if (oldDraft.instanceId != newInstanceId) {
+    if (oldDraft.instanceId != newInstanceId || oldDraft.draftId != freshLocalId) {
         removeDraft(oldDraft.instanceId, oldDraft.draftId);
         // Rimuove anche eventuale file piatto legacy nella radice
         const QString root = recoveryDir();
@@ -537,7 +660,38 @@ bool SessionManager::adoptDraft(const RecoveredDraft &oldDraft, const QString &n
         for (const QFileInfo &fi : QDir(root).entryInfoList({oldDraft.draftId + QStringLiteral(".g*")}, QDir::Files))
             QFile::remove(fi.absoluteFilePath());
     }
+    if (newLocalDraftIdOut)
+        *newLocalDraftIdOut = freshLocalId;
     return true;
+}
+
+void SessionManager::recordRenameFallback(const QString &oldPath, const QString &newPath)
+{
+    if (oldPath.isEmpty() || newPath.isEmpty())
+        return;
+    const QString oldAbs = QFileInfo(oldPath).absoluteFilePath();
+    const QString newAbs = QFileInfo(newPath).absoluteFilePath();
+    QSettings s;
+    const QString key = QStringLiteral("renameFallback/") +
+                        QString::fromLatin1(QCryptographicHash::hash(oldAbs.toUtf8(), QCryptographicHash::Sha1).toHex());
+    s.setValue(key, newAbs);
+}
+
+QString SessionManager::resolveRenameFallback(const QString &path)
+{
+    if (path.isEmpty())
+        return {};
+    QString cur = QFileInfo(path).absoluteFilePath();
+    QSettings s;
+    for (int hop = 0; hop < 8; ++hop) {
+        const QString key = QStringLiteral("renameFallback/") +
+                            QString::fromLatin1(QCryptographicHash::hash(cur.toUtf8(), QCryptographicHash::Sha1).toHex());
+        const QString next = s.value(key).toString();
+        if (next.isEmpty() || next == cur)
+            break;
+        cur = next;
+    }
+    return (cur != QFileInfo(path).absoluteFilePath()) ? cur : QString();
 }
 
 QVector<RecoveredDraft> SessionManager::loadAllDrafts()

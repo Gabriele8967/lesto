@@ -29,16 +29,31 @@ struct ProjectSessionState {
 };
 
 struct RecoveredDraft {
-    QString instanceId; // istanza proprietaria (per isolamento multi-istanza)
-    QString draftId;
-    QString projectDir; // progetto a cui appartiene la bozza (o vuoto se globale)
-    QString filePath;   // vuoto se foglio senza nome
+    QString instanceId;       // istanza proprietaria corrente (isolamento multi-istanza)
+    QString draftId;          // identificatore locale in questa istanza (fresco a ogni adozione, #10)
+    QString originInstanceId; // istanza di origine prima dell'adozione (#10)
+    QString originDraftId;    // draftId di origine prima dell'adozione (#10)
+    QString projectDir;       // progetto proprietario della bozza (o vuoto se globale)
+    QString filePath;         // vuoto se foglio senza nome
     QString languageId;
     QByteArray content;
     QByteArray contentSha256;
     quint64 generation = 0;
     int cursorLine = 0;
     int cursorCol = 0;
+
+    // Formato del documento (#8, N2): persistiti con la bozza per non alterare codifica/BOM/EOL al recupero
+    bool hasFormatMeta = false;
+    QString encodingName; // "utf8", "utf16le", "utf16be", "windows-1252", "latin1"
+    bool hasBom = false;
+    QString eolName; // "lf", "crlf", "cr", "mixed"
+
+    // Versione di base su disco al momento dell'apertura/salvataggio (N1 / c1.sh):
+    // consente di rilevare modifiche esterne avvenute mentre Lesto era chiuso/crashato!
+    bool hasBaseDiskVersion = false;
+    QByteArray baseDiskSha256;
+    qint64 baseDiskSize = -1;
+    qint64 baseDiskMtimeNs = 0;
 };
 
 // Gestisce progetti recenti (ultimi 3), ripristino sessione (schede, cursori,
@@ -58,8 +73,10 @@ public:
     static QStringList recentProjects();
     static void addRecentProject(const QString &dirPath);
 
-    static void saveProjectSession(const ProjectSessionState &state);
-    static ProjectSessionState loadProjectSession(const QString &projectDir);
+    // Sessione per progetto e finestra (<projKey>.<windowId>.json + puntatore latest, #25).
+    static void saveProjectSession(const ProjectSessionState &state, const QString &windowId = {});
+    static ProjectSessionState loadProjectSession(const QString &projectDir, const QString &currentWindowId = {});
+    static QString sessionFilePath(const QString &projectDir, const QString &windowId = {});
 
     static QString lastProjectDir();
     static void setLastProjectDir(const QString &dirPath);
@@ -83,8 +100,15 @@ public:
                                                          const QString &filePathFilter = {});
 
     // Adotta una bozza recuperata sotto la nuova istanza in modo atomico:
+    // assegna un NUOVO draftId locale preservando originInstanceId/originDraftId (#10),
     // scrive e verifica la nuova copia PRIMA di rimuovere l'originale; se fallisce lascia intatto l'originale (#9).
-    static bool adoptDraft(const RecoveredDraft &oldDraft, const QString &newInstanceId);
+    static bool adoptDraft(const RecoveredDraft &oldDraft,
+                           const QString &newInstanceId,
+                           QString *newLocalDraftIdOut = nullptr);
+
+    // Mappa di ripiego vecchio -> nuovo percorso se saveDraft fallisce durante una rinomina (#13).
+    static void recordRenameFallback(const QString &oldPath, const QString &newPath);
+    static QString resolveRenameFallback(const QString &path);
 
     // Helper di compatibilità per i test esistenti
     static void removeDraft(const QString &draftId);
