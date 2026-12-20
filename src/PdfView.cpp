@@ -128,17 +128,22 @@ void PdfView::setPlaceholder(const QString &text)
 
 void PdfView::showRevision(const QString &pdfPath, quint64 rev, double editedAt, quint64 targetGen)
 {
-    // #19: confronta rev SOLO all'interno dello stesso targetGen (al cambio documento accetta rev più basse!)
-    if (m_cur.id && m_cur.targetGen == targetGen && rev < m_cur.rev)
+    // #19: targetGen == 0 (default) significa "stesso target corrente"; un targetGen più nuovo
+    // azzera il confronto di revisione (al cambio documento accetta rev più basse), mentre un
+    // targetGen esplicitamente più vecchio viene scartato.
+    const quint64 effTarget = (targetGen == 0) ? m_cur.targetGen : targetGen;
+    if (targetGen != 0 && m_cur.id && targetGen < m_cur.targetGen)
         return;
-    if (m_next && m_next->targetGen == targetGen && rev < m_next->rev)
+    if (m_cur.id && effTarget == m_cur.targetGen && rev < m_cur.rev)
+        return;
+    if (m_next && effTarget == m_next->targetGen && rev < m_next->rev)
         return;
     if (m_next) {
         QMetaObject::invokeMethod(m_worker, "close", Qt::QueuedConnection, Q_ARG(int, m_next->id));
     }
     Doc d;
     d.id = ++m_nextId;
-    d.targetGen = targetGen;
+    d.targetGen = effTarget;
     d.rev = rev;
     d.editedAt = editedAt;
     d.requestedAt = Clock::nowMs();

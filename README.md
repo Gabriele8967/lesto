@@ -211,26 +211,26 @@ e garantisce piena fedeltà tipografica.
 
 | Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |
 |---|---:|---:|---:|---:|---:|---|
-| Digitazione durante build | 100 | 3,2 ms | 3,8 ms | 6,4 ms | ≤ 33 ms | OK |
-| Suggerimenti locali LaTeX | 200 | 1,2 ms | 2,1 ms | 2,4 ms | ≤ 50 ms | OK |
-| Cambio linguaggio (500 righe) | 100 | 16,6 ms | 27,7 ms | 43,6 ms | ≤ 50 ms | OK |
-| Riapertura del terminale | 100 | 3,1 ms | 3,2 ms | 6,8 ms | ≤ 50 ms | OK |
-| Apertura file 100 KB | 100 | 31,2 ms | 39,2 ms | 47,3 ms | ≤ 100 ms | OK |
-| Stato Git locale (5.000 file, 10 mod.) | 20 | 31,9 ms | 37,4 ms | 39,2 ms | ≤ 300 ms | OK |
-| Avvio a caldo (finestra + primo carattere) | 20 | 103,1 ms | 109,9 ms | 111,4 ms | ≤ 500 ms | OK |
-| Anteprima LaTeX breve (2 pagine) | 20 | 273,3 ms | 284,4 ms | 332,2 ms | ≤ 400 ms | OK |
+| Digitazione durante build | 100 | 3,3 ms | 3,9 ms | 6,8 ms | ≤ 33 ms | OK |
+| Suggerimenti locali LaTeX | 200 | 1,1 ms | 2,1 ms | 3,1 ms | ≤ 50 ms | OK |
+| Cambio linguaggio (500 righe) | 100 | 19,6 ms | 29,4 ms | 42,6 ms | ≤ 50 ms | OK |
+| Riapertura del terminale | 100 | 3,1 ms | 3,4 ms | 6,8 ms | ≤ 50 ms | OK |
+| Apertura file 100 KB | 100 | 33,6 ms | 40,9 ms | 49,9 ms | ≤ 100 ms | OK |
+| Stato Git locale (5.000 file, 10 mod.) | 20 | 27,1 ms | 39,9 ms | 47,4 ms | ≤ 300 ms | OK |
+| Avvio a caldo (finestra + primo carattere) | 20 | 91,4 ms | 96,8 ms | 107,4 ms | ≤ 500 ms | OK |
+| Anteprima LaTeX breve (2 pagine) | 20 | 267,1 ms | 275,4 ms | 279,3 ms | ≤ 400 ms | OK |
 
 - **Indagine e ottimizzazione anteprima LaTeX breve**: con la cache asincrona del **formato precompilato non
   compresso del preambolo con convalida `-recorder` (`.fls`)** (SHA-256 di tutti gli input del progetto
   incluse bozze non salvate, impronta anti-shadowing dei file locali, mtime/dimensione di `pdflatex` e di
   tutti gli input TeX Live, data per `\today`, esclusione di `\jobname`/pacchetti con `OUTPUT` imprevisti e
   ripiego automatico su `pdflatex` standard), in misura isolata a sistema scarico il solo `pdflatex` scende a
-  **143,5 / 154,4 ms** (totale **273,3 ms mediana / 284,4 ms p95**, pausa `120,6 / 121,1 ms`). Sotto carico
+  **137,7 / 145,6 ms** (totale **267,1 ms mediana / 275,4 ms p95**, pausa `120,4 / 121,1 ms`). Sotto carico
   o nel transitorio mentre la cache viene costruita in background su `texlive-full`, il p95 può comunque
   avvicinarsi o superare i 400 ms (`~394 ms` mediana / `~482 ms` p95 durante il transitorio).
 - **Memoria PSS** (`/proc/<pid>/smaps_rollup`):
-  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **40,9 MiB PSS** (obiettivo ≤ 180 MiB — OK).
-  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **187,5 MiB PSS**.
+  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **41,3 MiB PSS** (obiettivo ≤ 180 MiB — OK).
+  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **195,1 MiB PSS**.
 
 ---
 

@@ -77,7 +77,8 @@ public:
 
     // Apre una cartella progetto (ripristina sessione, abilita albero e ricerca).
     void openFolder(const QString &dirPath, bool trusted = false);
-    QString projectDir() const { return m_projectDir; }
+    QString projectDir() const { return m_project ? m_project->canonicalRoot() : QString(); }
+    bool isProjectTrusted() const { return m_project && m_project->isTrusted(); }
 
     // Apre un file in una scheda (lettura asincrona). trusted = abilita subito strumenti/compilazione.
     void openFile(const QString &path, bool trusted = false, bool preview = false, int targetLine = 0, int targetCol = 0);
@@ -300,12 +301,10 @@ private:
     QuickOpenDialog *m_quickOpen = nullptr;
     LanguageSelectorPopup *m_langPopup = nullptr;
 
-    // Stato applicativo
-    QString m_projectDir;
+    // Stato applicativo (senza ombre di ProjectContext né liste parallele all'ordine visivo)
     QStringList m_cachedCmakeTargets;
-    QVector<EditorTab *> m_tabList;
+    QHash<const QWidget *, EditorTab *> m_tabsByWidget;
     QVector<EditorTab *> m_mruOrder;
-    bool m_trusted = false;
     bool m_autoClosedSidebarForLatex = false;
     bool m_lastFailed = false;
     bool m_errorIsWarning = false;
@@ -315,7 +314,6 @@ private:
     double m_lastVisibleMs = -1;
     quint64 m_lastShownRev = 0;
     QString m_displayedPdfPath;
-    quint64 m_latexGlobalRev = 0;
     bool m_exportRequested = false;
     QString m_exportPathOverride;
     ViewMode m_viewMode = ViewMode::Split;

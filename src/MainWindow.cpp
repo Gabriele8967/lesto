@@ -87,7 +87,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     });
     connect(m_syncTex, &SyncTexRunner::inverseReady, this, [this](const SyncTexInverseResult &r) {
         if (r.ok && QFileInfo::exists(r.absSourcePath)) {
-            openFile(r.absSourcePath, m_trusted, false, r.line1Based, r.col0Based);
+            openFile(r.absSourcePath, isProjectTrusted(), false, r.line1Based, r.col0Based);
             statusBar()->showMessage(tr("SyncTeX: %1, riga %2").arg(QFileInfo(r.absSourcePath).fileName()).arg(r.line1Based), 2500);
         } else if (!r.error.isEmpty()) {
             statusBar()->showMessage(r.error, 3000);
@@ -114,7 +114,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
             });
     connect(m_lsp, &LspManager::definitionReady, this, [this](const QString &targetPath, int line1, int col0) {
         if (QFileInfo::exists(targetPath))
-            openFile(targetPath, m_trusted, false, line1, col0);
+            openFile(targetPath, isProjectTrusted(), false, line1, col0);
     });
 
     m_lspChangeTimer.setSingleShot(true);
@@ -187,6 +187,8 @@ MainWindow::~MainWindow()
     m_draftTimer.stop();
     m_draftMaxWaitTimer.stop();
     m_sessionTimer.stop();
+    qDeleteAll(m_tabsByWidget);
+    m_tabsByWidget.clear();
 }
 
 void MainWindow::buildUi()
@@ -430,13 +432,13 @@ void MainWindow::buildUi()
     connect(sbCloseBtn, &QToolButton::clicked, this, [this] { setSidebarVisible(false); });
 
     connect(m_explorer, &FileExplorer::fileSingleClicked, this, [this](const QString &p) {
-        openFile(p, m_trusted, true);
+        openFile(p, isProjectTrusted(), true);
     });
     connect(m_explorer, &FileExplorer::fileDoubleClicked, this, [this](const QString &p) {
-        openFile(p, m_trusted, false);
+        openFile(p, isProjectTrusted(), false);
     });
     connect(m_explorer, &FileExplorer::fileCreated, this, [this](const QString &p) {
-        openFile(p, m_trusted, false);
+        openFile(p, isProjectTrusted(), false);
     });
     connect(m_explorer, &FileExplorer::pathRenamed, this, &MainWindow::onPathRenamed);
     connect(m_explorer, &FileExplorer::pathDeleted, this, &MainWindow::onPathDeleted);
@@ -446,7 +448,7 @@ void MainWindow::buildUi()
     });
 
     connect(m_searchPanel, &SearchPanel::matchActivated, this, [this](const QString &p, int line, int col) {
-        openFile(p, m_trusted, false, line, col);
+        openFile(p, isProjectTrusted(), false, line, col);
     });
 
     m_outerSplit->addWidget(m_sidebarContainer);
@@ -463,9 +465,9 @@ void MainWindow::buildUi()
     m_tabs->setMinimumWidth(200);
     connect(m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onCurrentTabChanged);
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &MainWindow::closeTab);
-    connect(m_tabs->tabBar(), &QTabBar::tabMoved, this, [this](int from, int to) {
-        if (from >= 0 && from < m_tabList.size() && to >= 0 && to < m_tabList.size())
-            m_tabList.move(from, to);
+    connect(m_tabs->tabBar(), &QTabBar::tabMoved, this, [this](int, int) {
+        // I1 (#7): m_tabsByWidget mappa direttamente QWidget* -> EditorTab*, quindi il riordino
+        // visivo delle schede non può mai desincronizzarsi!
         scheduleSessionPersist();
     });
     connect(m_tabs->tabBar(), &QTabBar::tabBarDoubleClicked, this, [this](int idx) {
@@ -553,7 +555,7 @@ void MainWindow::buildUi()
     connect(m_bottomPanel, &BottomPanel::stopRunRequested, this, &MainWindow::stopExecution);
     connect(m_bottomPanel, &BottomPanel::closeRequested, this, [this] { setBottomPanelVisible(false); });
     connect(m_bottomPanel, &BottomPanel::errorLocationClicked, this, [this](const QString &file, int line, int col) {
-        openFile(file, m_trusted, false, line, col);
+        openFile(file, isProjectTrusted(), false, line, col);
     });
     m_verticalSplit->addWidget(m_bottomPanel);
     m_verticalSplit->setStretchFactor(0, 1);
@@ -580,10 +582,11 @@ void MainWindow::buildUi()
     m_errorLabel = new QLabel;
     m_errorLabel->setTextInteractionFlags(Qt::LinksAccessibleByMouse);
     connect(m_errorLabel, &QLabel::linkActivated, this, [this](const QString &) {
-        if (!m_errorFile.isEmpty() && !m_projectDir.isEmpty()) {
-            const QString target = QDir(m_projectDir).filePath(m_errorFile);
+        const QString projDir = projectDir();
+        if (!m_errorFile.isEmpty() && !projDir.isEmpty()) {
+            const QString target = QDir(projDir).filePath(m_errorFile);
             if (QFileInfo::exists(target)) {
-                openFile(target, m_trusted, false, m_errorLine, 0);
+                openFile(target, isProjectTrusted(), false, m_errorLine, 0);
                 return;
             }
         }
@@ -632,7 +635,7 @@ void MainWindow::buildMenus()
     file->addAction(tr("Nuovo foglio"), this, [this] { newUntitledTab(QStringLiteral("text")); })
         ->setShortcut(QKeySequence::New);
     file->addAction(tr("Apri file…"), this, [this] {
-        const QString start = !m_projectDir.isEmpty() ? m_projectDir
+        const QString start = !projectDir().isEmpty() ? projectDir()
                               : (activeTab() && !activeTab()->filePath.isEmpty() ? QFileInfo(activeTab()->filePath).absolutePath()
                                                                                  : QDir::currentPath());
         const QString p = QFileDialog::getOpenFileName(this, tr("Apri file"), start);
@@ -641,7 +644,7 @@ void MainWindow::buildMenus()
     })->setShortcut(QKeySequence::Open);
     file->addAction(tr("Apri cartella…"), this, [this] {
         const QString d = QFileDialog::getExistingDirectory(this, tr("Apri cartella progetto"),
-                                                            m_projectDir.isEmpty() ? QDir::currentPath() : m_projectDir);
+                                                            projectDir().isEmpty() ? QDir::currentPath() : projectDir());
         if (!d.isEmpty())
             openFolder(d);
     })->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_O));
@@ -673,7 +676,7 @@ void MainWindow::buildMenus()
     m_autoCloseAction->setChecked(QSettings().value(QStringLiteral("editor/autoClose"), true).toBool());
     connect(m_autoCloseAction, &QAction::toggled, this, [this](bool on) {
         QSettings().setValue(QStringLiteral("editor/autoClose"), on);
-        for (EditorTab *t : m_tabList)
+        for (EditorTab *t : m_tabsByWidget)
             if (t->editor)
                 t->editor->setAutoCloseEnabled(on);
     });
@@ -790,7 +793,7 @@ void MainWindow::applyTheme()
         m_gitPanel->applyTheme();
     if (m_gitDiffView)
         m_gitDiffView->applyTheme();
-    for (EditorTab *t : m_tabList)
+    for (EditorTab *t : m_tabsByWidget)
         if (t->editor)
             t->editor->applyTheme();
     refreshStatus();
@@ -803,13 +806,13 @@ void MainWindow::updateProjectMenu()
         if (includeProjectActions) {
             menu->addAction(tr("Apri cartella…"), this, [this] {
                 const QString d = QFileDialog::getExistingDirectory(this, tr("Apri cartella progetto"),
-                                                                    m_projectDir.isEmpty() ? QDir::currentPath() : m_projectDir);
+                                                                    projectDir().isEmpty() ? QDir::currentPath() : projectDir());
                 if (!d.isEmpty())
                     openFolder(d);
             });
             menu->addAction(tr("Apri file…"), this, [this] {
                 const QString p = QFileDialog::getOpenFileName(this, tr("Apri file"),
-                                                               m_projectDir.isEmpty() ? QDir::currentPath() : m_projectDir);
+                                                               projectDir().isEmpty() ? QDir::currentPath() : projectDir());
                 if (!p.isEmpty())
                     openFile(p);
             });
@@ -823,7 +826,7 @@ void MainWindow::updateProjectMenu()
                 menu->addAction(QDir(r).dirName() + QStringLiteral("  (") + r + ')', this, [this, r] { openFolder(r); });
             }
         }
-        if (includeProjectActions && !m_projectDir.isEmpty()) {
+        if (includeProjectActions && !projectDir().isEmpty()) {
             menu->addSeparator();
             menu->addAction(tr("Chiudi cartella"), this, [this] {
                 if (m_runner && m_runner->isRunning())
@@ -833,8 +836,6 @@ void MainWindow::updateProjectMenu()
                 flushDraftAutosave();
                 persistSession();
                 m_project->closeProject();
-                m_projectDir.clear();
-                m_trusted = false;
                 m_trustBar->hide();
                 m_preview->setProject({}, {});
                 m_preview->setEnabled(false);
@@ -878,7 +879,7 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
                 if (!t->filePath.isEmpty())
                     unwatchFile(t->filePath);
                 m_mruOrder.removeAll(t);
-                m_tabList.removeOne(t);
+                m_tabsByWidget.remove(t->editor);
                 m_tabs->removeTab(i);
                 delete t->editor;
                 delete t;
@@ -889,29 +890,29 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
     }
 
     const ProjectIdentity pid = m_project->openProject(canonDir, trusted);
-    m_projectDir = pid.canonicalRoot;
-    m_trusted = pid.isTrusted();
+    const QString projDir = pid.canonicalRoot;
+    const bool isTrusted = pid.isTrusted();
     m_autoClosedSidebarForLatex = false;
-    SessionManager::addRecentProject(m_projectDir);
-    SessionManager::setLastProjectDir(m_projectDir);
+    SessionManager::addRecentProject(projDir);
+    SessionManager::setLastProjectDir(projDir);
 
-    m_preview->setEnabled(m_trusted);
-    m_trustBar->setVisible(!m_trusted);
+    m_preview->setEnabled(isTrusted);
+    m_trustBar->setVisible(!isTrusted);
 
-    m_explorer->setRootPath(m_projectDir);
-    m_searchPanel->setRootPath(m_projectDir);
-    m_bottomPanel->setProjectDir(m_projectDir);
+    m_explorer->setRootPath(projDir);
+    m_searchPanel->setRootPath(projDir);
+    m_bottomPanel->setProjectDir(projDir);
     // #4: passa lo stato di fiducia esplicito a GitPanel/GitClient (se non attendibile, MAI lanciare git!)
-    m_gitPanel->setProjectContext(pid.id, m_projectDir, m_trusted);
+    m_gitPanel->setProjectContext(pid.id, projDir, isTrusted);
     setSidebarVisible(true);
     showSidebarView(SidebarView::Files);
 
     // Carica profili JSON opzionali del progetto solo se attendibile (spec §7)
-    LanguageRegistry::instance().reloadUserProfiles(m_trusted ? (m_projectDir + QStringLiteral("/.lesto/languages")) : QString());
+    LanguageRegistry::instance().reloadUserProfiles(isTrusted ? (projDir + QStringLiteral("/.lesto/languages")) : QString());
     refreshCMakeTargetsAsync();
 
     // Ripristina la sessione del progetto (schede, cursori, cartelle espanse, vista)
-    const ProjectSessionState st = SessionManager::loadProjectSession(m_projectDir);
+    const ProjectSessionState st = SessionManager::loadProjectSession(projDir);
     if (!st.expandedFolders.isEmpty())
         m_explorer->restoreExpandedPaths(st.expandedFolders);
 
@@ -919,7 +920,7 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
     if (!st.tabs.isEmpty()) {
         for (const TabSessionState &ts : st.tabs) {
             if (!ts.filePath.isEmpty() && QFileInfo::exists(ts.filePath)) {
-                openFile(ts.filePath, m_trusted, ts.isPreview, ts.cursorLine + 1, ts.cursorCol);
+                openFile(ts.filePath, isTrusted, ts.isPreview, ts.cursorLine + 1, ts.cursorCol);
                 if (EditorTab *t = activeTab(); t && !ts.languageId.isEmpty())
                     setActiveTabLanguage(ts.languageId);
             }
@@ -931,11 +932,11 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
     setViewMode(ViewMode(st.viewMode));
 
     // Recupera eventuali bozze non salvate di istanze terminate in modo anomalo per questo progetto!
-    recoverDraftsIfAny(m_projectDir);
+    recoverDraftsIfAny(projDir);
 
     updateTopBar();
     updateProjectMenu();
-    emit projectOpened(m_projectDir);
+    emit projectOpened(projDir);
 }
 
 LatexEditor *MainWindow::newUntitledTab(const QString &langId, bool insertTemplate)
@@ -963,7 +964,7 @@ LatexEditor *MainWindow::newUntitledTab(const QString &langId, bool insertTempla
     wireEditorSignals(tab);
 
     const int insertPos = m_tabs->currentIndex() >= 0 ? m_tabs->currentIndex() + 1 : m_tabs->count();
-    m_tabList.insert(insertPos, tab);
+    m_tabsByWidget.insert(tab->editor, tab);
     const int idx = m_tabs->insertTab(insertPos, tab->editor, tr("Senza nome %1").arg(++m_untitledCounter));
     updateTabTitle(idx);
     m_tabs->setCurrentIndex(idx);
@@ -1001,13 +1002,7 @@ int MainWindow::findPreviewTab() const
 
 EditorTab *MainWindow::tabForWidget(const QWidget *w) const
 {
-    if (!w)
-        return nullptr;
-    for (EditorTab *t : m_tabList) {
-        if (t && t->editor == w)
-            return t;
-    }
-    return nullptr;
+    return w ? m_tabsByWidget.value(w, nullptr) : nullptr;
 }
 
 int MainWindow::visualIndexOfTab(const EditorTab *t) const
@@ -1068,14 +1063,14 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
     // Imposta cartella progetto se ancora vuota (compatibilità fase 0)
     if (m_project->isScratch()) {
         const ProjectIdentity pid = m_project->openProject(fi.absolutePath(), trusted);
-        m_projectDir = pid.canonicalRoot;
-        m_trusted = pid.isTrusted();
-        m_preview->setEnabled(m_trusted);
-        m_trustBar->setVisible(!m_trusted);
-        m_explorer->setRootPath(m_projectDir);
-        m_searchPanel->setRootPath(m_projectDir);
-        m_bottomPanel->setProjectDir(m_projectDir);
-        m_gitPanel->setProjectContext(pid.id, m_projectDir, m_trusted);
+        const QString projDir = pid.canonicalRoot;
+        const bool isTrusted = pid.isTrusted();
+        m_preview->setEnabled(isTrusted);
+        m_trustBar->setVisible(!isTrusted);
+        m_explorer->setRootPath(projDir);
+        m_searchPanel->setRootPath(projDir);
+        m_bottomPanel->setProjectDir(projDir);
+        m_gitPanel->setProjectContext(pid.id, projDir, isTrusted);
         updateProjectMenu();
     } else if (trusted && ProjectContext::isPathInsideDir(absPath, m_project->canonicalRoot())) {
         // #5: concedi fiducia al progetto corrente SOLO se il file richiesto appartiene al progetto stesso!
@@ -1105,7 +1100,7 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         tab->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
         tab->editor = new LatexEditor;
         wireEditorSignals(tab);
-        m_tabList.push_back(tab);
+        m_tabsByWidget.insert(tab->editor, tab);
         m_tabs->addTab(tab->editor, fi.fileName());
     }
 
@@ -1155,14 +1150,14 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         QString detectedLangId;
         IndentStyle indentStyle;
     };
-    const QString projSnapshot = m_projectDir;
+    const QString projSnapshot = projectDir();
     const quint64 gen = tab->loadGen;
     auto *watcher = new QFutureWatcher<FileLoadOut>(this);
     QPointer<LatexEditor> edGuard(tab->editor);
     connect(watcher, &QFutureWatcher<FileLoadOut>::finished, this,
             [this, watcher, tab, edGuard, absPath, gen, targetLine, targetCol] {
         watcher->deleteLater();
-        if (!edGuard || !m_tabList.contains(tab) || tab->filePath != absPath || tab->loadGen != gen)
+        if (!edGuard || tabForWidget(edGuard) != tab || tab->filePath != absPath || tab->loadGen != gen)
             return;
         const FileLoadOut out = watcher->result();
 
@@ -1325,7 +1320,7 @@ void MainWindow::switchTabMru(bool reverse)
     // Pulisce puntatori obsoleti
     QVector<EditorTab *> valid;
     for (EditorTab *t : m_mruOrder)
-        if (m_tabList.contains(t))
+        if (t && t->editor && m_tabsByWidget.value(t->editor) == t)
             valid.push_back(t);
     for (int i = 0; i < m_tabs->count(); ++i) {
         if (EditorTab *t = tabAt(i); t && !valid.contains(t))
@@ -1373,8 +1368,8 @@ void MainWindow::onCurrentTabChanged(int index)
     const QString name = tab->filePath.isEmpty() ? m_tabs->tabText(index) : QFileInfo(tab->filePath).fileName();
     setWindowTitle(tr("%1 — Lesto").arg(name));
     // #5: fiducia effettiva dell'anteprima (l'esempio incorporato è compilabile senza promuovere il progetto!)
-    m_preview->setEnabled(tab->isBuiltinSample || m_trusted);
-    m_trustBar->setVisible(!m_project->isScratch() && !m_trusted && !tab->isBuiltinSample);
+    m_preview->setEnabled(tab->isBuiltinSample || isProjectTrusted());
+    m_trustBar->setVisible(!m_project->isScratch() && !isProjectTrusted() && !tab->isBuiltinSample);
     updateTopBar();
     updateLatexVisibilityForCurrentTab();
 
@@ -1436,7 +1431,8 @@ void MainWindow::resizeEvent(QResizeEvent *e)
 
 void MainWindow::updateTopBar()
 {
-    m_projectBtn->setText((m_projectDir.isEmpty() ? tr("Nessun progetto") : QDir(m_projectDir).dirName()) +
+    const QString projDir = projectDir();
+    m_projectBtn->setText((projDir.isEmpty() ? tr("Nessun progetto") : QDir(projDir).dirName()) +
                           QStringLiteral(" ▾"));
     EditorTab *t = activeTab();
     const QString langId = t ? t->languageId : QStringLiteral("text");
@@ -1494,7 +1490,6 @@ void MainWindow::onEditorRevisionChanged(EditorTab *tab, quint64 rev)
     scheduleDraftAutosave();
     if (tab == activeTab()) {
         if (tab->editor->isLatex()) {
-            ++m_latexGlobalRev;
             m_preview->notifyEdit(rev);
             updateSyncTexStaleIndicator();
             refreshStatus();
@@ -1536,14 +1531,14 @@ void MainWindow::closeTab(int index)
     }
     if (!t->filePath.isEmpty()) {
         unwatchFile(t->filePath);
-        const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(t->filePath).absolutePath() : m_projectDir;
+        const QString rootDir = projectDir().isEmpty() ? QFileInfo(t->filePath).absolutePath() : projectDir();
         if (LspClient *c = m_lsp->existingClientFor(t->languageId, rootDir))
             c->didClose(t->filePath);
     }
     SessionManager::removeDraft(m_instanceId, t->draftId);
     m_mruOrder.removeAll(t);
     const int vis = visualIndexOfTab(t);
-    m_tabList.removeOne(t);
+    m_tabsByWidget.remove(t->editor);
     if (vis >= 0)
         m_tabs->removeTab(vis);
     delete t->editor;
@@ -1703,7 +1698,7 @@ DocumentController::SaveResult MainWindow::saveTabDirect(int index,
         m_preview->notifySaved();
     }
     if (!t->filePath.isEmpty()) {
-        const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(t->filePath).absolutePath() : m_projectDir;
+        const QString rootDir = projectDir().isEmpty() ? QFileInfo(t->filePath).absolutePath() : projectDir();
         if (LspClient *c = m_lsp->existingClientFor(t->languageId, rootDir))
             c->didSave(t->filePath);
     }
@@ -1737,7 +1732,7 @@ bool MainWindow::saveTab(int index, bool saveAs)
         const LanguageProfile *prof = LanguageRegistry::instance().findById(t->languageId);
         const QString defExt = (prof && !prof->defaultExtension.isEmpty()) ? prof->defaultExtension : QStringLiteral(".txt");
         const QString baseDir = !t->filePath.isEmpty() ? QFileInfo(t->filePath).absolutePath()
-                                : (!m_projectDir.isEmpty() ? m_projectDir : QDir::currentPath());
+                                : (!projectDir().isEmpty() ? projectDir() : QDir::currentPath());
         const QString suggested = QDir(baseDir).filePath(QStringLiteral("senza_nome") + defExt);
         const QString picked = QFileDialog::getSaveFileName(this, tr("Salva file"), suggested);
         if (picked.isEmpty())
@@ -1976,7 +1971,7 @@ void MainWindow::onPathRenamed(const QString &oldPath, const QString &newPath)
             continue;
 
         const QString prevPath = t->filePath;
-        const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(prevPath).absolutePath() : m_projectDir;
+        const QString rootDir = projectDir().isEmpty() ? QFileInfo(prevPath).absolutePath() : projectDir();
         if (LspClient *c = m_lsp->existingClientFor(t->languageId, rootDir))
             c->didClose(prevPath);
 
@@ -2010,7 +2005,7 @@ void MainWindow::onPathRenamed(const QString &oldPath, const QString &newPath)
 void MainWindow::onPathDeleted(const QString &absPath)
 {
     const QString norm = QFileInfo(absPath).absoluteFilePath();
-    for (EditorTab *t : m_tabList) {
+    for (EditorTab *t : m_tabsByWidget) {
         if (t->filePath == norm || t->filePath.startsWith(norm + '/'))
             unwatchFile(t->filePath);
     }
@@ -2051,17 +2046,18 @@ void MainWindow::showSidebarView(SidebarView view)
 
 void MainWindow::openQuickOpen()
 {
-    if (m_projectDir.isEmpty())
+    const QString projDir = projectDir();
+    if (projDir.isEmpty())
         return;
     if (!m_quickOpen) {
         m_quickOpen = new QuickOpenDialog(this);
         connect(m_quickOpen, &QuickOpenDialog::fileChosen, this, [this](const QString &p) {
-            openFile(p, m_trusted, false);
+            openFile(p, isProjectTrusted(), false);
         });
     }
     const QPoint topCenter = mapToGlobal(QPoint((width() - m_quickOpen->width()) / 2, 56));
     m_quickOpen->move(topCenter);
-    m_quickOpen->openForProject(m_projectDir);
+    m_quickOpen->openForProject(projDir);
 }
 
 void MainWindow::openLanguageSelector()
@@ -2119,11 +2115,12 @@ void MainWindow::openLanguageSelector()
     ctx.isLatex = t && t->editor && t->editor->isLatex();
     ctx.latexMainFile = m_preview->mainRelPath();
     if (t && !ctx.isLatex) {
+        const QString projDir = projectDir();
         if (t->languageId == QLatin1String("c") || t->languageId == QLatin1String("cpp")) {
             // Non blocca mai il thread grafico: usa i target già raccolti via CMake File API in background
             ctx.runTargets << QStringLiteral("File corrente");
-            if (!m_projectDir.isEmpty()) {
-                const auto parsed = RunController::parseCMakeFileApiTargets(RunController::cmakeBuildDirForProject(m_projectDir));
+            if (!projDir.isEmpty()) {
+                const auto parsed = RunController::parseCMakeFileApiTargets(RunController::cmakeBuildDirForProject(projDir));
                 if (!parsed.isEmpty()) {
                     for (const auto &ct : parsed)
                         ctx.runTargets << QStringLiteral("CMake: ") + ct.name;
@@ -2133,7 +2130,7 @@ void MainWindow::openLanguageSelector()
                 }
             }
         } else {
-            ctx.runTargets = RunController::detectProjectTargets(m_projectDir, t->languageId);
+            ctx.runTargets = RunController::detectProjectTargets(projDir, t->languageId);
         }
         ctx.selectedRunTarget = t->runTarget.isEmpty() ? savedRunTargetFor(t->languageId) : t->runTarget;
         if (ctx.selectedRunTarget.isEmpty() && !ctx.runTargets.isEmpty())
@@ -2185,11 +2182,11 @@ void MainWindow::onRunOrCompile()
     if (!t || !t->editor)
         return;
     if (t->editor->isLatex()) {
-        if (!t->isBuiltinSample && !m_trusted && !m_project->isScratch()) {
+        if (!t->isBuiltinSample && !isProjectTrusted() && !m_project->isScratch()) {
             if (!ItalianDialogs::askConfirm(
                     this, tr("Abilita strumenti del progetto"),
                     tr("Questo progetto è aperto in sola modifica.\nAbilitare compilazione, esecuzione e server LSP per «%1»?")
-                        .arg(QDir(m_projectDir).dirName()),
+                        .arg(QDir(projectDir()).dirName()),
                     tr("Abilita")))
                 return;
             setTrusted(true);
@@ -2201,11 +2198,11 @@ void MainWindow::onRunOrCompile()
     // Sicurezza §7: se si esegue in un progetto non attendibile, chiedi conferma
     const bool inProject = !t->filePath.isEmpty() && !m_project->isScratch() &&
                            ProjectContext::isPathInsideDir(t->filePath, m_project->canonicalRoot());
-    if (inProject && !m_trusted) {
+    if (inProject && !isProjectTrusted()) {
         if (!ItalianDialogs::askConfirm(
                 this, tr("Abilita strumenti del progetto"),
                 tr("Questo progetto è aperto in sola modifica.\nAbilitare compilazione, esecuzione e server LSP per «%1»?")
-                    .arg(QDir(m_projectDir).dirName()),
+                    .arg(QDir(projectDir()).dirName()),
                 tr("Abilita")))
             return;
         setTrusted(true);
@@ -2236,9 +2233,9 @@ void MainWindow::onRunOrCompile()
     // #6: un foglio senza nome o un progetto non attendibile NON deve MAI ereditare la cartella del progetto
     // (impedisce l'esecuzione di `.venv/bin/python` da una cartella non attendibile!)
     if (t->filePath.isEmpty())
-        req.projectDir = (m_trusted && !m_project->isScratch() && t->ownerProjectId == m_project->id()) ? m_projectDir : QString();
+        req.projectDir = (isProjectTrusted() && !m_project->isScratch() && t->ownerProjectId == m_project->id()) ? projectDir() : QString();
     else
-        req.projectDir = m_trusted ? m_projectDir : QString();
+        req.projectDir = isProjectTrusted() ? projectDir() : QString();
     req.selectedTarget = t->runTarget.isEmpty() ? savedRunTargetFor(t->languageId) : t->runTarget;
     req.customCommand = customRunCommandFor(t->languageId);
 
@@ -2298,9 +2295,9 @@ void MainWindow::wireEditorSignals(EditorTab *tab)
     });
     connect(tab->editor, &LatexEditor::lspCompletionRequested, this,
             [this, tab](quint64 rev, int cursorPos, int line0, int byteCol) {
-                if (tab->filePath.isEmpty() || !m_trusted)
+                if (tab->filePath.isEmpty() || !isProjectTrusted())
                     return;
-                const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_projectDir;
+                const QString rootDir = projectDir().isEmpty() ? QFileInfo(tab->filePath).absolutePath() : projectDir();
                 LspClient *c = m_lsp->existingClientFor(tab->languageId, rootDir);
                 if (!c || !c->isInitialized())
                     return;
@@ -2309,9 +2306,9 @@ void MainWindow::wireEditorSignals(EditorTab *tab)
             });
     connect(tab->editor, &LatexEditor::hoverRequested, this,
             [this, tab](int line0, int byteCol, const QPoint &globalPos) {
-                if (tab->filePath.isEmpty() || !m_trusted)
+                if (tab->filePath.isEmpty() || !isProjectTrusted())
                     return;
-                const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_projectDir;
+                const QString rootDir = projectDir().isEmpty() ? QFileInfo(tab->filePath).absolutePath() : projectDir();
                 LspClient *c = m_lsp->existingClientFor(tab->languageId, rootDir);
                 if (!c || !c->isInitialized())
                     return;
@@ -2322,9 +2319,9 @@ void MainWindow::wireEditorSignals(EditorTab *tab)
             syncTexForwardAt(line1, byteCol, false);
             return;
         }
-        if (tab->filePath.isEmpty() || !m_trusted)
+        if (tab->filePath.isEmpty() || !isProjectTrusted())
             return;
-        const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_projectDir;
+        const QString rootDir = projectDir().isEmpty() ? QFileInfo(tab->filePath).absolutePath() : projectDir();
         LspClient *c = m_lsp->existingClientFor(tab->languageId, rootDir);
         if (!c || !c->isInitialized())
             return;
@@ -2336,13 +2333,13 @@ void MainWindow::wireEditorSignals(EditorTab *tab)
 void MainWindow::refreshCMakeTargetsAsync()
 {
     m_cachedCmakeTargets.clear();
-    if (!m_trusted || m_projectDir.isEmpty() || !QFileInfo::exists(QDir(m_projectDir).filePath(QStringLiteral("CMakeLists.txt"))))
+    const QString proj = projectDir();
+    if (!isProjectTrusted() || proj.isEmpty() || !QFileInfo::exists(QDir(proj).filePath(QStringLiteral("CMakeLists.txt"))))
         return;
-    const QString proj = m_projectDir;
     auto *watcher = new QFutureWatcher<QStringList>(this);
     connect(watcher, &QFutureWatcher<QStringList>::finished, this, [this, watcher, proj] {
         watcher->deleteLater();
-        if (m_projectDir == proj)
+        if (projectDir() == proj)
             m_cachedCmakeTargets = watcher->result();
     });
     watcher->setFuture(QtConcurrent::run([proj] {
@@ -2355,9 +2352,9 @@ void MainWindow::refreshCMakeTargetsAsync()
 
 void MainWindow::ensureLspForTab(EditorTab *tab)
 {
-    if (!tab || tab->filePath.isEmpty() || !m_trusted)
+    if (!tab || tab->filePath.isEmpty() || !isProjectTrusted())
         return;
-    const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_projectDir;
+    const QString rootDir = projectDir().isEmpty() ? QFileInfo(tab->filePath).absolutePath() : projectDir();
     LspClient *c = m_lsp->clientFor(tab->languageId, rootDir);
     if (!c)
         return;
@@ -2368,9 +2365,9 @@ void MainWindow::ensureLspForTab(EditorTab *tab)
 
 void MainWindow::notifyLspDidChange(EditorTab *tab)
 {
-    if (!tab || tab->filePath.isEmpty() || !m_trusted)
+    if (!tab || tab->filePath.isEmpty() || !isProjectTrusted())
         return;
-    const QString rootDir = m_projectDir.isEmpty() ? QFileInfo(tab->filePath).absolutePath() : m_projectDir;
+    const QString rootDir = projectDir().isEmpty() ? QFileInfo(tab->filePath).absolutePath() : projectDir();
     if (LspClient *c = m_lsp->existingClientFor(tab->languageId, rootDir))
         c->didChange(tab->filePath, tab->editor->revision(), tab->editor->utf8Text());
 }
@@ -2379,7 +2376,7 @@ QString MainWindow::customRunCommandFor(const QString &langId) const
 {
     QSettings s;
     const QString key = QStringLiteral("runCmd/%1/%2")
-                            .arg(QString::fromUtf8(m_projectDir.toUtf8().toBase64()), langId);
+                            .arg(QString::fromUtf8(projectDir().toUtf8().toBase64()), langId);
     return s.value(key).toString();
 }
 
@@ -2387,7 +2384,7 @@ void MainWindow::setCustomRunCommandFor(const QString &langId, const QString &cm
 {
     QSettings s;
     const QString key = QStringLiteral("runCmd/%1/%2")
-                            .arg(QString::fromUtf8(m_projectDir.toUtf8().toBase64()), langId);
+                            .arg(QString::fromUtf8(projectDir().toUtf8().toBase64()), langId);
     if (cmd.isEmpty())
         s.remove(key);
     else
@@ -2398,7 +2395,7 @@ QString MainWindow::savedRunTargetFor(const QString &langId) const
 {
     QSettings s;
     const QString key = QStringLiteral("runTarget/%1/%2")
-                            .arg(QString::fromUtf8(m_projectDir.toUtf8().toBase64()), langId);
+                            .arg(QString::fromUtf8(projectDir().toUtf8().toBase64()), langId);
     return s.value(key).toString();
 }
 
@@ -2406,7 +2403,7 @@ void MainWindow::setSavedRunTargetFor(const QString &langId, const QString &targ
 {
     QSettings s;
     const QString key = QStringLiteral("runTarget/%1/%2")
-                            .arg(QString::fromUtf8(m_projectDir.toUtf8().toBase64()), langId);
+                            .arg(QString::fromUtf8(projectDir().toUtf8().toBase64()), langId);
     s.setValue(key, target);
 }
 
@@ -2421,7 +2418,7 @@ void MainWindow::scheduleDraftAutosave()
 
 void MainWindow::scheduleSessionPersist()
 {
-    if (!m_projectDir.isEmpty())
+    if (!projectDir().isEmpty())
         m_sessionTimer.start();
 }
 
@@ -2449,7 +2446,7 @@ void MainWindow::flushDraftAutosave()
             SessionManager::saveDraft(d);
         }
     }
-    if (!m_projectDir.isEmpty())
+    if (!projectDir().isEmpty())
         persistSession();
 }
 
@@ -2530,11 +2527,11 @@ void MainWindow::recoverDraftsIfAny(const QString &projectFilter, const QString 
 
 void MainWindow::persistSession()
 {
-    if (m_project->isScratch() && m_projectDir.isEmpty())
+    if (m_project->isScratch())
         return;
     const ProjectId curProjId = m_project->id();
     ProjectSessionState st;
-    st.projectDir = m_projectDir;
+    st.projectDir = projectDir();
     st.activeTabIndex = 0;
     st.sidebarVisible = sidebarVisible();
     st.viewMode = int(m_viewMode);
@@ -2567,16 +2564,13 @@ void MainWindow::persistSession()
 
 void MainWindow::setTrusted(bool trusted)
 {
-    if (trusted && !m_project->isScratch()) {
+    if (trusted && !m_project->isScratch())
         m_project->grantTrust(true);
-        m_trusted = m_project->isTrusted();
-    } else {
-        m_trusted = trusted;
-    }
+    const bool isTrusted = isProjectTrusted();
     const bool sampleActive = activeTab() && activeTab()->isBuiltinSample;
-    m_preview->setEnabled(m_trusted || sampleActive);
-    m_trustBar->setVisible(!m_project->isScratch() && !m_trusted && !sampleActive);
-    if (m_trusted && !m_project->isScratch()) {
+    m_preview->setEnabled(isTrusted || sampleActive);
+    m_trustBar->setVisible(!m_project->isScratch() && !isTrusted && !sampleActive);
+    if (isTrusted && !m_project->isScratch()) {
         const QString dir = m_project->canonicalRoot();
         m_gitPanel->setProjectContext(m_project->id(), dir, true);
         LanguageRegistry::instance().reloadUserProfiles(dir + QStringLiteral("/.lesto/languages"));
@@ -2616,7 +2610,7 @@ QHash<QString, QByteArray> MainWindow::openLatexOverlays() const
     if (projDir.isEmpty())
         return overlays;
     const QDir dir(projDir);
-    for (const EditorTab *t : m_tabList) {
+    for (const EditorTab *t : m_tabsByWidget) {
         if (!t || !t->editor || !t->loaded)
             continue;
         if (t->filePath.isEmpty()) {
@@ -2633,11 +2627,12 @@ QHash<QString, QByteArray> MainWindow::openLatexOverlays() const
 
 void MainWindow::setRememberedLatexMain(const QString &chapterRelPath, const QString &mainRelPath)
 {
-    if (m_projectDir.isEmpty() || chapterRelPath.isEmpty() || mainRelPath.isEmpty())
+    const QString proj = projectDir();
+    if (proj.isEmpty() || chapterRelPath.isEmpty() || mainRelPath.isEmpty())
         return;
     QSettings s;
     const QString key = QStringLiteral("latexRoot/%1/%2")
-                            .arg(QString::fromUtf8(m_projectDir.toUtf8().toBase64()), chapterRelPath);
+                            .arg(QString::fromUtf8(proj.toUtf8().toBase64()), chapterRelPath);
     s.setValue(key, mainRelPath);
 }
 
@@ -2654,8 +2649,9 @@ void MainWindow::configureLatexProjectForTab(EditorTab *tab, bool interactiveAmb
     }
 
     const QFileInfo fi(tab->filePath);
-    const QString projDir = (!m_projectDir.isEmpty() && fi.absoluteFilePath().startsWith(QDir(m_projectDir).absolutePath() + '/'))
-                                ? m_projectDir
+    const QString curProj = projectDir();
+    const QString projDir = (!curProj.isEmpty() && fi.absoluteFilePath().startsWith(QDir(curProj).absolutePath() + '/'))
+                                ? curProj
                                 : fi.absolutePath();
     const QString relChapter = QDir::cleanPath(QDir(projDir).relativeFilePath(fi.absoluteFilePath()));
 
@@ -2767,8 +2763,6 @@ void MainWindow::openSampleLatexDocument()
     if (!hadProject) {
         // Non trasformare la cartella esempio in un progetto utente attendibile
         m_project->closeProject();
-        m_projectDir.clear();
-        m_trusted = false;
         m_gitPanel->setProjectContext(0, {}, false);
         updateTopBar();
         updateProjectMenu();
@@ -2977,7 +2971,7 @@ void MainWindow::setViewMode(ViewMode mode)
         m_errorLabel->clear();
     }
 
-    const QString projKeyDir = !m_projectDir.isEmpty() ? m_projectDir
+    const QString projKeyDir = !projectDir().isEmpty() ? projectDir()
                                : (t && !t->filePath.isEmpty() ? QFileInfo(t->filePath).absolutePath() : QString());
     if (!projKeyDir.isEmpty()) {
         QSettings settings;
