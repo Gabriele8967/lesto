@@ -128,12 +128,22 @@ public:
         }
 
         ::close(slave);
+        // #21: handshake asincrono con QSocketNotifier + timeout (500 ms), MAI read() bloccante nel thread grafico!
         if (hasSyncPipe) {
             ::close(syncPipe[1]);
-            char ready = 0;
-            while (::read(syncPipe[0], &ready, 1) < 0 && errno == EINTR) {
-            }
-            ::close(syncPipe[0]);
+            const int sflags = ::fcntl(syncPipe[0], F_GETFL, 0);
+            if (sflags >= 0)
+                ::fcntl(syncPipe[0], F_SETFL, sflags | O_NONBLOCK);
+            syncFd = syncPipe[0];
+            pgrpReady = false;
+            syncNotifier = new QSocketNotifier(syncFd, QSocketNotifier::Read, this);
+            connect(syncNotifier, &QSocketNotifier::activated, this, &Session::onSyncReadable);
+            syncTimeout.setSingleShot(true);
+            syncTimeout.setInterval(500);
+            connect(&syncTimeout, &QTimer::timeout, this, &Session::closeSyncPipe);
+            syncTimeout.start();
+        } else {
+            pgrpReady = true;
         }
         const int flags = ::fcntl(master, F_GETFL, 0);
         if (flags >= 0)
@@ -153,6 +163,31 @@ public:
 
         reapTimer.start();
         return true;
+    }
+
+    void onSyncReadable()
+    {
+        if (syncFd >= 0) {
+            char buf[8];
+            while (::read(syncFd, buf, sizeof(buf)) > 0) {
+            }
+        }
+        pgrpReady = true;
+        closeSyncPipe();
+    }
+
+    void closeSyncPipe()
+    {
+        syncTimeout.stop();
+        if (syncNotifier) {
+            syncNotifier->setEnabled(false);
+            syncNotifier->deleteLater();
+            syncNotifier = nullptr;
+        }
+        if (syncFd >= 0) {
+            ::close(syncFd);
+            syncFd = -1;
+        }
     }
 
     void writeBytes(const QByteArray &data)
@@ -188,7 +223,10 @@ public:
         writeQueue.clear();
 
         if (pgid > 0) {
-            ::kill(-pgid, SIGTERM);
+            if (pgrpReady)
+                ::kill(-pgid, SIGTERM);
+            if (leaderPid > 0)
+                ::kill(leaderPid, SIGTERM);
             killTimer.start();
         }
         if (!reapTimer.isActive())
@@ -236,6 +274,7 @@ public:
 
     void closeResources()
     {
+        closeSyncPipe();
         reapTimer.stop();
         killTimer.stop();
         if (readNotifier) {
@@ -390,8 +429,10 @@ public:
     }
 
     int masterFd = -1;
+    int syncFd = -1;
     pid_t leaderPid = -1;
     pid_t pgid = -1;
+    bool pgrpReady = false;
     bool active = false;
     bool stopping = false;
     bool leaderReaped = false;
@@ -399,6 +440,8 @@ public:
     int exitCode = 0;
     bool crashed = false;
 
+    QSocketNotifier *syncNotifier = nullptr;
+    QTimer syncTimeout;
     QSocketNotifier *readNotifier = nullptr;
     QSocketNotifier *writeNotifier = nullptr;
     QByteArray writeQueue;

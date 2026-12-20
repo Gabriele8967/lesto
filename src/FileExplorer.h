@@ -5,11 +5,13 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
-#include <QThreadPool>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QVector>
 #include <QWidget>
+
+#include <atomic>
+#include <memory>
 
 class QLabel;
 class QToolButton;
@@ -86,12 +88,26 @@ private:
         QString absPath;
         bool isDir = false;
     };
-    static QVector<ScannedEntry> scanDirectoryWorker(const QString &dirPath, bool showExcluded, bool compactFolders);
+    struct BatchJob {
+        QString parentAbsPath;
+        QString dirPath;
+        quint64 gen = 0;
+        QString selectAfter;
+        QVector<ScannedEntry> entries;
+        int nextIndex = 0;
+        bool cleared = false;
+    };
+    static QVector<ScannedEntry> scanDirectoryWorker(const QString &dirPath,
+                                                     bool showExcluded,
+                                                     bool compactFolders,
+                                                     const std::shared_ptr<std::atomic<bool>> &cancel);
     void populateDirectoryAsync(const QString &parentAbsPath, const QString &dirPath, quint64 gen,
                                 const QString &selectAfter = {});
-    void applyEntriesToParent(QTreeWidgetItem *parentItem, const QVector<ScannedEntry> &entries);
+    void enqueueBatchJob(BatchJob job);
+    void processNextBatchChunk();
     QTreeWidgetItem *findItemByPath(const QString &absPath) const;
     void onItemExpanded(QTreeWidgetItem *item);
+    void onItemCollapsed(QTreeWidgetItem *item);
     void onContextMenu(const QPoint &pos);
     void promptNewFile(const QString &baseDir);
     void promptNewFolder(const QString &baseDir);
@@ -107,7 +123,9 @@ private:
     bool m_showExcluded = false;
     bool m_compactFolders = true;
     quint64 m_treeGen = 0;
-    QThreadPool m_scanPool;
+    std::shared_ptr<std::atomic<bool>> m_cancelFlag;
+    QVector<BatchJob> m_pendingBatches;
+    bool m_batchScheduled = false;
     QSet<QString> m_wantedExpanded;
 
     QLabel *m_titleLabel = nullptr;

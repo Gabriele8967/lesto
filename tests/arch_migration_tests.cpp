@@ -1126,7 +1126,8 @@ private slots:
         }
     }
 
-    // #24: FileExplorer::setRootPath/refresh su una cartella con 2500 file deve essere asincrono (non blocca la GUI)!
+    // #24: FileExplorer::setRootPath/refresh su una cartella con 2500 file deve mantenere la GUI reattiva
+    // durante scansione E inserimento a lotti, e il distruttore non deve bloccarsi attendendo scansioni!
     void explorer24_largeTreeRefreshNonBlocking()
     {
         QTemporaryDir dir;
@@ -1138,20 +1139,57 @@ private slots:
         }
 
         FileExplorer explorer;
+        explorer.resize(300, 600);
+        explorer.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&explorer));
+
+        QElapsedTimer tickTimer;
+        tickTimer.start();
+        qint64 maxGapMs = 0;
+        int tickCount = 0;
+        QTimer watchdog;
+        watchdog.setInterval(5);
+        QObject::connect(&watchdog, &QTimer::timeout, &explorer, [&] {
+            const qint64 gap = tickTimer.restart();
+            if (gap > maxGapMs)
+                maxGapMs = gap;
+            ++tickCount;
+        });
+        watchdog.start();
+
         QElapsedTimer t;
         t.start();
         explorer.setRootPath(dir.path());
         const qint64 syncMs = t.elapsed();
         const int immediateCount = explorer.tree()->topLevelItemCount();
 
+        bool finished = false;
+        QObject::connect(&explorer, &FileExplorer::refreshFinished, &explorer, [&] { finished = true; });
         QVERIFY2(immediateCount == 0,
                  qPrintable(QStringLiteral("FileExplorer ha popolato %1 elementi in modo sincrono sul thread grafico (%2 ms)!")
                                 .arg(immediateCount)
                                 .arg(syncMs)));
         QVERIFY2(syncMs < 20, qPrintable(QStringLiteral("setRootPath() ha bloccato la GUI per %1 ms!").arg(syncMs)));
-        QVERIFY2(spinUntil([&] { return explorer.tree()->topLevelItemCount() == 2500; }, 5000),
-                 qPrintable(QStringLiteral("Popolamento asincrono incompleto: %1/2500")
+        QVERIFY2(spinUntil([&] { return finished && explorer.tree()->topLevelItemCount() == 2500; }, 8000),
+                 qPrintable(QStringLiteral("Popolamento a lotti incompleto: %1/2500")
                                 .arg(explorer.tree()->topLevelItemCount())));
+        watchdog.stop();
+        QVERIFY2(tickCount > 0 && maxGapMs < 50,
+                 qPrintable(QStringLiteral("Il popolamento dell'albero ha bloccato il ciclo eventi GUI per %1 ms (ticks=%2)!")
+                                .arg(maxGapMs)
+                                .arg(tickCount)));
+
+        // Verifica distruttore non bloccante anche durante refresh in corso
+        QElapsedTimer dtorTimer;
+        {
+            auto exp2 = std::make_unique<FileExplorer>();
+            exp2->setRootPath(dir.path());
+            exp2->refresh();
+            dtorTimer.start();
+            exp2.reset();
+        }
+        const qint64 dtorMs = dtorTimer.elapsed();
+        QVERIFY2(dtorMs < 20, qPrintable(QStringLiteral("~FileExplorer() ha bloccato la GUI per %1 ms!").arg(dtorMs)));
     }
 
     // d1.sh: Ctrl+L e tutte le scorciatoie di Lesto devono funzionare da ogni contesto
@@ -2024,6 +2062,56 @@ private slots:
                  qPrintable("F5 su foglio LaTeX senza progetto non ha prodotto il PDF! Stato: " + win.statusText() +
                             " errore: " + win.lastResult().failure));
         QVERIFY(readBytes(win.lastResult().pdfPath).startsWith("%PDF-"));
+    }
+
+    // N14: Espandere una cartella, lasciarla aggiornare, richiuderla e fare un altro refresh:
+    // la cartella richiusa dall'utente DEVE restare chiusa!
+    void new14_collapsedFolderStaysCollapsedAcrossRefreshes()
+    {
+        QTemporaryDir proj;
+        QDir().mkpath(proj.path() + "/moduli");
+        writeBytes(proj.path() + "/moduli/a.c", "int a;\n");
+        writeBytes(proj.path() + "/moduli/b.c", "int b;\n");
+        writeBytes(proj.path() + "/root.c", "int r;\n");
+
+        FileExplorer explorer;
+        explorer.resize(300, 500);
+        explorer.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&explorer));
+        bool done = false;
+        QObject::connect(&explorer, &FileExplorer::refreshFinished, &explorer, [&] { done = true; });
+        explorer.setRootPath(proj.path());
+        QVERIFY(spinUntil([&] { return done && explorer.tree()->topLevelItemCount() >= 2; }, 5000));
+
+        auto findModuli = [&]() -> QTreeWidgetItem * {
+            for (int i = 0; i < explorer.tree()->topLevelItemCount(); ++i)
+                if (explorer.tree()->topLevelItem(i)->text(0) == QLatin1String("moduli"))
+                    return explorer.tree()->topLevelItem(i);
+            return nullptr;
+        };
+
+        // 1) Espande "moduli" e provoca un refresh: deve restare espansa
+        QTreeWidgetItem *mod = findModuli();
+        QVERIFY(mod != nullptr);
+        mod->setExpanded(true);
+        QVERIFY(spinUntil([&] { return mod->childCount() == 2; }, 3000));
+
+        done = false;
+        explorer.refresh();
+        QVERIFY(spinUntil([&] { return done; }, 5000));
+        mod = findModuli();
+        QVERIFY(mod != nullptr);
+        QVERIFY2(mod->isExpanded(), "La cartella espansa non è stata conservata dopo il primo refresh!");
+
+        // 2) L'utente richiude "moduli" e provoca un nuovo refresh: DEVE restare chiusa (N14)!
+        mod->setExpanded(false);
+        QCoreApplication::processEvents();
+        done = false;
+        explorer.refresh();
+        QVERIFY(spinUntil([&] { return done; }, 5000));
+        mod = findModuli();
+        QVERIFY(mod != nullptr);
+        QVERIFY2(!mod->isExpanded(), "FileExplorer ha riaperto la cartella 'moduli' che l'utente aveva richiuso (N14)!");
     }
 };
 

@@ -17,6 +17,7 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPointer>
 #include <QSaveFile>
 #include <QShortcut>
 #include <QStyle>
@@ -154,6 +155,7 @@ FileExplorer::FileExplorer(QWidget *parent) : QWidget(parent)
     layout->addWidget(m_tree, 1);
 
     connect(m_tree, &QTreeWidget::itemExpanded, this, &FileExplorer::onItemExpanded);
+    connect(m_tree, &QTreeWidget::itemCollapsed, this, &FileExplorer::onItemCollapsed);
     connect(m_tree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *it, int) {
         if (!it || it->data(0, kIsDirRole).toBool())
             return;
@@ -193,7 +195,7 @@ FileExplorer::FileExplorer(QWidget *parent) : QWidget(parent)
     auto *del = new QShortcut(Qt::Key_Delete, m_tree, nullptr, nullptr, Qt::WidgetWithChildrenShortcut);
     connect(del, &QShortcut::activated, this, &FileExplorer::promptDeleteSelected);
 
-    m_scanPool.setMaxThreadCount(1);
+    m_cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
     m_refreshTimer.setSingleShot(true);
     m_refreshTimer.setInterval(250);
@@ -203,8 +205,11 @@ FileExplorer::FileExplorer(QWidget *parent) : QWidget(parent)
 
 FileExplorer::~FileExplorer()
 {
+    // #24: sgancia la chiusura dalle scansioni pendenti (mai waitForDone() bloccante nel distruttore!)
     ++m_treeGen;
-    m_scanPool.waitForDone();
+    m_pendingBatches.clear();
+    if (m_cancelFlag)
+        m_cancelFlag->store(true, std::memory_order_relaxed);
 }
 
 bool FileExplorer::isExcludedDirName(const QString &name)
@@ -278,14 +283,21 @@ void FileExplorer::watchDir(const QString &dirPath)
 
 QVector<FileExplorer::ScannedEntry> FileExplorer::scanDirectoryWorker(const QString &dirPath,
                                                                       bool showExcluded,
-                                                                      bool compactFolders)
+                                                                      bool compactFolders,
+                                                                      const std::shared_ptr<std::atomic<bool>> &cancel)
 {
     QVector<ScannedEntry> out;
+    if (dirPath.isEmpty() || (cancel && cancel->load(std::memory_order_relaxed)))
+        return out;
     QDir dir(dirPath);
+    if (!dir.exists())
+        return out;
     QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
     if (showExcluded)
         filters |= QDir::Hidden;
     const QFileInfoList entries = dir.entryInfoList(filters);
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        return out;
 
     QFileInfoList dirs, files;
     dirs.reserve(entries.size());
@@ -304,6 +316,8 @@ QVector<FileExplorer::ScannedEntry> FileExplorer::scanDirectoryWorker(const QStr
             files << fi;
     }
 
+    if (cancel && cancel->load(std::memory_order_relaxed))
+        return out;
     auto sortFn = [](const QFileInfo &a, const QFileInfo &b) {
         return naturalCompare(a.fileName(), b.fileName()) < 0;
     };
@@ -313,6 +327,8 @@ QVector<FileExplorer::ScannedEntry> FileExplorer::scanDirectoryWorker(const QStr
     out.reserve(dirs.size() + files.size());
     // Cartelle prima dei file, con accorpamento rami a figlio singolo (spec §4) eseguito sul worker thread (#24)!
     for (const QFileInfo &fi : dirs) {
+        if (cancel && cancel->load(std::memory_order_relaxed))
+            return {};
         QString label = fi.fileName();
         QString currentPath = fi.absoluteFilePath();
 
@@ -359,33 +375,108 @@ QTreeWidgetItem *FileExplorer::findItemByPath(const QString &absPath) const
     return nullptr;
 }
 
-void FileExplorer::applyEntriesToParent(QTreeWidgetItem *parentItem, const QVector<ScannedEntry> &entries)
+void FileExplorer::enqueueBatchJob(BatchJob job)
 {
-    const QIcon dirIcon = style()->standardIcon(QStyle::SP_DirIcon);
-    const QIcon fileIcon = style()->standardIcon(QStyle::SP_FileIcon);
-
-    m_tree->setUpdatesEnabled(false);
-    if (!parentItem)
-        m_tree->clear();
-    else
-        parentItem->takeChildren();
-
-    for (const ScannedEntry &e : entries) {
-        auto *item = parentItem ? new QTreeWidgetItem(parentItem) : new QTreeWidgetItem(m_tree);
-        item->setText(0, e.label);
-        item->setIcon(0, e.isDir ? dirIcon : fileIcon);
-        item->setData(0, kPathRole, e.absPath);
-        item->setData(0, kIsDirRole, e.isDir);
-        if (e.isDir) {
-            item->setData(0, kLoadedRole, false);
-            item->setChildIndicatorPolicy(QTreeWidgetItem::ShowIndicator);
-        }
-        item->setToolTip(0, e.absPath);
+    m_pendingBatches.push_back(std::move(job));
+    if (!m_batchScheduled) {
+        m_batchScheduled = true;
+        QTimer::singleShot(0, this, &FileExplorer::processNextBatchChunk);
     }
+}
 
-    if (parentItem)
-        parentItem->setData(0, kLoadedRole, true);
-    m_tree->setUpdatesEnabled(true);
+void FileExplorer::processNextBatchChunk()
+{
+    m_batchScheduled = false;
+    constexpr int kBatchSize = 150; // #24: lotti limitati per mantenere la GUI reattiva (< 16 ms)!
+
+    while (!m_pendingBatches.isEmpty()) {
+        BatchJob &job = m_pendingBatches.first();
+        if (job.gen != m_treeGen) {
+            m_pendingBatches.removeFirst();
+            continue;
+        }
+        QTreeWidgetItem *parentItem = nullptr;
+        if (!job.parentAbsPath.isEmpty()) {
+            parentItem = findItemByPath(job.parentAbsPath);
+            if (!parentItem) {
+                m_pendingBatches.removeFirst();
+                continue;
+            }
+        } else if (job.dirPath != m_rootPath) {
+            m_pendingBatches.removeFirst();
+            continue;
+        }
+
+        const QIcon dirIcon = style()->standardIcon(QStyle::SP_DirIcon);
+        const QIcon fileIcon = style()->standardIcon(QStyle::SP_FileIcon);
+
+        m_tree->setUpdatesEnabled(false);
+        if (!job.cleared) {
+            if (!parentItem)
+                m_tree->clear();
+            else
+                parentItem->takeChildren();
+            job.cleared = true;
+        }
+
+        const int endIdx = qMin(job.nextIndex + kBatchSize, int(job.entries.size()));
+        QList<QTreeWidgetItem *> chunk;
+        chunk.reserve(endIdx - job.nextIndex);
+        for (int i = job.nextIndex; i < endIdx; ++i) {
+            const ScannedEntry &e = job.entries.at(i);
+            auto *item = new QTreeWidgetItem;
+            item->setText(0, e.label);
+            item->setIcon(0, e.isDir ? dirIcon : fileIcon);
+            item->setData(0, kPathRole, e.absPath);
+            item->setData(0, kIsDirRole, e.isDir);
+            if (e.isDir) {
+                item->setData(0, kLoadedRole, false);
+                item->setChildIndicatorPolicy(QTreeWidgetItem::ShowIndicator);
+            }
+            item->setToolTip(0, e.absPath);
+            chunk.append(item);
+        }
+        if (!chunk.isEmpty()) {
+            if (parentItem)
+                parentItem->addChildren(chunk);
+            else
+                m_tree->addTopLevelItems(chunk);
+        }
+        job.nextIndex = endIdx;
+        m_tree->setUpdatesEnabled(true);
+
+        if (job.nextIndex < job.entries.size()) {
+            m_batchScheduled = true;
+            QTimer::singleShot(0, this, &FileExplorer::processNextBatchChunk);
+            return;
+        }
+
+        if (parentItem)
+            parentItem->setData(0, kLoadedRole, true);
+        const QString parentAbs = job.parentAbsPath;
+        const QString selectAfter = job.selectAfter;
+        m_pendingBatches.removeFirst();
+
+        if (!m_wantedExpanded.isEmpty()) {
+            const int count = parentItem ? parentItem->childCount() : m_tree->topLevelItemCount();
+            for (int i = 0; i < count; ++i) {
+                QTreeWidgetItem *ch = parentItem ? parentItem->child(i) : m_tree->topLevelItem(i);
+                applyExpanded(ch, m_wantedExpanded);
+            }
+        }
+        if (!selectAfter.isEmpty()) {
+            if (QTreeWidgetItem *sel = findItemByPath(selectAfter))
+                m_tree->setCurrentItem(sel);
+        }
+        if (parentAbs.isEmpty())
+            emit refreshFinished();
+
+        if (!m_pendingBatches.isEmpty()) {
+            m_batchScheduled = true;
+            QTimer::singleShot(0, this, &FileExplorer::processNextBatchChunk);
+        }
+        return;
+    }
 }
 
 void FileExplorer::populateDirectoryAsync(const QString &parentAbsPath, const QString &dirPath, quint64 gen,
@@ -393,43 +484,28 @@ void FileExplorer::populateDirectoryAsync(const QString &parentAbsPath, const QS
 {
     const bool showExcl = m_showExcluded;
     const bool compact = m_compactFolders;
-    auto *watcher = new QFutureWatcher<QVector<ScannedEntry>>(this);
-    connect(watcher, &QFutureWatcher<QVector<ScannedEntry>>::finished, this,
-            [this, watcher, parentAbsPath, dirPath, gen, selectAfter] {
+    const auto cancel = m_cancelFlag;
+    QPointer<FileExplorer> self(this);
+    auto *watcher = new QFutureWatcher<QVector<ScannedEntry>>(nullptr);
+    connect(watcher, &QFutureWatcher<QVector<ScannedEntry>>::finished, watcher,
+            [self, watcher, parentAbsPath, dirPath, gen, selectAfter] {
                 const QVector<ScannedEntry> entries = watcher->result();
                 watcher->deleteLater();
-                // #24: scarta risultati di scansioni superate (cambio cartella o nuovo refresh)
-                if (gen != m_treeGen)
+                if (!self || gen != self->m_treeGen)
                     return;
-
-                QTreeWidgetItem *parentItem = nullptr;
-                if (!parentAbsPath.isEmpty()) {
-                    parentItem = findItemByPath(parentAbsPath);
-                    if (!parentItem)
-                        return;
-                } else if (dirPath != m_rootPath) {
+                if (parentAbsPath.isEmpty() && dirPath != self->m_rootPath)
                     return;
-                }
-
-                watchDir(dirPath);
-                applyEntriesToParent(parentItem, entries);
-
-                if (!m_wantedExpanded.isEmpty()) {
-                    const int count = parentItem ? parentItem->childCount() : m_tree->topLevelItemCount();
-                    for (int i = 0; i < count; ++i) {
-                        QTreeWidgetItem *ch = parentItem ? parentItem->child(i) : m_tree->topLevelItem(i);
-                        applyExpanded(ch, m_wantedExpanded);
-                    }
-                }
-                if (!selectAfter.isEmpty()) {
-                    if (QTreeWidgetItem *sel = findItemByPath(selectAfter))
-                        m_tree->setCurrentItem(sel);
-                }
-                if (parentAbsPath.isEmpty())
-                    emit refreshFinished();
+                self->watchDir(dirPath);
+                BatchJob job;
+                job.parentAbsPath = parentAbsPath;
+                job.dirPath = dirPath;
+                job.gen = gen;
+                job.selectAfter = selectAfter;
+                job.entries = entries;
+                self->enqueueBatchJob(std::move(job));
             });
-    watcher->setFuture(QtConcurrent::run(&m_scanPool, [dirPath, showExcl, compact] {
-        return scanDirectoryWorker(dirPath, showExcl, compact);
+    watcher->setFuture(QtConcurrent::run([dirPath, showExcl, compact, cancel] {
+        return scanDirectoryWorker(dirPath, showExcl, compact, cancel);
     }));
 }
 
@@ -437,23 +513,51 @@ void FileExplorer::refresh()
 {
     if (m_rootPath.isEmpty())
         return;
+    if (m_cancelFlag)
+        m_cancelFlag->store(true, std::memory_order_relaxed);
+    m_cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    m_pendingBatches.clear();
+
     const QStringList expanded = expandedRelativePaths();
     for (const QString &e : expanded)
-        m_wantedExpanded.insert(e);
+        m_wantedExpanded.insert(QDir::cleanPath(e));
     const QString selected = currentSelectedPath();
 
-    // #24: scansione, accorpamento e ordinamento naturale 100% asincroni su worker thread!
     const quint64 gen = ++m_treeGen;
     populateDirectoryAsync({}, m_rootPath, gen, selected);
 }
 
 void FileExplorer::onItemExpanded(QTreeWidgetItem *item)
 {
-    if (!item || !item->data(0, kIsDirRole).toBool() || item->data(0, kLoadedRole).toBool())
+    if (!item || !item->data(0, kIsDirRole).toBool())
+        return;
+    const QString path = item->data(0, kPathRole).toString();
+    if (!m_rootPath.isEmpty() && !path.isEmpty())
+        m_wantedExpanded.insert(QDir::cleanPath(QDir(m_rootPath).relativeFilePath(path)));
+    if (item->data(0, kLoadedRole).toBool())
         return;
     item->setData(0, kLoadedRole, true);
-    const QString path = item->data(0, kPathRole).toString();
     populateDirectoryAsync(path, path, m_treeGen);
+}
+
+void FileExplorer::onItemCollapsed(QTreeWidgetItem *item)
+{
+    // N14: rimuove la cartella richiusa (e le sottocartelle) da m_wantedExpanded così
+    // nessun refresh successivo la riapre!
+    if (!item || !item->data(0, kIsDirRole).toBool() || m_rootPath.isEmpty())
+        return;
+    const QString path = item->data(0, kPathRole).toString();
+    if (path.isEmpty())
+        return;
+    const QString rel = QDir::cleanPath(QDir(m_rootPath).relativeFilePath(path));
+    m_wantedExpanded.remove(rel);
+    const QString prefix = rel + QLatin1Char('/');
+    for (auto it = m_wantedExpanded.begin(); it != m_wantedExpanded.end();) {
+        if (it->startsWith(prefix))
+            it = m_wantedExpanded.erase(it);
+        else
+            ++it;
+    }
 }
 
 QString FileExplorer::selectedDirectory() const
