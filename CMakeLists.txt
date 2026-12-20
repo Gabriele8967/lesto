@@ -118,6 +118,7 @@ set(CPACK_PACKAGE_CONTACT "Lesto Maintainers")
 set(CPACK_GENERATOR "TGZ;DEB")
 set(CPACK_DEBIAN_PACKAGE_SECTION "devel")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT) # nome standard: lesto_<versione>_<arch>.deb
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "git, ripgrep, gcc, python3, latexmk, texlive-latex-base")
 include(CPack)
 
