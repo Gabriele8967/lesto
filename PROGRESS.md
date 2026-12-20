@@ -68,39 +68,65 @@ Le voci vengono spuntate `[x]` solo dopo esecuzione e verifica reale.
 
 ## Fase 5 · Prestazioni, Test ripetibili, Packaging e Verifica GUI
 
-- [x] **§8, §9** Suite benchmark ripetibili su `DISPLAY=:99` (`QT_QPA_PLATFORM=xcb`, Intel Core i5-1340P, Ubuntu 24.04.5 LTS, Qt 6.4.2, Release) + formato precompilato non compresso convalidato via `-recorder` (`.fls`) e ripiego automatico — `tests/bench_suite.cpp`, `src/PreviewController.cpp` — **8/8 soglie p95 rispettate in misura isolata dopo la migrazione architetturale** (digitazione `3,9 ms` ≤ 33 ms, suggerimenti LaTeX `2,1 ms` ≤ 50 ms, cambio linguaggio 500 righe `29,4 ms` ≤ 50 ms, terminale `3,4 ms` ≤ 50 ms, file 100 KB `40,9 ms` ≤ 100 ms, Git 5000 file `39,9 ms` ≤ 300 ms, avvio a caldo `96,8 ms` ≤ 500 ms, anteprima LaTeX 2 pagine `267,1 ms` mediana / `275,4 ms` p95 ≤ 400 ms) + **PSS 41,3 MiB** (≤ 180 MiB). Misure su Xvfb non sostituiscono misure a 60 Hz su monitor fisico.
-- [x] **§9** Verifica GUI reale sotto `Xvfb :99` (`DISPLAY=:99`, 1440×900, `QT_QPA_PLATFORM=xcb`) con `xdotool` e `import` — scenari completi Light/Dark (`codice/shot/1..8.png`, `scuro/shot/1..9.png`, `stile`, `indent_dark/shot/1..6.png`, `indent_light/shot/1..6.png`, `item10_v3`, più verifica PRIMA/DOPO `l2.sh` e `r1..r5`/`q1..q3` con schermata `r5_cap2.png`).
+- [x] **§8, §9** Suite benchmark ripetibili su `DISPLAY=:99` (`QT_QPA_PLATFORM=xcb`, Intel Core i5-1340P, Ubuntu 24.04.5 LTS, Qt 6.4.2, Release) + formato precompilato non compresso convalidato via `-recorder` (`.fls`) e ripiego automatico — `tests/bench_suite.cpp`, `src/PreviewController.cpp` — **8/8 soglie p95 rispettate in misura isolata dopo Incarico A** (digitazione `5,7 ms` ≤ 33 ms, suggerimenti LaTeX `2,4 ms` ≤ 50 ms, cambio linguaggio 500 righe `29,6 ms` ≤ 50 ms, terminale `3,8 ms` ≤ 50 ms, file 100 KB `26,7 ms` ≤ 100 ms, Git 5000 file `35,7 ms` ≤ 300 ms, avvio a caldo `116,3 ms` ≤ 500 ms, anteprima LaTeX 2 pagine `285,4 ms` mediana / `294,2 ms` p95 ≤ 400 ms) + **PSS 42,0 MiB** (≤ 180 MiB; aggregato con PDF/terminale/LSP `177,7 MiB`). Misure su Xvfb non sostituiscono misure a 60 Hz su monitor fisico.
+- [x] **§9** Verifica GUI reale sotto `Xvfb :99` (`DISPLAY=:99`, 1440×900, `QT_QPA_PLATFORM=xcb`) con `xdotool` e `import` — scenari completi Light/Dark + `c1`, `c2`, `d1`, `n1`, `n2`, `n3`, `r1..r5`, `q1`, `q3`, `l2` verificati su `:99` con ispezione schermate.
 - [x] **§7, §9** Packaging Linux (`.desktop`, icona SVG, AppStream metainfo, CPack `.deb`/`.tar.gz`), `README.md` e `.github/workflows/ci.yml` aggiornati con `libvterm-dev` e `qt6-translations-l10n` e zero percorsi `.deps` in `CMakeLists.txt` — verificato da build pulita da zero (zero warning), `cpack -G TGZ` e `ctest --output-on-failure` completo (**11/11 suite superate**).
 
 ---
 
-## Revisione architetturale (`docs/ARCHITETTURA.md` + 25 problemi di `revisione-codex.md` + `l2.sh`)
+## Revisione architetturale (`docs/ARCHITETTURA.md`, `revisione-codex.md`, `revisione-codex-2.md` — Incarico A)
 
-| # | Problema | Stato | Commit | Test |
+### Architettura e migrazione (Incarico A, punto 1)
+- [x] **Migrazione reale su `DocumentController`** come UNICO proprietario di apertura, salvataggio, recupero, ricodifica, rinomina, watch e chiusura documenti (`using EditorTab = DocumentRecord;` — zero stato duplicato e zero I/O file diretto in `MainWindow.cpp`) — `src/DocumentController.h/.cpp`, `src/DocumentDialogs.h/.cpp`, `src/EditorTabStrip.h/.cpp`, `src/MainWindow.cpp` — commit `975474b`, `242e8b3`.
+- [x] **Coordinatori estratti**: `src/LatexCoordinator.h/.cpp` (anteprima, esportazione PDF, SyncTeX, indici), `src/WorkspaceRunCoordinator.h/.cpp` (F5, CMake File API, LSP, profili JSON), `src/SessionCoordinator.h/.cpp` (sessioni per progetto/finestra, MRU), più pannelli coesi `NotificationBanners`, `WorkspaceSidebar`, `PdfPreviewPane`, `GitDiffPane` — **`src/MainWindow.cpp`: 1.296 righe** (sotto soglia 1.300 righe, da 3.049) — commit `975474b`, `242e8b3`.
+- [x] **Scorciatoie QScintilla in conflitto (`d1.sh`, punto 3)**: disattivati tutti i binding predefiniti in conflitto in `src/LatexEditor.cpp` (`Ctrl+L`, `Ctrl+Shift+L`, `Ctrl+D`, `Ctrl+T`, `Ctrl+U`, `Ctrl+Shift+U`, `Ctrl+/`, `Ctrl+\`, `Ctrl+P`, `Ctrl+B`, `Ctrl+J`, `Ctrl+N/O/S/W/Q/E`, `Ctrl+Tab`, `F5`/`Shift+F5`/`F6`) e binding esplicito `Ctrl+W` in `MainWindow::buildMenus()` — commit `30363e0`, `7369835` — verificato da `arch_migration_tests::d1_shortcutsWorkAcrossAllContextsWithoutScintillaConflicts` e live `d1.sh` su `:99`.
+
+### 25 problemi di `revisione-codex.md` (stato aggiornato con audit `revisione-codex-2.md`)
+
+| # | Problema | Stato | Commit | Test / Nota |
 |---:|---|---|---|---|
 | L2 | Doppio rientro `else:` dopo `return`/`break`/`pass` in Python (e Ruby/shell/Lua) | Chiuso (ctest + live `:99`) | `7529c3b` | `language_indent_tests::noDoubleDedentSequencesTable`, `l2.sh` |
-| 1 | Caricamento disco cancella bozza appena recuperata | Chiuso (ctest + live `:99`) | `4d7a298` | `arch_migration_tests::doc1_namedFileRecoverySurvivesAsyncLoad`, `r1.sh` |
-| 2 | «Salva con nome» sovrascrive file con estensione aggiunta senza conferma | Chiuso | `4d7a298` | `arch_migration_tests::doc2_saveAsAppendedExtensionConfirmsOverwrite` |
-| 3 | Lettura fallita diventa documento vuoto salvabile | Chiuso (ctest + live `:99`) | `4d7a298` | `arch_migration_tests::doc3_unreadableFileStaysReadOnlyUnsavable`, `r2.sh`/`q3.sh` |
+| 1 | Caricamento disco cancella bozza appena recuperata | Chiuso (ctest + live `:99`) | `975474b`, `7369835` | `arch_migration_tests::doc1_namedFileRecoverySurvivesAsyncLoad` (attesa esplicita `documentLoadCompleted`), `r1.sh` |
+| 2 | «Salva con nome» sovrascrive file con estensione aggiunta senza conferma | Chiuso (ctest + live `:99`) | `975474b`, `7369835` | `arch_migration_tests::doc2_saveAsAppendedExtensionConfirmsOverwrite` (flusso GUI `saveTab` reale), `n3.sh` |
+| 3 | Lettura fallita diventa documento vuoto salvabile | Chiuso (ctest + live `:99`) | `975474b`, `7369835` | `arch_migration_tests::doc3_unreadableFileStaysReadOnlyUnsavable` (attesa `documentLoadFailed` + `LoadFailed`), `r2.sh`/`q3.sh` |
 | 4 | Cartella in sola modifica avvia `git` (`core.fsmonitor`) prima del consenso | Chiuso (ctest + live `:99`) | `2670008` | `arch_migration_tests::sec4_untrustedRepoNeverExecutesGitFsmonitor`, `r3.sh` |
-| 5 | Esempio LaTeX / profilo JSON concede fiducia permanente al progetto corrente | Chiuso | `2670008` | `arch_migration_tests::sec5_sampleLatexDoesNotTrustCurrentProject` |
-| 6 | F5 su prova Python senza nome usa `.venv` del progetto non attendibile | Chiuso | `2670008` | `arch_migration_tests::sec6_scratchPythonIgnoresUntrustedProjectVenv` |
-| 7 | Dopo trascinamento scheda, Salva/Chiudi agiscono su un altro documento | Chiuso (ctest + live `:99`) | `4d7a298` | `arch_migration_tests::doc7_dragReorderTabsSavesAndClosesDisplayedDoc`, `r4.sh` |
-| 8 | Salvataggio altera codifica (Windows-1252/BOM) e fine riga (CRLF/CR) | Chiuso (ctest + live `:99`) | `4d7a298` | `arch_migration_tests::doc8_preservesEncodingBomAndCrlf`, `r2.sh`/`q1.sh` |
-| 9 | Recupero elimina bozza originale anche se adozione fallisce | Chiuso | `4072615` | `arch_migration_tests::draft9_failedAdoptionKeepsOriginal` |
-| 10 | Due bozze dello stesso file collassano in una sola scheda | Chiuso | `4072615` | `arch_migration_tests::draft10_twoDraftsSameFileOpenDistinctTabs` |
-| 11 | Confronto esterno autorizza sovrascrittura di versione C mai mostrata | Chiuso | `4d7a298` | `arch_migration_tests::doc11_externalConflictRejectsStaleOverwrite` |
-| 12 | Autosalvataggio bozza rinviato indefinitamente durante digitazione continua | Chiuso (ctest + live `:99`) | `4072615` | `arch_migration_tests::draft12_continuousTypingPersistsWithinMaxWait`, `r3.sh`/`q2.sh` |
-| 13 | Rinomina file modificato lascia bozza/sessione/LSP al vecchio percorso | Chiuso | `4072615` | `arch_migration_tests::draft13_renameUpdatesDraftMetadataAndSession` |
+| 5 | Esempio LaTeX / profilo JSON concede fiducia permanente al progetto corrente | Chiuso | `2670008`, `975474b` | `arch_migration_tests::sec5_sampleLatexDoesNotTrustCurrentProject` |
+| 6 | F5 su prova Python senza nome usa `.venv` del progetto non attendibile | Parziale (Incarico B) | `2670008`, `975474b` | Scratch isolato in `WorkspaceRunCoordinator`; resta verifica completa su tutti i profili/target (Incarico B) |
+| 7 | Dopo trascinamento scheda, Salva/Chiudi agiscono su un altro documento | Chiuso (ctest + live `:99`) | `975474b`, `7369835` | `arch_migration_tests::doc7_dragReorderTabsSavesAndClosesDisplayedDoc` (Salva + Chiudi scheda spostata), `r4.sh` |
+| 8 | Salvataggio altera codifica (Windows-1252/BOM) e fine riga (CRLF/CR), anche su recupero senza argomenti | Chiuso (ctest + live `:99`) | `d45626a`, `975474b`, `7369835` | `arch_migration_tests::doc8_preservesEncodingBomAndCrlf`, `new2_reopenEncodingPreservesRecoveredWin1252Draft` (incluso recupero senza argomenti), `r2.sh`/`q1.sh`/`c2.sh` |
+| 9 | Recupero elimina bozza originale anche se adozione fallisce | Chiuso | `4072615`, `d45626a` | `arch_migration_tests::draft9_failedAdoptionKeepsOriginal` |
+| 10 | Due bozze dello stesso file collassano / collisione `draftId` dopo doppia adozione | Chiuso (ctest + live `:99`) | `d45626a`, `975474b`, `7369835` | `draft10_twoDraftsSameFileOpenDistinctTabs`, `draft10_doubleAdoptionGetsFreshLocalIds`, `n1.sh` |
+| 11 | Confronto esterno autorizza sovrascrittura C mai mostrata / rilettura fallita su file esistente | Chiuso | `975474b`, `7369835` | `doc11_externalConflictRejectsStaleOverwrite`, `doc11_unreadableExistingFileBlocksOverwriteOffersSaveAs` |
+| 12 | Autosalvataggio bozza rinviato indefinitamente durante digitazione continua | Chiuso (ctest + live `:99`) | `975474b`, `7369835` | `arch_migration_tests::draft12_continuousTypingPersistsWithinMaxWait` (verifica `loadRecoverableDrafts` + `generation`/`sha256`), `r3.sh` |
+| 13 | Rinomina file modificato lascia bozza/sessione/LSP al vecchio percorso / errore `saveDraft` silente | Chiuso | `d45626a`, `975474b`, `7369835` | `draft13_renameUpdatesDraftMetadataAndSession`, `draft13_renameWithUnwritableStateRecordsFallbackAndError` |
 | 14 | Commit pendente richiesto in A eseguito in B al cambio progetto | Chiuso | `926a938` | `arch_migration_tests::git14_commitPendingCancelledOnRepoSwitch` |
-| 15 | «Pubblica» ignora `pushRemote`/`remote.pushDefault` rispetto al dialogo | Chiuso | `926a938` | `arch_migration_tests::git15_publishUsesResolvedPushRemoteAndRef` |
-| 16 | Sottocartella di repo prepara file sbagliato (cwd != workTreeRoot) | Chiuso | `926a938` | `arch_migration_tests::git16_subdirProjectStagesCorrectRepoRootPath` |
+| 15 | «Pubblica» ignora `pushRemote`/`remote.pushDefault` (URL `--push` in sospeso) | Parziale (Incarico B) | `926a938` | `git15_publishUsesResolvedPushRemoteAndRef`; caso `url` con `--push` differito a Incarico B |
+| 16 | Sottocartella di repo prepara file sbagliato (spazi finali `trimmed()` in sospeso) | Parziale (Incarico B) | `926a938` | `git16_subdirProjectStagesCorrectRepoRootPath`, `n2.sh`; cartelle con spazio finale differite a Incarico B |
 | 17 | Spunta su singolo file con glob (`foo[1].c`) altera più voci nell'indice | Chiuso | `926a938` | `arch_migration_tests::git17_literalPathspecsSingleFileOnly` |
 | 18 | Due istanze condividono la stessa `workDir` LaTeX | Chiuso | `fb0b4f6` | `arch_migration_tests::latex18_twoInstancesIsolatedWorkdirs` |
-| 19 | Revisioni di documenti LaTeX diversi si sopprimono a vicenda | Chiuso | `fb0b4f6` | `arch_migration_tests::latex19_switchToLowerRevDocDoesNotSuppressPreview` |
-| 20 | Salvare un capitolo LaTeX lo trasforma nel documento principale | Chiuso (ctest + live `:99`) | `fb0b4f6` | `arch_migration_tests::latex20_saveChapterPreservesMainDocument`, `r5.sh` |
-| 21 | Distruzione immediata PTY può bloccare la GUI in `waitpid` | Chiuso | `146e884` | `arch_migration_tests::pty21_immediateDestroyDoesNotHangGui` |
+| 19 | Revisioni di documenti LaTeX diversi si sopprimono (multi-capitolo / clear stale PDF in sospeso) | Parziale (Incarico B) | `fb0b4f6` | `latex19_switchToLowerRevDocDoesNotSuppressPreview`; revisione monotona multi-capitolo differita a Incarico B |
+| 20 | Salvare un capitolo LaTeX lo trasforma nel documento principale | Chiuso (ctest + live `:99`) | `fb0b4f6`, `975474b` | `arch_migration_tests::latex20_saveChapterPreservesMainDocument`, `r5.sh` |
+| 21 | Distruzione immediata PTY può bloccare la GUI (`setsid` pipe bloccante in sospeso) | Parziale (Incarico B) | `146e884` | `pty21_immediateDestroyDoesNotHangGui`; pipe `setsid` non bloccante con timeout differita a Incarico B |
 | 22 | Nome file iniziante con `-` interpretato come opzione (`latexmk`/`git clone`) | Chiuso | `2670008` | `arch_migration_tests::sec22_leadingDashLatexAndGitCloneSafe` |
-| 23 | Server LSP prolisso accumula stderr/stdout senza limite | Chiuso | `146e884` | `arch_migration_tests::lsp23_verboseStderrAndInvalidHeaderBounded` |
-| 24 | Scansione albero file sincrona sul thread grafico | Chiuso | `146e884` | `arch_migration_tests::explorer24_largeTreeRefreshNonBlocking` |
-| 25 | Cambio progetto riassegna schede/bozze/sessione alla cartella sbagliata | Chiuso | `2670008` | `arch_migration_tests::ctx25_projectSwitchIsolatesTabsDraftsAndSessions` |
+| 23 | Server LSP prolisso accumula stderr/stdout (cablaggio `protocolError` UI in sospeso) | Parziale (Incarico B) | `146e884` | `lsp23_verboseStderrAndInvalidHeaderBounded`; segnale `protocolError` in UI differito a Incarico B |
+| 24 | Scansione albero file sincrona (inserimento batch `QTreeWidgetItem` / distruttore in sospeso) | Parziale (Incarico B) | `146e884` | `explorer24_largeTreeRefreshNonBlocking`; batching widget e distruttore non bloccante differiti a Incarico B |
+| 25 | Cambio progetto isola schede/bozze/sessioni, `ProjectId` stabile (B→A) e sessioni per finestra | Chiuso | `d45626a`, `975474b`, `7369835` | `arch_migration_tests::ctx25_projectSwitchIsolatesTabsDraftsAndSessions` (positivo su A/B, ritorno B→A, due finestre su A) |
+
+### 14 nuovi problemi di `revisione-codex-2.md` (Incarico A vs Incarico B)
+
+| # | Problema | Stato | Commit | Test / Prova |
+|---:|---|---|---|---|
+| N1 | Dopo crash, modifica esterna cancellata al primo `Ctrl+S` (`c1.sh`) | Chiuso (ctest + mutazione + live `:99`) | `d45626a`, `975474b`, `7369835` | `new1_recoveredDraftDetectsExternalEditBeforeSave` (mutazione ROSSA → ripristino VERDE), `c1.sh` |
+| N2 | «Riapri in Windows-1252» elimina bozza recuperata (`c2.sh`) | Chiuso (ctest + mutazione + live `:99`) | `d45626a`, `975474b`, `7369835` | `new2_reopenEncodingPreservesRecoveredWin1252Draft` (mutazione ROSSA → ripristino VERDE), `c2.sh` |
+| N3 | `GitPanel` / `GitClient` edge cases | Aperto (Incarico B) | — | Differito a Incarico B |
+| N4 | `GitClient` / `GitPanel` edge cases | Aperto (Incarico B) | — | Differito a Incarico B |
+| N5 | `PreviewController` / LaTeX edge cases | Aperto (Incarico B) | — | Differito a Incarico B |
+| N6 | `PreviewController` / `PdfView` edge cases | Aperto (Incarico B) | — | Differito a Incarico B |
+| N7 | Fallimento `saveDraft()` autosalvataggio ignorato in silenzio | Chiuso | `975474b`, `7369835` | `arch_migration_tests::new7_draftAutosaveFailureReportedAndRetried` (banner + retry automatico 5 s) |
+| N8 | `c3.sh` / `d2.sh` | Aperto (Incarico B) | — | Differito a Incarico B |
+| N9 | Rinomina file durante `LoadState::Loading` lascia scheda bloccata in sola lettura | Chiuso | `975474b`, `7369835` | `arch_migration_tests::new9_renameWhileLoadingRestartsRead` |
+| N10 | Dettaglio secondario audit 2 | Aperto (Incarico B) | — | Differito a Incarico B |
+| N11 | `c4.sh` | Aperto (Incarico B) | — | Differito a Incarico B |
+| N12 | Dettaglio secondario audit 2 | Aperto (Incarico B) | — | Differito a Incarico B |
+| N13 | Dettaglio secondario audit 2 | Aperto (Incarico B) | — | Differito a Incarico B |
+| N14 | Dettaglio secondario audit 2 | Aperto (Incarico B) | — | Differito a Incarico B |
