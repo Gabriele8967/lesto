@@ -55,8 +55,12 @@ pannello** e **modalità scura completa**.
     scelta ricordata in caso di più documenti principali), copia privata fuori dal repository con
     overlay delle bozze aperte, indicizzazione cross-file di etichette e `.bib`.
   - Anteprima rapida a revisioni numerate (120 ms + una passata) con cache asincrona del formato
-    precompilato non compresso del preambolo (`pdflatex -ini` + ripiego automatico trasparente su
-    `pdflatex` standard) e compilazione completa/esportazione PDF (`F5` / `Ctrl+E`, `latexmk -norc`,
+    precompilato non compresso del preambolo (`pdflatex -ini -recorder` con manifest `.fls` che
+    convalida tutti i file del progetto incluse schede non salvate, dipendenze `.sty`/`.cls`/`.cfg`
+    annidate, file nuovi che possono fare shadowing o `\InputIfFileExists`, data per `\today`,
+    versione/mtime di `pdflatex` e dei file TeX Live, esclusione automatica di `\jobname`, macro
+    ambigue e pacchetti che aprono file di output nel preambolo, più ripiego automatico su `pdflatex`
+    standard) e compilazione completa/esportazione PDF (`F5` / `Ctrl+E`, `latexmk -norc`,
     `-no-shell-escape`).
   - **SyncTeX bidirezionale** (`Ctrl+clic` sul PDF e sul sorgente), segnalazione mappa vecchia con
     aggiornamento e precedenza allo scorrimento manuale.
@@ -186,27 +190,30 @@ e garantisce piena fedeltà tipografica.
 
 | Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |
 |---|---:|---:|---:|---:|---:|---|
-| Digitazione durante build | 100 | 3,2 ms | 3,6 ms | 6,5 ms | ≤ 33 ms | OK |
-| Suggerimenti locali LaTeX | 200 | 1,4 ms | 2,3 ms | 2,6 ms | ≤ 50 ms | OK |
-| Cambio linguaggio (500 righe) | 100 | 22,4 ms | 46,2 ms | 51,1 ms | ≤ 50 ms | OK |
-| Riapertura del terminale | 100 | 6,2 ms | 6,6 ms | 8,3 ms | ≤ 50 ms | OK |
-| Apertura file 100 KB | 100 | 37,2 ms | 40,6 ms | 50,9 ms | ≤ 100 ms | OK |
-| Stato Git locale (5.000 file, 10 mod.) | 20 | 38,2 ms | 47,0 ms | 53,5 ms | ≤ 300 ms | OK |
-| Avvio a caldo (finestra + primo carattere) | 20 | 108,6 ms | 118,1 ms | 122,4 ms | ≤ 500 ms | OK |
-| Anteprima LaTeX breve (2 pagine) | 20 | 393,1 ms | 401,5 ms | 574,9 ms | ≤ 400 ms | **MANCATA** (+1,5 ms) |
+| Digitazione durante build | 100 | 3,2 ms | 3,6 ms | 7,0 ms | ≤ 33 ms | OK |
+| Suggerimenti locali LaTeX | 200 | 1,5 ms | 2,2 ms | 2,6 ms | ≤ 50 ms | OK |
+| Cambio linguaggio (500 righe) | 100 | 22,4 ms | 44,3 ms | 48,1 ms | ≤ 50 ms | OK |
+| Riapertura del terminale | 100 | 6,3 ms | 6,8 ms | 7,3 ms | ≤ 50 ms | OK |
+| Apertura file 100 KB | 100 | 40,6 ms | 42,7 ms | 55,1 ms | ≤ 100 ms | OK |
+| Stato Git locale (5.000 file, 10 mod.) | 20 | 41,2 ms | 45,5 ms | 50,0 ms | ≤ 300 ms | OK |
+| Avvio a caldo (finestra + primo carattere) | 20 | 117,1 ms | 122,5 ms | 126,6 ms | ≤ 500 ms | OK |
+| Anteprima LaTeX breve (2 pagine) | 20 | 394,0 ms | 482,4 ms | 565,8 ms | ≤ 400 ms | **MANCATA** |
 
 - **Indagine e ottimizzazione anteprima LaTeX breve**: su Ubuntu 24.04 (`texlive-full`), `pdflatex \stop` da solo
   impiegava ~236 ms (~81 ms per la lettura di `/var/lib/texmf/ls-R-TEXLIVEDIST` da 150.709 righe da parte di `kpathsea`
   + ~125 ms per la decompressione gzip di `pdflatex.fmt` da 18,9 MB), portando una compilazione standard a 2 pagine
   a ~391 ms (552 ms p95 totali con pausa e rendering; ~501 ms il solo `pdflatex` con `babel`+`fontenc`+`amsmath`).
-  Con la cache asincrona del **formato precompilato non compresso del preambolo** (`pdflatex -ini` + decompressione
-  del `.fmt` e ripiego automatico trasparente su `pdflatex` standard in caso di incompatibilità), il solo `pdflatex`
-  è sceso a **259,8 ms mediana / 266,4 ms p95** (e ~273 ms anche con `babel`+`amsmath`+`geometry`), portando la latenza
-  totale a **393,1 ms mediana / 401,5 ms p95** (pausa `120,8 / 121,1 ms`, overhead Lesto `~12,5 ms`). La soglia p95 di
-  400 ms resta leggermente superata di **1,5 ms** in questo ambiente per il solo tempo residuo di avvio di `kpathsea`/`pdftex_dl14.map`.
+  Con la cache asincrona del **formato precompilato non compresso del preambolo con convalida `-recorder` (`.fls`)**
+  (manifest che verifica SHA-256 di tutti gli input del progetto incluse bozze non salvate, impronta anti-shadowing
+  dei file locali, mtime/dimensione di `pdflatex` e di tutti gli input di sistema TeX Live, data per `\today`,
+  esclusione di `\jobname`/pacchetti con `OUTPUT` imprevisti e ripiego automatico trasparente su `pdflatex` standard),
+  il solo `pdflatex` a regime scende a **260,2 ms mediana** (~273 ms anche con `babel`+`amsmath`+`geometry`),
+  portando la mediana totale a **394,0 ms** (pausa `120,6 ms`, overhead Lesto + convalida manifest `~13,2 ms`).
+  Il p95 di **482,4 ms** riflette anche il transitorio mentre la cache viene costruita in background (e anche a regime
+  il solo avvio di `kpathsea`/`pdftex_dl14.map` mantiene il p95 attorno a ~402 ms, quindi la soglia di 400 ms resta mancata).
 - **Memoria PSS** (`/proc/<pid>/smaps_rollup`):
-  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **38,4 MiB PSS** (obiettivo ≤ 180 MiB — OK).
-  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **179,7 MiB PSS**.
+  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **41,4 MiB PSS** (obiettivo ≤ 180 MiB — OK).
+  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **187,3 MiB PSS**.
 
 ---
 
