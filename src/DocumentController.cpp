@@ -135,6 +135,11 @@ QString applyEolStyle(const QString &s, EolStyle eol)
     return out;
 }
 
+QString toDisplayText(const DecodedText &dec)
+{
+    return (dec.eol == EolStyle::Mixed) ? dec.text : normalizeEolToLf(dec.text);
+}
+
 } // namespace
 
 // ------------------------------------------------------------------ DiskVersion
@@ -324,6 +329,59 @@ QString DocumentController::eolLabel(EolStyle eol)
     return QStringLiteral("LF");
 }
 
+QString DocumentController::encodingToName(TextEncoding enc)
+{
+    switch (enc) {
+    case TextEncoding::Utf8: return QStringLiteral("utf8");
+    case TextEncoding::Utf16LE: return QStringLiteral("utf16le");
+    case TextEncoding::Utf16BE: return QStringLiteral("utf16be");
+    case TextEncoding::Windows1252: return QStringLiteral("windows-1252");
+    case TextEncoding::Latin1: return QStringLiteral("latin1");
+    }
+    return QStringLiteral("utf8");
+}
+
+std::optional<TextEncoding> DocumentController::encodingFromName(const QString &name)
+{
+    const QString n = name.trimmed().toLower();
+    if (n == QLatin1String("utf8") || n == QLatin1String("utf-8"))
+        return TextEncoding::Utf8;
+    if (n == QLatin1String("utf16le") || n == QLatin1String("utf-16le"))
+        return TextEncoding::Utf16LE;
+    if (n == QLatin1String("utf16be") || n == QLatin1String("utf-16be"))
+        return TextEncoding::Utf16BE;
+    if (n == QLatin1String("windows-1252") || n == QLatin1String("win1252") || n == QLatin1String("cp1252"))
+        return TextEncoding::Windows1252;
+    if (n == QLatin1String("latin1") || n == QLatin1String("iso-8859-1"))
+        return TextEncoding::Latin1;
+    return std::nullopt;
+}
+
+QString DocumentController::eolToName(EolStyle eol)
+{
+    switch (eol) {
+    case EolStyle::LF: return QStringLiteral("lf");
+    case EolStyle::CRLF: return QStringLiteral("crlf");
+    case EolStyle::CR: return QStringLiteral("cr");
+    case EolStyle::Mixed: return QStringLiteral("mixed");
+    }
+    return QStringLiteral("lf");
+}
+
+std::optional<EolStyle> DocumentController::eolFromName(const QString &name)
+{
+    const QString n = name.trimmed().toLower();
+    if (n == QLatin1String("lf"))
+        return EolStyle::LF;
+    if (n == QLatin1String("crlf"))
+        return EolStyle::CRLF;
+    if (n == QLatin1String("cr"))
+        return EolStyle::CR;
+    if (n == QLatin1String("mixed"))
+        return EolStyle::Mixed;
+    return std::nullopt;
+}
+
 QString DocumentController::appendDefaultExtensionIfMissing(const QString &path, const QString &languageId)
 {
     if (path.isEmpty())
@@ -344,15 +402,42 @@ DocumentController::DocumentController(QString instanceId, QObject *parent)
 {
     m_ioPool.setMaxThreadCount(2);
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &DocumentController::onDiskFileChanged);
+
+    m_draftTimer.setSingleShot(true);
+    m_draftTimer.setInterval(800);
+    connect(&m_draftTimer, &QTimer::timeout, this, &DocumentController::flushDrafts);
+
+    // #12: max-wait 5 s mai azzerato durante digitazione continua
+    m_draftMaxWaitTimer.setSingleShot(true);
+    m_draftMaxWaitTimer.setInterval(5000);
+    connect(&m_draftMaxWaitTimer, &QTimer::timeout, this, &DocumentController::flushDrafts);
+
+    // N7: ritenta automaticamente il salvataggio delle bozze fallite ogni 5 s anche senza nuove battute
+    m_draftRetryTimer.setSingleShot(false);
+    m_draftRetryTimer.setInterval(5000);
+    connect(&m_draftRetryTimer, &QTimer::timeout, this, &DocumentController::flushDrafts);
 }
 
 DocumentController::~DocumentController()
 {
+    m_draftTimer.stop();
+    m_draftMaxWaitTimer.stop();
+    m_draftRetryTimer.stop();
     m_ioPool.waitForDone();
     qDeleteAll(m_records);
     m_records.clear();
     m_widgetToId.clear();
     m_order.clear();
+}
+
+void DocumentController::setDraftAutosaveIntervalsForTest(int debounceMs, int maxWaitMs, int retryMs)
+{
+    if (debounceMs > 0)
+        m_draftTimer.setInterval(debounceMs);
+    if (maxWaitMs > 0)
+        m_draftMaxWaitTimer.setInterval(maxWaitMs);
+    if (retryMs > 0)
+        m_draftRetryTimer.setInterval(retryMs);
 }
 
 QString DocumentController::canonicalizePath(const QString &path) const
@@ -364,15 +449,45 @@ QString DocumentController::canonicalizePath(const QString &path) const
     return canon.isEmpty() ? fi.absoluteFilePath() : canon;
 }
 
-DocumentId DocumentController::newUntitled(ProjectId owner, const QString &langId, bool insertTemplate)
+void DocumentController::wireEditor(DocumentRecord *rec)
+{
+    if (!rec || !rec->editor)
+        return;
+    const DocumentId id = rec->id;
+    connect(rec->editor, &LatexEditor::revisionChanged, this, [this, id](quint64 rev) {
+        if (m_suppressEditSignals)
+            return;
+        DocumentRecord *r = record(id);
+        if (!r || r->loadState != LoadState::Ready)
+            return;
+        if (r->isPreview)
+            r->isPreview = false;
+        if (r->filePath.isEmpty() && r->languageId == QLatin1String("text") && !r->userChoseLanguage &&
+            !r->proposalDismissed && r->editor) {
+            const QString prop = LanguageDetector::proposeFromContent(r->editor->utf8Text()).languageId;
+            if (prop != r->proposedLanguageId)
+                r->proposedLanguageId = prop;
+        }
+        scheduleDraftAutosave();
+        emit documentTitleChanged(id);
+        emit documentEdited(id, rev);
+    });
+}
+
+DocumentId DocumentController::newUntitled(ProjectId ownerProjectId,
+                                           const QString &ownerProjectDir,
+                                           const QString &langId,
+                                           bool insertTemplate)
 {
     auto *rec = new DocumentRecord;
     rec->id = m_nextId++;
-    rec->ownerProjectId = owner;
+    rec->ownerProjectId = ownerProjectId;
+    rec->ownerProjectDir = ownerProjectDir;
     rec->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     rec->languageId = langId.isEmpty() ? QStringLiteral("text") : langId;
     rec->userChoseLanguage = (!langId.isEmpty() && langId != QLatin1String("text"));
     rec->loadState = LoadState::Ready;
+    rec->hasFormatMeta = true;
     rec->editor = new LatexEditor;
     rec->editor->setLanguage(rec->languageId);
     rec->editor->setReadOnly(false);
@@ -386,6 +501,8 @@ DocumentId DocumentController::newUntitled(ProjectId owner, const QString &langI
         }
     }
 
+    wireEditor(rec);
+
     m_records.insert(rec->id, rec);
     m_widgetToId.insert(rec->editor, rec->id);
     m_order.push_back(rec->id);
@@ -393,13 +510,14 @@ DocumentId DocumentController::newUntitled(ProjectId owner, const QString &langI
     return rec->id;
 }
 
-DocumentId DocumentController::openFile(ProjectId owner,
+DocumentId DocumentController::openFile(ProjectId ownerProjectId,
+                                        const QString &ownerProjectDir,
                                         const QString &path,
                                         const QString &projectDirForDetect,
                                         bool preview,
-                                        const QVector<RecoveredDraft> &matchingDrafts,
                                         int targetLine,
-                                        int targetCol)
+                                        int targetCol,
+                                        DocumentId reuseDocId)
 {
     const QString canon = canonicalizePath(path);
     if (canon.isEmpty())
@@ -407,38 +525,92 @@ DocumentId DocumentController::openFile(ProjectId owner,
 
     if (const DocumentId existing = findByCanonicalPath(canon); existing != 0) {
         if (DocumentRecord *rec = record(existing)) {
-            if (!preview)
+            if (!preview && rec->isPreview) {
                 rec->isPreview = false;
-            if (!matchingDrafts.isEmpty() && !rec->hasRecoveredDraft)
-                applyRecoveredDraft(existing, matchingDrafts.first());
+                emit documentTitleChanged(existing);
+            }
+            if (rec->editor && rec->loadState == LoadState::Ready) {
+                if (targetLine > 0)
+                    rec->editor->goToLine(targetLine, targetCol);
+                else
+                    rec->editor->setFocus();
+            }
         }
         return existing;
     }
 
-    auto *rec = new DocumentRecord;
-    rec->id = m_nextId++;
-    rec->ownerProjectId = owner;
-    rec->canonicalPath = canon;
-    rec->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    DocumentRecord *rec = nullptr;
+    bool reused = false;
+    if (reuseDocId != 0) {
+        rec = record(reuseDocId);
+        if (rec && rec->editor) {
+            reused = true;
+            if (!rec->filePath.isEmpty())
+                unwatchFile(rec->filePath);
+        } else {
+            rec = nullptr;
+        }
+    }
+
+    if (!rec) {
+        rec = new DocumentRecord;
+        rec->id = m_nextId++;
+        rec->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        rec->editor = new LatexEditor;
+        wireEditor(rec);
+        m_records.insert(rec->id, rec);
+        m_widgetToId.insert(rec->editor, rec->id);
+        m_order.push_back(rec->id);
+    }
+
+    rec->ownerProjectId = ownerProjectId;
+    rec->ownerProjectDir = ownerProjectDir;
+    rec->isBuiltinSample = false;
+    rec->filePath = canon;
+    rec->conflictRecoveryTitle.clear();
     rec->isPreview = preview;
     rec->loadState = LoadState::Loading;
-    rec->loadGen = 1;
-    rec->editor = new LatexEditor;
-    // I2: durante Loading l'editor è protetto in sola lettura!
+    ++rec->loadGen;
+    rec->loadError.clear();
+    rec->decodeLossy = false;
+    rec->hasFormatMeta = true;
+    rec->diskVersion = DiskVersion{};
+    rec->baseDiskVersion = DiskVersion{};
+    rec->hasBaseDiskVersion = false;
+    rec->needsBaseVerification = false;
+    rec->externalConflict = false;
+    rec->hasRecoveredDraft = false;
+    rec->draftPersistFailed = false;
+    rec->lastDraftError.clear();
+    rec->userChoseLanguage = false;
+    rec->proposalDismissed = false;
+    rec->proposedLanguageId.clear();
+    // I2 (#3): sola lettura finché il caricamento asincrono non riesce!
     rec->editor->setReadOnly(true);
 
     const LanguageProfile *initialProf = LanguageRegistry::instance().detectForFile(canon);
     rec->languageId = initialProf ? initialProf->id : QStringLiteral("text");
     rec->editor->setLanguage(rec->languageId);
+    LanguageRegistry::instance().recordUsed(rec->languageId);
 
-    m_records.insert(rec->id, rec);
-    m_widgetToId.insert(rec->editor, rec->id);
-    m_order.push_back(rec->id);
-    emit documentCreated(rec->id, rec->editor);
+    if (reused)
+        emit documentReused(rec->id);
+    else
+        emit documentCreated(rec->id, rec->editor);
+    emit documentTitleChanged(rec->id);
 
-    // I3: se c'è già una bozza recuperabile per questo percorso, applicala subito con precedenza sul disco!
-    if (!matchingDrafts.isEmpty())
-        applyRecoveredDraft(rec->id, matchingDrafts.first());
+    startAsyncRead(rec->id, projectDirForDetect, targetLine, targetCol);
+    return rec->id;
+}
+
+void DocumentController::startAsyncRead(DocumentId id,
+                                        const QString &projectDirForDetect,
+                                        int targetLine,
+                                        int targetCol)
+{
+    DocumentRecord *rec = record(id);
+    if (!rec || rec->filePath.isEmpty())
+        return;
 
     struct AsyncReadOut {
         bool readOk = false;
@@ -449,137 +621,301 @@ DocumentId DocumentController::openFile(ProjectId owner,
         IndentStyle indentStyle;
     };
 
-    const DocumentId docId = rec->id;
+    const QString expectedPath = rec->filePath;
     const quint64 gen = rec->loadGen;
+    const std::optional<TextEncoding> hintEnc =
+        (rec->hasRecoveredDraft && rec->hasFormatMeta) ? std::optional<TextEncoding>(rec->encoding) : std::nullopt;
+
     auto *watcher = new QFutureWatcher<AsyncReadOut>(this);
     connect(watcher, &QFutureWatcher<AsyncReadOut>::finished, this,
-            [this, watcher, docId, gen, canon, targetLine, targetCol] {
+            [this, watcher, id, gen, expectedPath, targetLine, targetCol] {
         watcher->deleteLater();
-        DocumentRecord *r = record(docId);
-        if (!r || !r->editor || r->loadGen != gen || r->canonicalPath != canon)
+        DocumentRecord *r = record(id);
+        if (!r || !r->editor || r->loadGen != gen || r->filePath != expectedPath)
             return;
 
         const AsyncReadOut out = watcher->result();
 
         if (!out.readOk) {
-            // I2 (#3): lettura fallita -> LoadFailed + readOnly, MAI documento vuoto salvabile!
             if (!r->hasRecoveredDraft) {
+                // I2 (#3): lettura fallita -> LoadFailed + readOnly, MAI documento vuoto salvabile!
                 r->loadState = LoadState::LoadFailed;
+                r->loadError = out.readError;
                 r->editor->setReadOnly(true);
-                emit documentLoadFailed(docId, out.readError);
+                emit documentLoadFailed(id, out.readError);
+            } else {
+                // Bozza recuperata ma il file sul disco non è più leggibile -> richiedi verifica prima di salvare
+                r->needsBaseVerification = true;
             }
+            emit documentLoadCompleted(id);
             return;
         }
 
-        // Popola sempre la versione su disco per rilevamento conflitti futuri
+        // Registra sempre la versione attuale sul disco
         r->diskVersion = out.disk;
-        r->encoding = out.decoded.encoding;
-        r->hasBom = out.decoded.hasBom;
-        r->eol = out.decoded.eol;
-        r->decodeLossy = out.decoded.lossy;
 
         if (!out.detectedLangId.isEmpty() && out.detectedLangId != r->languageId && !r->userChoseLanguage) {
             r->languageId = out.detectedLangId;
             r->editor->setLanguage(r->languageId);
+            LanguageRegistry::instance().recordUsed(r->languageId);
         }
         r->editor->setIndentStyle(out.indentStyle);
 
-        // I3 (#1): se esiste una bozza recuperata, NON sovrascrivere MAI il testo dell'editor!
+        // I3 (#1), N1 (c1.sh), N2 (c2.sh): se una bozza è già stata recuperata per questo documento,
+        // NON sovrascrivere MAI il buffer recuperato né l'encoding valida della bozza!
         if (r->hasRecoveredDraft) {
-            watchFile(canon);
-            if (!r->draftBaseDiskSha256.isEmpty() && r->draftBaseDiskSha256 != r->diskVersion.sha256) {
-                r->externalConflict = true;
-                emit documentConflict(docId, r->diskVersion);
+            if (!r->hasFormatMeta) {
+                // Bozza legacy senza metadati di formato (#8): adotta formato disco se valido
+                if (!out.decoded.lossy) {
+                    r->encoding = out.decoded.encoding;
+                    r->hasBom = out.decoded.hasBom;
+                }
+                r->eol = out.decoded.eol;
+                r->hasFormatMeta = true;
             }
-            emit documentReady(docId, targetLine, targetCol);
+            // NON impostare MAI decodeLossy=true su una bozza già recuperata (N2 / c2.sh)!
+            r->decodeLossy = false;
+            watchFile(expectedPath);
+            checkDraftDiskConflict(r);
+            emit documentTitleChanged(id);
+            emit documentLoadCompleted(id);
+            emit documentReady(id, targetLine, targetCol);
             return;
         }
+
+        // Lettura ordinaria dal disco: questa è la versione di base pulita del documento
+        r->baseDiskVersion = out.disk;
+        r->hasBaseDiskVersion = true;
+        r->needsBaseVerification = false;
+        r->externalConflict = false;
+        r->encoding = out.decoded.encoding;
+        r->hasBom = out.decoded.hasBom;
+        r->eol = out.decoded.eol;
+        r->hasFormatMeta = true;
+        r->decodeLossy = out.decoded.lossy;
 
         if (out.decoded.lossy) {
-            // I4 (#8): byte non UTF-8 validi -> resta readOnly e avvisa l'utente per scegliere la codifica!
+            // I4 (#8): byte non UTF-8 validi -> sola lettura + banner scelta codifica!
             r->loadState = LoadState::Ready;
-            r->editor->setText(normalizeEolToLf(out.decoded.text));
+            r->editor->setText(toDisplayText(out.decoded));
             r->editor->setModified(false);
             r->editor->setReadOnly(true);
-            watchFile(canon);
+            watchFile(expectedPath);
             emit documentDecodeIssue(
-                docId, tr("Il file contiene byte non validi in UTF-8. Scegli una codifica (es. Windows-1252) prima di modificare."));
-            emit documentReady(docId, targetLine, targetCol);
+                id, tr("«%1» contiene byte non UTF-8: aperto in sola lettura per evitare corruzione.")
+                        .arg(QFileInfo(expectedPath).fileName()));
+            emit documentTitleChanged(id);
+            emit documentLoadCompleted(id);
+            emit documentReady(id, targetLine, targetCol);
             return;
         }
 
-        const QString display = (out.decoded.eol == EolStyle::Mixed) ? out.decoded.text : normalizeEolToLf(out.decoded.text);
         r->editor->setReadOnly(false);
-        r->editor->setText(display);
+        r->editor->setText(toDisplayText(out.decoded));
         r->editor->setModified(false);
         if (targetLine > 0)
             r->editor->goToLine(targetLine, targetCol);
         else
             r->editor->setCursorPosition(0, 0);
         r->loadState = LoadState::Ready;
-        watchFile(canon);
-        emit documentReady(docId, targetLine, targetCol);
+        watchFile(expectedPath);
+        emit documentTitleChanged(id);
+        emit documentLoadCompleted(id);
+        emit documentReady(id, targetLine, targetCol);
     });
 
-    watcher->setFuture(QtConcurrent::run(&m_ioPool, [canon, projectDirForDetect]() -> AsyncReadOut {
+    watcher->setFuture(QtConcurrent::run(&m_ioPool, [expectedPath, projectDirForDetect, hintEnc]() -> AsyncReadOut {
         AsyncReadOut out;
-        out.readOk = DiskVersion::readFromFile(canon, out.disk, &out.readError);
+        out.readOk = DiskVersion::readFromFile(expectedPath, out.disk, &out.readError);
         if (!out.readOk)
             return out;
-        out.decoded = decodeBytes(out.disk.rawBytes);
-        out.detectedLangId = LanguageDetector::detectForFile(canon, out.disk.rawBytes, projectDirForDetect);
+        out.decoded = decodeBytes(out.disk.rawBytes, hintEnc);
+        out.detectedLangId = LanguageDetector::detectForFile(expectedPath, out.disk.rawBytes, projectDirForDetect);
         const LanguageProfile *p = LanguageRegistry::instance().findById(out.detectedLangId);
-        out.indentStyle = LanguageDetector::detectIndentStyle(canon, out.disk.rawBytes, p);
+        out.indentStyle = LanguageDetector::detectIndentStyle(expectedPath, out.disk.rawBytes, p);
         return out;
     }));
-
-    return rec->id;
 }
 
-DocumentId DocumentController::openStandaloneDraft(ProjectId owner, const RecoveredDraft &draft, bool conflictCopy)
+void DocumentController::checkDraftDiskConflict(DocumentRecord *r)
 {
-    auto *rec = new DocumentRecord;
-    rec->id = m_nextId++;
-    rec->ownerProjectId = owner;
-    rec->canonicalPath = conflictCopy ? QString() : canonicalizePath(draft.filePath);
-    rec->draftId = draft.draftId.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : draft.draftId;
-    rec->originInstanceId = draft.instanceId;
-    rec->languageId = draft.languageId.isEmpty() ? QStringLiteral("text") : draft.languageId;
-    rec->hasRecoveredDraft = true;
-    rec->loadState = LoadState::Ready;
-    rec->editor = new LatexEditor;
-    rec->editor->setLanguage(rec->languageId);
-    rec->editor->setReadOnly(false);
-    rec->editor->setText(QString::fromUtf8(draft.content));
-    rec->editor->setModified(true);
-    rec->editor->setCursorPosition(qMax(0, draft.cursorLine), qMax(0, draft.cursorCol));
-
-    m_records.insert(rec->id, rec);
-    m_widgetToId.insert(rec->editor, rec->id);
-    m_order.push_back(rec->id);
-    emit documentCreated(rec->id, rec->editor);
-    return rec->id;
-}
-
-bool DocumentController::applyRecoveredDraft(DocumentId id, const RecoveredDraft &draft)
-{
-    DocumentRecord *r = record(id);
-    if (!r || !r->editor)
-        return false;
-    r->draftId = draft.draftId.isEmpty() ? r->draftId : draft.draftId;
-    r->originInstanceId = draft.instanceId;
-    r->hasRecoveredDraft = true;
-    r->decodeLossy = false;
-    r->loadState = LoadState::Ready;
-    if (!draft.languageId.isEmpty() && draft.languageId != r->languageId) {
-        r->languageId = draft.languageId;
-        r->editor->setLanguage(r->languageId);
+    if (!r || !r->hasRecoveredDraft || r->filePath.isEmpty() || !r->diskVersion.valid())
+        return;
+    // N1 (c1.sh): confronta la versione di base della bozza con la versione attuale sul disco!
+    // Se manca la base (bozza legacy) oppure lo SHA-256 differisce, segnala conflitto esterno!
+    const bool mismatch =
+        !r->hasBaseDiskVersion || !r->baseDiskVersion.valid() || (r->baseDiskVersion.sha256 != r->diskVersion.sha256);
+    if (mismatch) {
+        r->externalConflict = true;
+        r->needsBaseVerification = true;
+        emit documentConflict(r->id, r->diskVersion);
+    } else {
+        // Disco identico alla base: allinea stat e azzera flag di conflitto
+        r->baseDiskVersion = r->diskVersion;
+        r->externalConflict = false;
+        r->needsBaseVerification = false;
     }
-    r->editor->setReadOnly(false);
-    r->editor->setText(QString::fromUtf8(draft.content));
-    r->editor->setModified(true);
-    r->editor->setCursorPosition(qMax(0, draft.cursorLine), qMax(0, draft.cursorCol));
-    return true;
+}
+
+int DocumentController::recoverDrafts(const QString &projectFilter,
+                                      const QString &fileFilter,
+                                      ProjectId currentProjectId,
+                                      const QString &currentProjectDir,
+                                      DocumentId reusableEmptyDocId)
+{
+    const QVector<RecoveredDraft> drafts =
+        SessionManager::loadRecoverableDrafts(m_instanceId, projectFilter, fileFilter);
+    if (drafts.isEmpty())
+        return 0;
+
+    int recoveredCount = 0;
+    bool usedReusable = false;
+
+    for (const RecoveredDraft &d : drafts) {
+        // #9, #10: adotta atomicamente assegnando un NUOVO draftId locale (origin preservato separatamente!)
+        QString newLocalId;
+        const bool adopted = SessionManager::adoptDraft(d, m_instanceId, &newLocalId);
+        const QString effDraftId = adopted ? newLocalId : d.draftId;
+        const QString origInst = d.originInstanceId.isEmpty() ? d.instanceId : d.originInstanceId;
+        const QString origDraft = d.originDraftId.isEmpty() ? d.draftId : d.originDraftId;
+
+        // Evita duplicati se questa stessa coppia (istanza origine, draft origine) è già aperta nella finestra
+        DocumentId dupId = 0;
+        for (DocumentId id : m_order) {
+            const DocumentRecord *cand = m_records.value(id);
+            if (!cand)
+                continue;
+            if (cand->draftId == effDraftId ||
+                (!origInst.isEmpty() && !origDraft.isEmpty() &&
+                 cand->originInstanceId == origInst && cand->originDraftId == origDraft)) {
+                dupId = id;
+                break;
+            }
+        }
+        if (dupId != 0)
+            continue;
+
+        DocumentRecord *rec = nullptr;
+        bool isConflictCopy = false;
+        bool needDiskProbe = false;
+        const QString canonDraftFile = d.filePath.isEmpty() ? QString() : canonicalizePath(d.filePath);
+
+        if (!canonDraftFile.isEmpty()) {
+            const DocumentId existingId = findByCanonicalPath(canonDraftFile);
+            if (existingId != 0) {
+                DocumentRecord *existing = record(existingId);
+                // #10: se il percorso ha già una bozza recuperata diversa, apri una scheda di recupero distinta!
+                if (existing && !existing->hasRecoveredDraft)
+                    rec = existing;
+                else
+                    isConflictCopy = true;
+            }
+        }
+
+        if (!rec) {
+            if (!isConflictCopy && !usedReusable && reusableEmptyDocId != 0) {
+                DocumentRecord *cand = record(reusableEmptyDocId);
+                if (cand && cand->filePath.isEmpty() && cand->editor && cand->editor->length() == 0 &&
+                    !cand->hasRecoveredDraft) {
+                    rec = cand;
+                    usedReusable = true;
+                }
+            }
+            if (!rec) {
+                const ProjectId ownerId =
+                    (!d.projectDir.isEmpty() && QDir(d.projectDir).absolutePath() == QDir(currentProjectDir).absolutePath())
+                        ? currentProjectId
+                        : (d.projectDir.isEmpty() ? currentProjectId : 0);
+                const QString ownerDir = d.projectDir.isEmpty() ? currentProjectDir : d.projectDir;
+                const DocumentId nid = newUntitled(ownerId, ownerDir, d.languageId, false);
+                rec = record(nid);
+            }
+            if (!isConflictCopy && !canonDraftFile.isEmpty())
+                needDiskProbe = true;
+        }
+
+        if (!rec || !rec->editor)
+            continue;
+
+        // I3 (#1): marca hasRecoveredDraft PRIMA di setText così nessun caricamento asincrono dal disco
+        // può sovrascrivere la bozza!
+        rec->draftId = effDraftId;
+        rec->originInstanceId = origInst;
+        rec->originDraftId = origDraft;
+        rec->filePath = isConflictCopy ? QString() : canonDraftFile;
+        rec->conflictRecoveryTitle =
+            isConflictCopy ? tr("%1 (recupero)").arg(QFileInfo(canonDraftFile).fileName()) : QString();
+        if (!d.projectDir.isEmpty())
+            rec->ownerProjectDir = d.projectDir;
+        rec->languageId = d.languageId.isEmpty() ? QStringLiteral("text") : d.languageId;
+        rec->hasRecoveredDraft = true;
+        rec->loadState = LoadState::Ready;
+        rec->decodeLossy = false;
+        rec->loadError.clear();
+
+        // #8, N2: ripristina codifica, BOM ed EOL persistiti con la bozza!
+        if (d.hasFormatMeta) {
+            if (auto enc = encodingFromName(d.encodingName))
+                rec->encoding = *enc;
+            rec->hasBom = d.hasBom;
+            if (auto eol = eolFromName(d.eolName))
+                rec->eol = *eol;
+            rec->hasFormatMeta = true;
+        } else {
+            rec->hasFormatMeta = false;
+        }
+
+        // N1 (c1.sh): ripristina la versione di base su disco da cui è partita la bozza!
+        if (d.hasBaseDiskVersion && !d.baseDiskSha256.isEmpty()) {
+            rec->hasBaseDiskVersion = true;
+            rec->baseDiskVersion = DiskVersion{};
+            rec->baseDiskVersion.sha256 = d.baseDiskSha256;
+            rec->baseDiskVersion.size = d.baseDiskSize;
+            rec->baseDiskVersion.mtimeNs = d.baseDiskMtimeNs;
+            rec->needsBaseVerification = false;
+        } else {
+            // Bozza legacy senza versione di base: se ha un percorso su disco, richiedi verifica al primo salvataggio!
+            rec->hasBaseDiskVersion = false;
+            rec->baseDiskVersion = DiskVersion{};
+            rec->needsBaseVerification = !rec->filePath.isEmpty();
+        }
+
+        rec->editor->setReadOnly(false);
+        rec->editor->setLanguage(rec->languageId);
+        {
+            const bool prevSup = m_suppressEditSignals;
+            m_suppressEditSignals = true;
+            rec->editor->setText(QString::fromUtf8(d.content));
+            rec->editor->setModified(true);
+            rec->editor->setCursorPosition(qMax(0, d.cursorLine), qMax(0, d.cursorCol));
+            m_suppressEditSignals = prevSup;
+        }
+
+        if (!rec->filePath.isEmpty()) {
+            watchFile(rec->filePath);
+            if (rec->diskVersion.valid()) {
+                // Il disco era già stato letto: controlla subito conflitto con la base (N1)!
+                checkDraftDiskConflict(rec);
+            } else if (needDiskProbe && QFileInfo::exists(rec->filePath)) {
+                // Avvio senza argomenti o file non ancora letto: sonda disco in background per N1/#8!
+                ++rec->loadGen;
+                startAsyncRead(rec->id, rec->ownerProjectDir, d.cursorLine + 1, d.cursorCol);
+            }
+        }
+
+        if (!adopted) {
+            rec->draftPersistFailed = true;
+            rec->lastDraftError = tr("Impossibile adottare la bozza nella directory di stato: originale conservato.");
+            emit draftPersistenceFailed(rec->id, rec->lastDraftError);
+            if (!m_draftRetryTimer.isActive())
+                m_draftRetryTimer.start();
+        }
+
+        emit documentTitleChanged(rec->id);
+        ++recoveredCount;
+    }
+
+    return recoveredCount;
 }
 
 DocumentRecord *DocumentController::record(DocumentId id)
@@ -594,7 +930,7 @@ const DocumentRecord *DocumentController::record(DocumentId id) const
 
 DocumentId DocumentController::idForWidget(const QWidget *w) const
 {
-    return m_widgetToId.value(w, 0);
+    return w ? m_widgetToId.value(w, 0) : 0;
 }
 
 DocumentId DocumentController::findByCanonicalPath(const QString &path) const
@@ -604,7 +940,7 @@ DocumentId DocumentController::findByCanonicalPath(const QString &path) const
         return 0;
     for (DocumentId id : m_order) {
         const DocumentRecord *r = m_records.value(id);
-        if (r && !r->canonicalPath.isEmpty() && r->canonicalPath == canon)
+        if (r && !r->filePath.isEmpty() && r->filePath == canon)
             return id;
     }
     return 0;
@@ -636,6 +972,29 @@ QVector<DocumentId> DocumentController::documentsForProject(ProjectId projectId)
     return out;
 }
 
+void DocumentController::promotePreview(DocumentId id)
+{
+    DocumentRecord *r = record(id);
+    if (r && r->isPreview) {
+        r->isPreview = false;
+        emit documentTitleChanged(id);
+    }
+}
+
+void DocumentController::setLanguage(DocumentId id, const QString &langId, bool userChosen)
+{
+    DocumentRecord *r = record(id);
+    if (!r || !r->editor)
+        return;
+    r->languageId = langId.isEmpty() ? QStringLiteral("text") : langId;
+    if (userChosen) {
+        r->userChoseLanguage = true;
+        r->proposedLanguageId.clear();
+    }
+    r->editor->setLanguage(r->languageId);
+    LanguageRegistry::instance().recordUsed(r->languageId);
+}
+
 DocumentController::SaveResult DocumentController::save(DocumentId id,
                                                         const QString &explicitTargetPath,
                                                         std::optional<DiskVersion> confirmedDiskOverwrite,
@@ -650,87 +1009,132 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
 
     // I2 (#3): vieta salvataggio prima del completamento lettura o su lettura fallita
     if (r->loadState != LoadState::Ready) {
-        res.error = tr("Il file non è stato caricato correttamente: salvataggio bloccato per sicurezza.");
+        res.error = tr("Il file non è pronto per il salvataggio (caricamento non completato o non riuscito).");
         return res;
     }
 
     // I4 (#8): vieta salvataggio se la decodifica aveva byte invalidi
     if (r->decodeLossy) {
         res.needsEncodingChoice = true;
-        res.error = tr("Codifica con perdita di caratteri: scegli prima una codifica compatibile (es. Windows-1252).");
+        res.error = tr("Il file contiene byte non UTF-8: scegli una codifica compatibile (es. Windows-1252) prima di salvare.");
         return res;
     }
 
-    QString targetPath = explicitTargetPath.isEmpty() ? r->canonicalPath : explicitTargetPath;
+    QString targetPath = explicitTargetPath.isEmpty()
+                             ? r->filePath
+                             : appendDefaultExtensionIfMissing(explicitTargetPath, r->languageId);
     if (targetPath.isEmpty()) {
         res.error = tr("Percorso di destinazione mancante.");
         return res;
     }
-    const bool isNewOrDifferentTarget =
-        r->canonicalPath.isEmpty() || canonicalizePath(targetPath) != r->canonicalPath;
+    const QString finalAbs = QFileInfo(targetPath).absoluteFilePath();
+    res.finalTargetPath = finalAbs;
 
-    // I5 (#2): se il percorso finale (con estensione) è nuovo/diverso ed esiste già, conferma esplicita!
-    if (isNewOrDifferentTarget && QFileInfo::exists(targetPath) && !allowOverwriteNewPath) {
+    const bool isNewOrDifferentTarget =
+        r->filePath.isEmpty() || canonicalizePath(finalAbs) != r->filePath;
+
+    // I6 (#2): Salva con nome / nuovo percorso su file esistente richiede conferma esplicita sul percorso finale
+    if (isNewOrDifferentTarget && QFileInfo::exists(finalAbs) && !allowOverwriteNewPath) {
         res.needsOverwriteConfirm = true;
-        res.finalTargetPath = targetPath;
         return res;
     }
 
-    // I5 (#11): verifica atomica DiskVersion esatta prima di sovrascrivere un file esistente!
-    if (!isNewOrDifferentTarget && QFileInfo::exists(targetPath)) {
+    // I5 (#11) + N1 (c1.sh): verifica DiskVersion esatta rispetto alla BASE prima di sovrascrivere!
+    if (!isNewOrDifferentTarget && QFileInfo::exists(finalAbs)) {
         DiskVersion curDisk;
         QString readErr;
-        if (DiskVersion::readFromFile(targetPath, curDisk, &readErr)) {
-            const bool changedSinceLoad = r->diskVersion.valid() && !curDisk.sameContentAndStat(r->diskVersion);
+        if (!DiskVersion::readFromFile(finalAbs, curDisk, &readErr)) {
+            // #11: MAI saltare il controllo e raggiungere QSaveFile se il file esiste ma non è leggibile!
+            res.needsSaveAs = true;
+            res.error = tr("Impossibile leggere «%1» per verificare eventuali modifiche esterne: %2\n"
+                           "Usa «Salva con nome…» per salvare in un altro percorso.")
+                            .arg(QFileInfo(finalAbs).fileName(), readErr);
+            return res;
+        }
+
+        // #8: se bozza legacy senza formato noto, eredita codifica/BOM/EOL reali dal file su disco prima di salvare
+        if (!r->hasFormatMeta) {
+            const DecodedText diskDec = decodeBytes(curDisk.rawBytes);
+            if (!diskDec.lossy) {
+                r->encoding = diskDec.encoding;
+                r->hasBom = diskDec.hasBom;
+            }
+            r->eol = diskDec.eol;
+            r->hasFormatMeta = true;
+        }
+
+        bool changedFromBase = false;
+        if (r->hasBaseDiskVersion && r->baseDiskVersion.valid()) {
+            // Confronta sempre con la versione di BASE (cattura sia modifiche esterne durante la sessione
+            // sia modifiche esterne avvenute mentre Lesto era chiuso/crashato -> N1 / c1.sh!)
+            changedFromBase = (curDisk.sha256 != r->baseDiskVersion.sha256);
+        } else if (r->hasRecoveredDraft || r->needsBaseVerification || r->externalConflict) {
+            // Bozza legacy senza versione di base su file esistente -> verifica obbligatoria!
+            changedFromBase = true;
+        }
+
+        if (changedFromBase || r->externalConflict || r->needsBaseVerification) {
             const bool matchesConfirmed =
                 confirmedDiskOverwrite.has_value() && curDisk.sameContentAndStat(*confirmedDiskOverwrite);
-            if ((changedSinceLoad || r->externalConflict) && !matchesConfirmed) {
+            if (!matchesConfirmed) {
+                r->diskVersion = curDisk;
                 r->externalConflict = true;
                 res.needsConflictPrompt = true;
                 res.latestDisk = curDisk;
-                res.finalTargetPath = targetPath;
                 return res;
             }
         }
     }
 
+    // I4 (#8): ricodifica preservando codifica, BOM ed EOL originali
     bool encLossy = false;
     const QByteArray encoded = encodeText(r->editor->text(), r->encoding, r->hasBom, r->eol, &encLossy);
     if (encLossy) {
         res.needsEncodingChoice = true;
-        res.error = tr("Alcuni caratteri non possono essere salvati in %1.").arg(encodingLabel(r->encoding, r->hasBom));
+        res.error = tr("Il testo contiene caratteri non rappresentabili in %1.")
+                        .arg(encodingLabel(r->encoding, r->hasBom));
         return res;
     }
 
-    const QString oldCanon = r->canonicalPath;
-    unwatchFile(oldCanon);
+    const QString oldCanon = r->filePath;
+    if (!oldCanon.isEmpty())
+        unwatchFile(oldCanon);
+    unwatchFile(finalAbs);
 
-    QSaveFile out(targetPath);
+    QSaveFile out(finalAbs);
     if (!out.open(QIODevice::WriteOnly) || out.write(encoded) != encoded.size() || !out.commit()) {
-        res.error = tr("Impossibile salvare %1: %2").arg(targetPath, out.errorString());
+        res.error = tr("Impossibile salvare %1: %2").arg(finalAbs, out.errorString());
         if (!oldCanon.isEmpty())
             watchFile(oldCanon);
         return res;
     }
 
-    const QString newCanon = canonicalizePath(targetPath);
-    r->canonicalPath = newCanon;
+    const QString newCanon = canonicalizePath(finalAbs);
+    r->filePath = newCanon;
+    r->conflictRecoveryTitle.clear();
     r->isPreview = false;
     r->externalConflict = false;
+    r->needsBaseVerification = false;
     r->hasRecoveredDraft = false;
-    r->draftBaseDiskSha256.clear();
-    r->firstDirtyMs = 0;
+    r->draftPersistFailed = false;
+    r->lastDraftError.clear();
 
     DiskVersion writtenDisk;
-    if (DiskVersion::readFromFile(newCanon, writtenDisk))
+    if (DiskVersion::readFromFile(newCanon, writtenDisk)) {
         r->diskVersion = writtenDisk;
+        r->baseDiskVersion = writtenDisk;
+        r->hasBaseDiskVersion = true;
+    }
 
     r->editor->setModified(false);
-    SessionManager::removeDraft(r->draftId, m_instanceId);
+    // Nota: ordine argomenti corretto (instanceId, draftId)!
+    SessionManager::removeDraft(m_instanceId, r->draftId);
     watchFile(newCanon);
 
     res.ok = true;
     res.finalTargetPath = newCanon;
+    res.latestDisk = r->diskVersion;
+    emit documentTitleChanged(id);
     emit documentSaved(id, newCanon);
     return res;
 }
@@ -738,98 +1142,274 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
 bool DocumentController::reloadFromDisk(DocumentId id)
 {
     DocumentRecord *r = record(id);
-    if (!r || !r->editor || r->canonicalPath.isEmpty())
+    if (!r || !r->editor || r->filePath.isEmpty())
         return false;
     DiskVersion disk;
     QString err;
-    if (!DiskVersion::readFromFile(r->canonicalPath, disk, &err)) {
+    if (!DiskVersion::readFromFile(r->filePath, disk, &err)) {
         emit documentLoadFailed(id, err);
         return false;
     }
-    const DecodedText dec = decodeBytes(disk.rawBytes, r->decodeLossy ? std::nullopt : std::optional<TextEncoding>(r->encoding));
+    const auto forcedEnc = (r->encoding == TextEncoding::Windows1252 || r->encoding == TextEncoding::Latin1)
+                               ? std::optional<TextEncoding>(r->encoding)
+                               : std::nullopt;
+    const DecodedText dec = decodeBytes(disk.rawBytes, forcedEnc);
+    int line = 0, col = 0;
+    r->editor->getCursorPosition(&line, &col);
     r->diskVersion = disk;
+    r->baseDiskVersion = disk;
+    r->hasBaseDiskVersion = true;
+    r->needsBaseVerification = false;
     r->encoding = dec.encoding;
     r->hasBom = dec.hasBom;
     r->eol = dec.eol;
+    r->hasFormatMeta = true;
+    r->decodeLossy = dec.lossy;
+    r->externalConflict = false;
+    r->hasRecoveredDraft = false;
+    r->draftPersistFailed = false;
+    r->lastDraftError.clear();
+    r->loadState = LoadState::Ready;
+    r->editor->setReadOnly(dec.lossy);
+    {
+        const bool prevSup = m_suppressEditSignals;
+        m_suppressEditSignals = true;
+        r->editor->setText(toDisplayText(dec));
+        r->editor->setModified(false);
+        r->editor->setCursorPosition(qMin(line, qMax(0, r->editor->lines() - 1)), col);
+        m_suppressEditSignals = prevSup;
+    }
+    SessionManager::removeDraft(m_instanceId, r->draftId);
+    emit documentTitleChanged(id);
+    return true;
+}
+
+bool DocumentController::reopenWithEncoding(DocumentId id, TextEncoding enc, bool discardUnsavedConfirmed)
+{
+    DocumentRecord *r = record(id);
+    if (!r || !r->editor || r->filePath.isEmpty())
+        return false;
+    // N2 (c2.sh): NON scarta MAI modifiche non salvate o bozze recuperate senza conferma esplicita!
+    if ((r->editor->isModified() || r->hasRecoveredDraft) && !discardUnsavedConfirmed)
+        return false;
+
+    DiskVersion disk;
+    QString err;
+    if (!DiskVersion::readFromFile(r->filePath, disk, &err)) {
+        emit documentLoadFailed(id, err);
+        return false;
+    }
+    const DecodedText dec = decodeBytes(disk.rawBytes, enc);
+    r->diskVersion = disk;
+    r->baseDiskVersion = disk;
+    r->hasBaseDiskVersion = true;
+    r->needsBaseVerification = false;
+    r->encoding = dec.encoding;
+    r->hasBom = dec.hasBom;
+    r->eol = dec.eol;
+    r->hasFormatMeta = true;
     r->decodeLossy = dec.lossy;
     r->externalConflict = false;
     r->hasRecoveredDraft = false;
     r->loadState = LoadState::Ready;
-    const QString display = (dec.eol == EolStyle::Mixed) ? dec.text : normalizeEolToLf(dec.text);
     r->editor->setReadOnly(dec.lossy);
-    r->editor->setText(display);
-    r->editor->setModified(false);
-    return true;
-}
-
-bool DocumentController::reopenWithEncoding(DocumentId id, TextEncoding enc)
-{
-    DocumentRecord *r = record(id);
-    if (!r || !r->editor || r->canonicalPath.isEmpty())
-        return false;
-    DiskVersion disk = r->diskVersion;
-    if (!disk.valid()) {
-        if (!DiskVersion::readFromFile(r->canonicalPath, disk))
-            return false;
+    {
+        const bool prevSup = m_suppressEditSignals;
+        m_suppressEditSignals = true;
+        r->editor->setText(toDisplayText(dec));
+        r->editor->setModified(false);
+        m_suppressEditSignals = prevSup;
     }
-    const DecodedText dec = decodeBytes(disk.rawBytes, enc);
-    r->diskVersion = disk;
-    r->encoding = dec.encoding;
-    r->hasBom = dec.hasBom;
-    r->eol = dec.eol;
-    r->decodeLossy = dec.lossy;
-    r->loadState = LoadState::Ready;
-    const QString display = (dec.eol == EolStyle::Mixed) ? dec.text : normalizeEolToLf(dec.text);
-    r->editor->setReadOnly(dec.lossy);
-    r->editor->setText(display);
-    r->editor->setModified(false);
+    SessionManager::removeDraft(m_instanceId, r->draftId);
+    emit documentTitleChanged(id);
     return !dec.lossy;
 }
 
-void DocumentController::onPathRenamed(const QString &oldPath, const QString &newPath)
+bool DocumentController::setBufferEncoding(DocumentId id, TextEncoding enc, bool hasBom)
 {
-    const QString oldClean = QFileInfo(oldPath).absoluteFilePath();
-    const QString newClean = QFileInfo(newPath).absoluteFilePath();
+    DocumentRecord *r = record(id);
+    if (!r || !r->editor)
+        return false;
+    r->encoding = enc;
+    r->hasBom = hasBom;
+    r->hasFormatMeta = true;
+    r->decodeLossy = false;
+    if (r->loadState == LoadState::Ready)
+        r->editor->setReadOnly(false);
+    if (r->editor->isModified() || r->hasRecoveredDraft)
+        persistDraftFor(id);
+    emit documentTitleChanged(id);
+    return true;
+}
+
+QString DocumentController::decodeDiskBytesForDiff(DocumentId id, const QByteArray &raw) const
+{
+    const DocumentRecord *r = record(id);
+    if (!r)
+        return QString::fromUtf8(raw);
+    const auto forcedEnc = (r->encoding == TextEncoding::Windows1252 || r->encoding == TextEncoding::Latin1)
+                               ? std::optional<TextEncoding>(r->encoding)
+                               : std::nullopt;
+    return decodeBytes(raw, forcedEnc).text;
+}
+
+bool DocumentController::onPathRenamed(const QString &oldPath, const QString &newPath)
+{
+    const QString oldAbs = QFileInfo(oldPath).absoluteFilePath();
+    const QString newAbs = QFileInfo(newPath).absoluteFilePath();
+    const QString newCanonRoot = canonicalizePath(newAbs);
+    bool anyRenamed = false;
+
     for (DocumentId id : m_order) {
         DocumentRecord *r = m_records.value(id);
-        if (!r || r->canonicalPath.isEmpty())
+        if (!r || r->filePath.isEmpty())
             continue;
         QString updated;
-        if (r->canonicalPath == oldClean) {
-            updated = canonicalizePath(newClean);
-        } else if (r->canonicalPath.startsWith(oldClean + '/')) {
-            updated = canonicalizePath(newClean + r->canonicalPath.mid(oldClean.size()));
+        if (r->filePath == oldAbs || QFileInfo(r->filePath).absoluteFilePath() == oldAbs) {
+            updated = newCanonRoot;
+        } else if (r->filePath.startsWith(oldAbs + QLatin1Char('/'))) {
+            updated = newCanonRoot + r->filePath.mid(oldAbs.size());
         }
-        if (!updated.isEmpty() && updated != r->canonicalPath) {
-            const QString prev = r->canonicalPath;
-            unwatchFile(prev);
-            r->canonicalPath = updated;
+        if (updated.isEmpty())
+            continue;
+
+        const QString prevPath = r->filePath;
+        unwatchFile(prevPath);
+        r->filePath = updated;
+
+        // N9: se la scheda era ancora in caricamento, incrementa generazione e riavvia lettura sul nuovo percorso!
+        if (r->loadState == LoadState::Loading) {
+            ++r->loadGen;
+            startAsyncRead(id, r->ownerProjectDir, 0, 0);
+        } else {
             watchFile(updated);
-            emit documentRenamed(id, prev, updated);
         }
+
+        // #13: aggiorna immediatamente metadati bozza; se saveDraft fallisce, registra mappa fallback + errore/retry!
+        if (r->editor && (r->editor->isModified() || r->hasRecoveredDraft)) {
+            if (!persistDraftFor(id))
+                SessionManager::recordRenameFallback(prevPath, updated);
+        }
+
+        emit documentTitleChanged(id);
+        emit documentRenamed(id, prevPath, updated);
+        anyRenamed = true;
     }
+    return anyRenamed;
 }
 
 void DocumentController::onPathDeleted(const QString &absPath)
 {
-    unwatchFile(absPath);
+    const QString norm = QFileInfo(absPath).absoluteFilePath();
+    for (DocumentId id : m_order) {
+        DocumentRecord *r = m_records.value(id);
+        if (!r || r->filePath.isEmpty())
+            continue;
+        if (r->filePath == norm || r->filePath.startsWith(norm + QLatin1Char('/')))
+            unwatchFile(r->filePath);
+    }
 }
 
 void DocumentController::closeDocument(DocumentId id, bool discardDraft)
 {
-    DocumentRecord *r = m_records.take(id);
+    DocumentRecord *r = m_records.value(id, nullptr);
     if (!r)
         return;
-    m_order.removeAll(id);
-    if (r->editor)
-        m_widgetToId.remove(r->editor);
-    const QString oldPath = r->canonicalPath;
-    const ProjectId owner = r->ownerProjectId;
-    unwatchFile(oldPath);
+    const QString oldPath = r->filePath;
+    const QString langId = r->languageId;
+    const ProjectId ownerId = r->ownerProjectId;
+    emit documentClosing(id, oldPath, langId, ownerId);
+
+    if (!oldPath.isEmpty())
+        unwatchFile(oldPath);
     if (discardDraft && !r->draftId.isEmpty())
-        SessionManager::removeDraft(r->draftId, m_instanceId);
+        SessionManager::removeDraft(m_instanceId, r->draftId);
+
+    m_records.remove(id);
+    m_order.removeAll(id);
+    if (r->editor) {
+        m_widgetToId.remove(r->editor);
+        delete r->editor;
+    }
     delete r;
-    emit documentClosed(id, oldPath, owner);
+}
+
+void DocumentController::scheduleDraftAutosave()
+{
+    m_draftTimer.start();
+    // #12: avvia max-wait 5 s una sola volta finché non viene eseguito flushDrafts()
+    if (!m_draftMaxWaitTimer.isActive())
+        m_draftMaxWaitTimer.start();
+}
+
+bool DocumentController::persistDraftFor(DocumentId id)
+{
+    DocumentRecord *r = record(id);
+    if (!r || !r->editor)
+        return true;
+    if (!r->editor->isModified() && !r->hasRecoveredDraft && !(r->filePath.isEmpty() && r->editor->length() > 0))
+        return true;
+
+    int line = 0, col = 0;
+    r->editor->getCursorPosition(&line, &col);
+    RecoveredDraft d;
+    d.instanceId = m_instanceId;
+    d.draftId = r->draftId;
+    d.originInstanceId = r->originInstanceId;
+    d.originDraftId = r->originDraftId;
+    d.projectDir = r->ownerProjectDir;
+    d.filePath = r->filePath;
+    d.languageId = r->languageId;
+    d.content = r->editor->utf8Text();
+    d.cursorLine = line;
+    d.cursorCol = col;
+
+    // #8, N2: persiste codifica, BOM ed EOL
+    d.hasFormatMeta = r->hasFormatMeta;
+    d.encodingName = encodingToName(r->encoding);
+    d.hasBom = r->hasBom;
+    d.eolName = eolToName(r->eol);
+
+    // N1 (c1.sh): persiste la versione di base su disco (MAI la versione corrente esterna non verificata!)
+    if (r->hasBaseDiskVersion && r->baseDiskVersion.valid()) {
+        d.hasBaseDiskVersion = true;
+        d.baseDiskSha256 = r->baseDiskVersion.sha256;
+        d.baseDiskSize = r->baseDiskVersion.size;
+        d.baseDiskMtimeNs = r->baseDiskVersion.mtimeNs;
+    }
+
+    const bool ok = SessionManager::saveDraft(d);
+    if (!ok) {
+        r->draftPersistFailed = true;
+        r->lastDraftError = tr("Impossibile salvare la bozza di recupero su disco: verifica spazio o permessi.");
+        emit draftPersistenceFailed(id, r->lastDraftError);
+        if (!m_draftRetryTimer.isActive())
+            m_draftRetryTimer.start();
+        return false;
+    }
+
+    if (r->draftPersistFailed) {
+        r->draftPersistFailed = false;
+        r->lastDraftError.clear();
+        emit draftPersistenceRecovered(id);
+    }
+    return true;
+}
+
+bool DocumentController::flushDrafts()
+{
+    m_draftTimer.stop();
+    m_draftMaxWaitTimer.stop();
+    bool allOk = true;
+    for (DocumentId id : m_order) {
+        if (!persistDraftFor(id))
+            allOk = false;
+    }
+    if (allOk)
+        m_draftRetryTimer.stop();
+    else if (!m_draftRetryTimer.isActive())
+        m_draftRetryTimer.start();
+    return allOk;
 }
 
 void DocumentController::watchFile(const QString &absPath)
@@ -852,31 +1432,60 @@ void DocumentController::onDiskFileChanged(const QString &path)
         return;
     if (!QFileInfo::exists(path))
         return;
+    // Ri-aggiunge il watch dopo eventuali rename atomici esterni
     watchFile(path);
 
-    DiskVersion disk;
-    if (!DiskVersion::readFromFile(path, disk))
+    DiskVersion curDisk;
+    if (!DiskVersion::readFromFile(path, curDisk))
         return;
-    if (r->diskVersion.valid() && disk.sha256 == r->diskVersion.sha256)
+    if (r->diskVersion.valid() && curDisk.sameContentAndStat(r->diskVersion))
         return;
 
     if (!r->editor->isModified() && !r->hasRecoveredDraft) {
+        // Nessuna modifica locale: ricarica pulitamente preservando codifica, EOL e cursore
         int line = 0, col = 0;
         r->editor->getCursorPosition(&line, &col);
-        const DecodedText dec = decodeBytes(disk.rawBytes);
-        r->diskVersion = disk;
+        const auto forcedEnc = (r->encoding == TextEncoding::Windows1252 || r->encoding == TextEncoding::Latin1)
+                                   ? std::optional<TextEncoding>(r->encoding)
+                                   : std::nullopt;
+        const DecodedText dec = decodeBytes(curDisk.rawBytes, forcedEnc);
+        r->diskVersion = curDisk;
+        r->baseDiskVersion = curDisk;
+        r->hasBaseDiskVersion = true;
         r->encoding = dec.encoding;
         r->hasBom = dec.hasBom;
         r->eol = dec.eol;
+        r->hasFormatMeta = true;
         r->decodeLossy = dec.lossy;
-        const QString display = (dec.eol == EolStyle::Mixed) ? dec.text : normalizeEolToLf(dec.text);
         r->editor->setReadOnly(dec.lossy);
-        r->editor->setText(display);
-        r->editor->setModified(false);
-        r->editor->setCursorPosition(qMin(line, qMax(0, r->editor->lines() - 1)), col);
+        {
+            const bool prevSup = m_suppressEditSignals;
+            m_suppressEditSignals = true;
+            r->editor->setText(toDisplayText(dec));
+            r->editor->setModified(false);
+            r->editor->setCursorPosition(qMin(line, qMax(0, r->editor->lines() - 1)), col);
+            m_suppressEditSignals = prevSup;
+        }
+        if (dec.lossy)
+            emit documentDecodeIssue(id, tr("«%1» contiene ora byte non UTF-8.").arg(QFileInfo(path).fileName()));
+        emit documentTitleChanged(id);
         return;
     }
 
+    r->diskVersion = curDisk;
     r->externalConflict = true;
-    emit documentConflict(id, disk);
+    emit documentConflict(id, curDisk);
+}
+
+void DocumentController::closeCleanDocumentsOfOtherProjects(ProjectId keepProjectId)
+{
+    const QVector<DocumentId> ids = m_order;
+    for (DocumentId id : ids) {
+        DocumentRecord *r = record(id);
+        if (!r || r->ownerProjectId == keepProjectId)
+            continue;
+        const bool dirty = r->editor && (r->editor->isModified() || r->hasRecoveredDraft);
+        if (!dirty)
+            closeDocument(id, true);
+    }
 }

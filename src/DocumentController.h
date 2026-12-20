@@ -51,28 +51,47 @@ struct DecodedText {
     bool lossy = false;
 };
 
+// Unico record di stato per ogni documento aperto (nessuno stato duplicato in MainWindow).
 struct DocumentRecord {
     DocumentId id = 0;
     ProjectId ownerProjectId = 0;
-    QString canonicalPath;    // vuoto se foglio senza nome
-    QString draftId;
-    QString originInstanceId;
+    QString ownerProjectDir;  // radice canonica del progetto proprietario (vuota se scratch/esterno)
+    bool isBuiltinSample = false;
+
+    QString filePath;         // percorso canonico assoluto (vuoto se foglio senza nome o copia di recupero)
+    QString draftId;          // ID bozza locale nell'istanza corrente
+    QString originInstanceId; // istanza di origine (se bozza adottata, #10)
+    QString originDraftId;    // draftId di origine (se bozza adottata, #10)
+    QString conflictRecoveryTitle; // es. "prova.py (recupero)" se copia distinta (#10)
+
     QString languageId;
     QPointer<LatexEditor> editor;
+
     LoadState loadState = LoadState::Unloaded;
     quint64 loadGen = 0;
-    quint64 editRev = 0;
+    QString loadError;
+
+    // Formato del testo (#8, N2)
     TextEncoding encoding = TextEncoding::Utf8;
     bool hasBom = false;
     EolStyle eol = EolStyle::LF;
+    bool hasFormatMeta = true;
     bool decodeLossy = false;
+
+    // Versione corrente su disco e versione di base da cui deriva il buffer (N1 / c1.sh, #11)
     DiskVersion diskVersion;
+    bool hasBaseDiskVersion = false;
+    DiskVersion baseDiskVersion;
+    bool needsBaseVerification = false;
     bool externalConflict = false;
+
     bool isPreview = false;
     bool hasRecoveredDraft = false;
-    QByteArray draftBaseDiskSha256;
-    quint64 draftGen = 0;
-    qint64 firstDirtyMs = 0;
+
+    // Stato persistenza autosalvataggio bozza (N7)
+    bool draftPersistFailed = false;
+    QString lastDraftError;
+
     bool userChoseLanguage = false;
     bool proposalDismissed = false;
     QString proposedLanguageId;
@@ -82,18 +101,24 @@ struct DocumentRecord {
     bool savedPdfFitWidth = true;
 };
 
-// Proprietario unico dello stato dei documenti (docs/ARCHITETTURA.md §2–§3):
-// - identità stabile DocumentId e lookup da QWidget* (mai indice visivo in lista parallela);
-// - lettura asincrona con stati espliciti Loading/Ready/LoadFailed e precedenza alle bozze;
-// - codec rigoroso UTF-8/UTF-16/Windows-1252/Latin-1, BOM e EOL preservati al salvataggio;
-// - salvataggio sicuro con conferma su percorso finale e verifica DiskVersion esatta (SHA-256 + stat).
+// Proprietario UNICO dello stato dei documenti (docs/ARCHITETTURA.md §2–§3, Incarico A):
+// - apertura asincrona con stati espliciti Loading/Ready/LoadFailed e riavvio su rename durante Loading (N9);
+// - codec rigoroso UTF-8/UTF-16/Windows-1252/Latin-1, BOM e EOL persistiti anche nelle bozze (#8, N2);
+// - versione di base persistita nelle bozze e confrontata al primo salvataggio (N1 / c1.sh);
+// - nessuna riapertura di codifica scarta modifiche/bozze senza conferma esplicita (N2 / c2.sh);
+// - salvataggio sicuro con conferma su estensione aggiunta (#2), errore se rilettura fallisce (#11)
+//   e verifica DiskVersion esatta (SHA-256 + stat);
+// - autosalvataggio bozze con debounce 800 ms, max-wait 5 s (#12), stato fallimento + retry 5 s (N7)
+//   e adozione atomica con nuovo draftId locale (#9, #10).
 class DocumentController : public QObject {
     Q_OBJECT
 public:
     explicit DocumentController(QString instanceId, QObject *parent = nullptr);
     ~DocumentController() override;
 
-    // Helper statici testabili per codec e fine riga.
+    QString instanceId() const { return m_instanceId; }
+
+    // Helper statici testabili per codec, nomi formato e fine riga.
     static DecodedText decodeBytes(const QByteArray &raw,
                                    std::optional<TextEncoding> forcedEncoding = std::nullopt);
     static QByteArray encodeText(const QString &text,
@@ -103,21 +128,35 @@ public:
                                  bool *lossyOut = nullptr);
     static QString encodingLabel(TextEncoding enc, bool hasBom);
     static QString eolLabel(EolStyle eol);
+    static QString encodingToName(TextEncoding enc);
+    static std::optional<TextEncoding> encodingFromName(const QString &name);
+    static QString eolToName(EolStyle eol);
+    static std::optional<EolStyle> eolFromName(const QString &name);
     static QString appendDefaultExtensionIfMissing(const QString &path, const QString &languageId);
 
     // Creazione / apertura / recupero.
-    DocumentId newUntitled(ProjectId owner, const QString &langId, bool insertTemplate);
-    DocumentId openFile(ProjectId owner,
+    DocumentId newUntitled(ProjectId ownerProjectId,
+                           const QString &ownerProjectDir,
+                           const QString &langId,
+                           bool insertTemplate = false);
+
+    // Se reuseDocId != 0 (es. foglio vuoto iniziale o scheda anteprima), riutilizza quel record/editor.
+    DocumentId openFile(ProjectId ownerProjectId,
+                        const QString &ownerProjectDir,
                         const QString &path,
                         const QString &projectDirForDetect,
-                        bool preview,
-                        const QVector<RecoveredDraft> &matchingDrafts = {},
+                        bool preview = false,
                         int targetLine = 0,
-                        int targetCol = 0);
-    DocumentId openStandaloneDraft(ProjectId owner, const RecoveredDraft &draft, bool conflictCopy = false);
+                        int targetCol = 0,
+                        DocumentId reuseDocId = 0);
 
-    // Applica una bozza recuperata a un documento già creato (anche se ancora in stato Loading).
-    bool applyRecoveredDraft(DocumentId id, const RecoveredDraft &draft);
+    // Recupera bozze da istanze terminate/legacy: adotta con nuovo draftId locale (#10),
+    // ripristina codifica/BOM/EOL (#8, N2) e versione di base su disco (N1).
+    int recoverDrafts(const QString &projectFilter,
+                      const QString &fileFilter,
+                      ProjectId currentProjectId,
+                      const QString &currentProjectDir,
+                      DocumentId reusableEmptyDocId = 0);
 
     DocumentRecord *record(DocumentId id);
     const DocumentRecord *record(DocumentId id) const;
@@ -126,47 +165,76 @@ public:
     DocumentId findPreviewDocument() const;
     QVector<DocumentId> allDocumentIds() const;
     QVector<DocumentId> documentsForProject(ProjectId projectId) const;
+    QString canonicalizePath(const QString &path) const;
+
+    void promotePreview(DocumentId id);
+    void setLanguage(DocumentId id, const QString &langId, bool userChosen = true);
+    void setDraftAutosaveIntervalsForTest(int debounceMs, int maxWaitMs, int retryMs);
 
     struct SaveResult {
         bool ok = false;
         bool needsOverwriteConfirm = false;
         bool needsConflictPrompt = false;
         bool needsEncodingChoice = false;
+        bool needsSaveAs = false; // #11: file esistente non verificabile in lettura -> offrire Salva con nome
         QString finalTargetPath;
         DiskVersion latestDisk;
         QString error;
     };
 
-    // Salva il documento verificando stato Ready, codifica non lossy, percorso finale e DiskVersion esatta.
+    // Unico punto di salvataggio su disco: controlla Ready, !decodeLossy, percorso finale,
+    // rilettura verificabile (#11), baseDiskVersion (N1) e DiskVersion confermata (#11).
     SaveResult save(DocumentId id,
                     const QString &explicitTargetPath = {},
                     std::optional<DiskVersion> confirmedDiskOverwrite = std::nullopt,
                     bool allowOverwriteNewPath = false);
 
     bool reloadFromDisk(DocumentId id);
-    bool reopenWithEncoding(DocumentId id, TextEncoding enc);
-    void onPathRenamed(const QString &oldPath, const QString &newPath);
+    // N2 (c2.sh): NON scarta mai modifiche/bozze se discardUnsavedConfirmed == false!
+    bool reopenWithEncoding(DocumentId id, TextEncoding enc, bool discardUnsavedConfirmed = false);
+    // Cambia la codifica del buffer in memoria senza ricaricare/scartare il testo.
+    bool setBufferEncoding(DocumentId id, TextEncoding enc, bool hasBom = false);
+
+    // Rinomina / eliminazione dal filesystem: aggiorna watcher, metadati bozza (#13) e riavvia Loading (N9).
+    bool onPathRenamed(const QString &oldPath, const QString &newPath);
     void onPathDeleted(const QString &absPath);
-    void closeDocument(DocumentId id, bool discardDraft);
+
+    // Chiusura documento (rimuove bozza locale se discardDraft, distrugge editor e record).
+    void closeDocument(DocumentId id, bool discardDraft = true);
+    void closeCleanDocumentsOfOtherProjects(ProjectId keepProjectId);
+
+    // Autosalvataggio bozze (debounce 800 ms + max-wait 5 s + retry 5 s su errore N7).
+    void scheduleDraftAutosave();
+    bool flushDrafts();
+    bool persistDraftFor(DocumentId id);
+
+    // Decodifica la versione su disco per il dialogo di confronto rispettando la codifica del documento.
+    QString decodeDiskBytesForDiff(DocumentId id, const QByteArray &raw) const;
 
     void watchFile(const QString &absPath);
     void unwatchFile(const QString &absPath);
 
 signals:
     void documentCreated(DocumentId id, LatexEditor *editor);
+    void documentReused(DocumentId id);
+    void documentClosing(DocumentId id, const QString &oldPath, const QString &langId, ProjectId ownerProjectId);
+    void documentLoadCompleted(DocumentId id);
     void documentReady(DocumentId id, int targetLine, int targetCol);
     void documentLoadFailed(DocumentId id, const QString &error);
     void documentDecodeIssue(DocumentId id, const QString &detail);
     void documentConflict(DocumentId id, const DiskVersion &diskVersion);
-    void documentSaved(DocumentId id, const QString &canonicalPath);
+    void documentSaved(DocumentId id, const QString &newCanonicalPath);
     void documentRenamed(DocumentId id, const QString &oldPath, const QString &newPath);
-    void documentClosed(DocumentId id, const QString &oldPath, ProjectId ownerProjectId);
-
-private slots:
-    void onDiskFileChanged(const QString &path);
+    void documentEdited(DocumentId id, quint64 rev);
+    void documentTitleChanged(DocumentId id);
+    void draftPersistenceFailed(DocumentId id, const QString &error);
+    void draftPersistenceRecovered(DocumentId id);
 
 private:
-    QString canonicalizePath(const QString &path) const;
+    void wireEditor(DocumentRecord *rec);
+    void startAsyncRead(DocumentId id, const QString &projectDirForDetect, int targetLine, int targetCol);
+    void onDiskFileChanged(const QString &path);
+    void checkDraftDiskConflict(DocumentRecord *r);
 
     QString m_instanceId;
     DocumentId m_nextId = 1;
@@ -175,4 +243,9 @@ private:
     QVector<DocumentId> m_order;
     QFileSystemWatcher m_watcher;
     QThreadPool m_ioPool;
+
+    QTimer m_draftTimer;
+    QTimer m_draftMaxWaitTimer;
+    QTimer m_draftRetryTimer;
+    bool m_suppressEditSignals = false;
 };

@@ -37,6 +37,8 @@ add_library(lesto_core STATIC
   src/CompletionIndex.cpp
   src/DiffView.cpp
   src/DocumentController.cpp
+  src/DocumentDialogs.cpp
+  src/EditorTabStrip.cpp
   src/FileExplorer.cpp
   src/GitClient.cpp
   src/GitPanel.cpp
@@ -44,11 +46,14 @@ add_library(lesto_core STATIC
   src/LanguageProfile.cpp
   src/LanguageSelector.cpp
   src/LatexContext.cpp
+  src/LatexCoordinator.cpp
   src/LatexEditor.cpp
   src/LatexProject.cpp
   src/LogParser.cpp
   src/LspClient.cpp
   src/MainWindow.cpp
+  src/NotificationBanners.cpp
+  src/PdfPreviewPane.cpp
   src/PdfView.cpp
   src/PreviewController.cpp
   src/ProjectContext.cpp
@@ -57,11 +62,14 @@ add_library(lesto_core STATIC
   src/QuickOpenDialog.cpp
   src/RunController.cpp
   src/SearchPanel.cpp
+  src/SessionCoordinator.cpp
   src/SessionManager.cpp
   src/SyncTex.cpp
   src/TerminalWidget.cpp
   src/ThemeManager.cpp
   src/TimingLog.cpp
+  src/WorkspaceRunCoordinator.cpp
+  src/WorkspaceSidebar.cpp
 )
 target_include_directories(lesto_core PUBLIC src ${QSCINTILLA_INCLUDE_DIR} ${LIBVTERM_INCLUDE_DIR})
 target_link_libraries(lesto_core PUBLIC

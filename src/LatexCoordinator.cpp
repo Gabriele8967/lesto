@@ -1,0 +1,487 @@
+#include "LatexCoordinator.h"
+
+#include "LatexEditor.h"
+#include "LatexProject.h"
+#include "PdfView.h"
+#include "ProjectContext.h"
+#include "SyncTex.h"
+#include "ThemeManager.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFutureWatcher>
+#include <QInputDialog>
+#include <QMessageBox>
+#include <QPointer>
+#include <QSaveFile>
+#include <QScrollBar>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QtConcurrent/QtConcurrentRun>
+
+LatexCoordinator::LatexCoordinator(DocumentController *docs,
+                                   ProjectContext *project,
+                                   PdfView *pdf,
+                                   QWidget *hostWindow,
+                                   std::function<DocumentRecord *()> activeDocProvider,
+                                   QObject *parent)
+    : QObject(parent),
+      m_docs(docs),
+      m_project(project),
+      m_pdf(pdf),
+      m_host(hostWindow),
+      m_activeDocProvider(std::move(activeDocProvider)),
+      m_preview(new PreviewController(this)),
+      m_syncTex(new SyncTexRunner(this))
+{
+    m_preview->setSourceProvider([this] {
+        const QString projDir = m_preview ? m_preview->projectDir() : QString();
+        const QString mainRel = m_preview ? m_preview->mainRelPath() : QString();
+        if (!projDir.isEmpty() && !mainRel.isEmpty()) {
+            const QString mainAbs = QFileInfo(QDir(projDir).filePath(mainRel)).canonicalFilePath();
+            if (!mainAbs.isEmpty() && m_docs) {
+                if (const DocumentId mainId = m_docs->findByCanonicalPath(mainAbs); mainId != 0) {
+                    if (const DocumentRecord *mr = m_docs->record(mainId); mr && mr->editor && mr->loadState == LoadState::Ready)
+                        return mr->editor->utf8Text();
+                }
+            }
+            QFile f(QDir(projDir).filePath(mainRel));
+            if (f.open(QIODevice::ReadOnly))
+                return f.readAll();
+        }
+        DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+        return (d && d->editor) ? d->editor->utf8Text() : QByteArray();
+    });
+    m_preview->setOverlaysProvider([this] { return openLatexOverlays(); });
+
+    connect(m_preview, &PreviewController::stateChanged, this, &LatexCoordinator::statusChanged);
+    connect(m_preview, &PreviewController::resultReady, this, &LatexCoordinator::onCompileResult);
+    connect(m_preview, &PreviewController::slowCompilesDetected, this, [this](bool slow) {
+        emit slowCompilesDetected(slow, m_preview->debounceMs());
+    });
+
+    connect(m_syncTex, &SyncTexRunner::forwardReady, this, [this](const SyncTexForwardResult &r) {
+        if (r.ok && m_pdf) {
+            m_pdf->highlightPdfRect(r.page1Based, r.pdfPointRect, true);
+            emit statusMessage(tr("SyncTeX: pagina %1").arg(r.page1Based), 2500);
+        } else if (!r.error.isEmpty()) {
+            emit statusMessage(r.error, 3000);
+        }
+    });
+    connect(m_syncTex, &SyncTexRunner::inverseReady, this, [this](const SyncTexInverseResult &r) {
+        if (r.ok && QFileInfo::exists(r.absSourcePath)) {
+            emit openLocationRequested(r.absSourcePath, r.line1Based, r.col0Based);
+            emit statusMessage(
+                tr("SyncTeX: %1, riga %2").arg(QFileInfo(r.absSourcePath).fileName()).arg(r.line1Based), 2500);
+        } else if (!r.error.isEmpty()) {
+            emit statusMessage(r.error, 3000);
+        }
+    });
+
+    if (m_pdf) {
+        connect(m_pdf, &PdfView::syncTexClicked, this, &LatexCoordinator::syncTexInverseAt);
+        connect(m_pdf, &PdfView::revisionShown, this, [this](quint64 rev, double editedAt, double shownAt) {
+            m_lastShownRev = rev;
+            m_lastVisibleMs = editedAt > 0 ? shownAt - editedAt : -1;
+            emit statusChanged();
+        });
+        connect(m_pdf->verticalScrollBar(), &QScrollBar::valueChanged, this, &LatexCoordinator::statusChanged);
+        connect(m_pdf, &PdfView::loadFailed, this, [this](quint64 rev, const QString &err) {
+            const ThemePalette &pal = ThemeManager::instance().palette();
+            emit errorBannerChanged(tr("Revisione %1: %2").arg(rev).arg(err).toHtmlEscaped(), pal.errorFg);
+        });
+    }
+}
+
+void LatexCoordinator::setInstanceId(const QString &instanceId)
+{
+    if (m_preview)
+        m_preview->setInstanceId(instanceId);
+}
+
+void LatexCoordinator::setSimulatedDelay(int ms)
+{
+    if (m_preview)
+        m_preview->setSimulatedDelayMs(ms);
+}
+
+QHash<QString, QByteArray> LatexCoordinator::openLatexOverlays() const
+{
+    QHash<QString, QByteArray> overlays;
+    const QString projDir = m_preview ? m_preview->projectDir() : QString();
+    if (projDir.isEmpty() || !m_docs)
+        return overlays;
+    const QDir dir(projDir);
+    DocumentRecord *active = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+    for (DocumentId id : m_docs->allDocumentIds()) {
+        const DocumentRecord *d = m_docs->record(id);
+        if (!d || !d->editor || d->loadState != LoadState::Ready)
+            continue;
+        if (d->filePath.isEmpty()) {
+            if (d == active && d->editor->isLatex())
+                overlays.insert(m_preview->mainRelPath(), d->editor->utf8Text());
+            continue;
+        }
+        const QString rel = QDir::cleanPath(dir.relativeFilePath(d->filePath));
+        if (!rel.startsWith(QLatin1String("..")))
+            overlays.insert(rel, d->editor->utf8Text());
+    }
+    return overlays;
+}
+
+void LatexCoordinator::loadBibKeysForDoc(DocumentRecord *doc)
+{
+    if (!doc || !doc->editor || doc->filePath.isEmpty())
+        return;
+    const QString projDir =
+        m_preview->projectDir().isEmpty() ? QFileInfo(doc->filePath).absolutePath() : m_preview->projectDir();
+    const QString mainRel =
+        m_preview->mainRelPath().isEmpty() ? QFileInfo(doc->filePath).fileName() : m_preview->mainRelPath();
+    const QHash<QString, QByteArray> overlays = openLatexOverlays();
+    auto *watcher = new QFutureWatcher<LatexProjectIndex>(this);
+    QPointer<LatexEditor> edGuard(doc->editor);
+    connect(watcher, &QFutureWatcher<LatexProjectIndex>::finished, this, [watcher, edGuard] {
+        watcher->deleteLater();
+        if (!edGuard)
+            return;
+        const LatexProjectIndex idx = watcher->result();
+        edGuard->setBibKeys(idx.bibKeys);
+        edGuard->setProjectLabels(idx.labels);
+    });
+    watcher->setFuture(QtConcurrent::run([projDir, mainRel, overlays] {
+        return LatexProject::indexProject(projDir, mainRel, overlays);
+    }));
+}
+
+void LatexCoordinator::setRememberedMain(const QString &chapterRelPath, const QString &mainRelPath)
+{
+    const QString proj = m_project ? m_project->canonicalRoot() : QString();
+    if (proj.isEmpty() || chapterRelPath.isEmpty() || mainRelPath.isEmpty())
+        return;
+    QSettings s;
+    const QString key = QStringLiteral("latexRoot/%1/%2")
+                            .arg(QString::fromUtf8(proj.toUtf8().toBase64()), chapterRelPath);
+    s.setValue(key, mainRelPath);
+}
+
+void LatexCoordinator::configureProjectForDoc(DocumentRecord *doc, bool interactiveAmbiguity)
+{
+    if (!doc || !doc->editor || !doc->editor->isLatex())
+        return;
+    if (doc->filePath.isEmpty()) {
+        const QString scratchDir =
+            QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + QStringLiteral("/lesto/scratch");
+        QDir().mkpath(scratchDir);
+        const QString scratchRel = doc->draftId + QStringLiteral(".tex");
+        const bool changed = (m_preview->projectDir() != scratchDir || m_preview->mainRelPath() != scratchRel);
+        if (changed)
+            m_preview->setProject(scratchDir, scratchRel);
+        m_preview->setEnabled(true);
+        if (changed || !m_pdf || !m_pdf->hasDocument() || m_pdf->displayedRevision() != doc->editor->revision()) {
+            m_preview->notifyEdit(doc->editor->revision());
+            m_preview->requestDraftNow();
+        }
+        return;
+    }
+
+    const QFileInfo fi(doc->filePath);
+    const QString curProj = m_project ? m_project->canonicalRoot() : QString();
+    const QString projDir =
+        (!curProj.isEmpty() && fi.absoluteFilePath().startsWith(QDir(curProj).absolutePath() + '/'))
+            ? curProj
+            : fi.absolutePath();
+    const QString relChapter = QDir::cleanPath(QDir(projDir).relativeFilePath(fi.absoluteFilePath()));
+
+    QSettings s;
+    const QString key = QStringLiteral("latexRoot/%1/%2")
+                            .arg(QString::fromUtf8(projDir.toUtf8().toBase64()), relChapter);
+    const QString remembered = s.value(key).toString();
+
+    const LatexRootResolution res = LatexProject::resolveMainDocument(projDir, fi.absoluteFilePath(), remembered);
+    QString chosenMain = res.mainRelPath;
+
+    if (res.needsUserChoice && interactiveAmbiguity && res.candidateRoots.size() > 1) {
+        bool ok = false;
+        const QString picked = QInputDialog::getItem(
+            m_host, tr("Scegli il documento principale"),
+            tr("Più documenti includono «%1».\nQuale documento principale compilare? (La scelta verrà ricordata)")
+                .arg(relChapter),
+            res.candidateRoots, 0, false, &ok);
+        if (ok && !picked.isEmpty()) {
+            chosenMain = picked;
+            s.setValue(key, chosenMain);
+        }
+    }
+
+    const bool targetChanged = (m_preview->projectDir() != projDir || m_preview->mainRelPath() != chosenMain);
+    if (targetChanged)
+        m_preview->setProject(projDir, chosenMain);
+    m_preview->setEnabled(true);
+    loadBibKeysForDoc(doc);
+    if (targetChanged || !m_pdf || !m_pdf->hasDocument() || m_pdf->displayedRevision() != doc->editor->revision()) {
+        m_preview->notifyEdit(doc->editor->revision());
+        m_preview->requestDraftNow();
+    }
+}
+
+void LatexCoordinator::chooseMainDocumentInteractive(DocumentRecord *doc)
+{
+    if (!doc || doc->filePath.isEmpty())
+        return;
+    const QString projDir =
+        m_preview->projectDir().isEmpty() ? QFileInfo(doc->filePath).absolutePath() : m_preview->projectDir();
+    const QString picked = QFileDialog::getOpenFileName(
+        m_host, tr("Scegli documento principale LaTeX"), projDir, tr("LaTeX (*.tex)"));
+    if (picked.isEmpty())
+        return;
+    const QString relMain = QDir::cleanPath(QDir(projDir).relativeFilePath(picked));
+    const QString relChap = QDir::cleanPath(QDir(projDir).relativeFilePath(doc->filePath));
+    setRememberedMain(relChap, relMain);
+    m_preview->setProject(projDir, relMain);
+    loadBibKeysForDoc(doc);
+    m_preview->requestDraftNow();
+}
+
+bool LatexCoordinator::isSyncTexMapStale() const
+{
+    const DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+    if (!d || !d->editor || !d->editor->isLatex() || !m_pdf || !m_pdf->hasDocument())
+        return false;
+    return m_pdf->displayedRevision() != d->editor->revision();
+}
+
+void LatexCoordinator::syncTexForwardAt(int line1Based, int col0Based, bool isAutomatic)
+{
+    DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+    if (!d || !d->editor || !d->editor->isLatex() || d->filePath.isEmpty() || m_displayedPdfPath.isEmpty())
+        return;
+    if (isAutomatic && m_pdf && m_pdf->manualScrollActive())
+        return;
+    if (isSyncTexMapStale()) {
+        emit statusChanged();
+        emit statusMessage(
+            tr("La mappa SyncTeX si riferisce alla revisione precedente: aggiorna per precisione esatta."), 4000);
+    }
+    m_syncTex->forwardSearch(m_preview->projectDir(), m_preview->mirrorSrcDir(),
+                             m_displayedPdfPath, d->filePath, line1Based, col0Based);
+}
+
+void LatexCoordinator::syncTexInverseAt(int page1Based, double xPt, double yPt)
+{
+    if (m_displayedPdfPath.isEmpty())
+        return;
+    if (isSyncTexMapStale()) {
+        emit statusChanged();
+        emit statusMessage(
+            tr("Mappa SyncTeX riferita alla revisione precedente: puoi aggiornarla dalla barra del PDF."), 4000);
+    }
+    m_syncTex->inverseSearch(m_preview->projectDir(), m_preview->mirrorSrcDir(),
+                             m_displayedPdfPath, page1Based, xPt, yPt);
+}
+
+QString LatexCoordinator::ensureSampleFilesPrepared()
+{
+    const QString dest = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/esempio");
+    QString src = QStringLiteral(LESTO_SOURCE_SAMPLES_DIR);
+    if (!QFileInfo::exists(src + QStringLiteral("/dimostrazione.tex")))
+        src = QStringLiteral(LESTO_INSTALLED_SAMPLES_DIR);
+    QDir().mkpath(dest);
+    for (const QString &f : {QStringLiteral("dimostrazione.tex"), QStringLiteral("riferimenti.bib")}) {
+        if (!QFileInfo::exists(dest + '/' + f))
+            QFile::copy(src + '/' + f, dest + '/' + f);
+        QFile(dest + '/' + f).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup |
+                                             QFileDevice::ReadOther);
+    }
+    return dest + QStringLiteral("/dimostrazione.tex");
+}
+
+void LatexCoordinator::onCompileResult(const CompileResult &r)
+{
+    const ThemePalette &pal = ThemeManager::instance().palette();
+    m_lastResult = r;
+    emit logUpdated(r.log);
+
+    DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+    LatexEditor *ed = d ? d->editor.data() : nullptr;
+
+    if (r.ok) {
+        m_lastFailed = false;
+        m_displayedPdfPath = r.pdfPath;
+        if (m_pdf)
+            m_pdf->showRevision(r.pdfPath, r.rev, r.editedAt, r.targetGen);
+        if (ed)
+            ed->clearErrors();
+        m_errorLine = 0;
+        m_errorFile.clear();
+        if (r.summary.undefinedReferences) {
+            m_errorIsWarning = true;
+            const QString msg =
+                r.kind == CompileResult::Draft
+                    ? tr("Riferimenti o numeri di pagina da aggiornare: premi F5 per la compilazione completa.")
+                    : tr("Riferimenti irrisolti nel documento: controlla etichette e citazioni.");
+            emit errorBannerChanged(msg.toHtmlEscaped(), pal.warningFg);
+        } else {
+            m_errorIsWarning = false;
+            emit errorBannerChanged({}, pal.errorFg);
+        }
+    } else {
+        m_lastFailed = true;
+        m_errorIsWarning = false;
+        QString text;
+        m_errorLine = 0;
+        m_errorFile.clear();
+        if (!r.summary.errors.isEmpty()) {
+            const LatexMessage &e = r.summary.errors.first();
+            m_errorFile = e.file.isEmpty() ? m_preview->mainRelPath() : e.file;
+            m_errorLine = e.line;
+            text = e.line > 0 ? tr("%1, riga %2: %3").arg(m_errorFile).arg(e.line).arg(e.message) : e.message;
+            const bool sameFile = d && !d->filePath.isEmpty() &&
+                                  (QFileInfo(d->filePath).fileName() == QFileInfo(m_errorFile).fileName());
+            if (ed && m_errorLine > 0 && (sameFile || e.file.isEmpty()))
+                ed->showError(m_errorLine, e.message);
+        } else {
+            text = r.failure.isEmpty() ? tr("Compilazione non riuscita") : r.failure;
+        }
+        const QString html = m_errorLine > 0
+                                 ? QStringLiteral("<a href=\"#\" style=\"color:%1\">%2</a>")
+                                       .arg(pal.errorFg.name(), text.toHtmlEscaped())
+                                 : text.toHtmlEscaped();
+        emit errorBannerChanged(html, pal.errorFg);
+        if (m_pdf && !m_pdf->hasDocument())
+            m_pdf->setPlaceholder(tr("Nessun PDF ancora prodotto.\n\n%1").arg(text));
+    }
+
+    if (r.kind == CompileResult::Full && m_exportRequested)
+        finishExport(r);
+    emit statusChanged();
+}
+
+void LatexCoordinator::handleErrorLinkClicked()
+{
+    const QString projDir = m_project ? m_project->canonicalRoot() : QString();
+    if (!m_errorFile.isEmpty() && !projDir.isEmpty()) {
+        const QString target = QDir(projDir).filePath(m_errorFile);
+        if (QFileInfo::exists(target)) {
+            emit openLocationRequested(target, m_errorLine, 0);
+            return;
+        }
+    }
+    DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+    if (d && d->editor && m_errorLine > 0)
+        d->editor->goToLine(m_errorLine);
+}
+
+QColor LatexCoordinator::currentErrorColor() const
+{
+    const ThemePalette &pal = ThemeManager::instance().palette();
+    return m_errorIsWarning ? pal.warningFg : pal.errorFg;
+}
+
+LatexStatusView LatexCoordinator::statusSummary() const
+{
+    const ThemePalette &pal = ThemeManager::instance().palette();
+    LatexStatusView v;
+    v.chipColor = pal.fgMuted;
+
+    const quint64 shown = m_pdf ? m_pdf->displayedRevision() : 0;
+    const bool hasPdf = m_pdf && m_pdf->hasDocument();
+    const DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+    const quint64 edRev = (d && d->editor) ? d->editor->revision() : 0;
+
+    QString text;
+    if (!m_preview->isEnabled()) {
+        text = tr("Compilazione disattivata");
+    } else if (m_preview->state() == PreviewController::State::Compiling) {
+        text = tr("In compilazione");
+        v.chipColor = pal.accentText;
+    } else if (m_lastFailed && m_preview->newestDeliveredRev() == edRev) {
+        text = hasPdf ? tr("Ultima versione valida") : tr("Errore di compilazione");
+        v.chipColor = pal.errorFg;
+    } else if (hasPdf && shown == edRev && !m_pdf->pendingRevision()) {
+        text = tr("PDF aggiornato");
+        v.chipColor = pal.successFg;
+    } else {
+        text = tr("Bozza");
+    }
+    v.chipText = QStringLiteral("● ") + text;
+
+    QStringList info;
+    if (hasPdf) {
+        info << tr("pag. %1/%2").arg(m_pdf->currentPage() + 1).arg(m_pdf->pageCount());
+        info << tr("zoom %1%").arg(qRound(m_pdf->zoomFactor() * 100));
+        info << tr("rev. %1").arg(shown);
+    }
+    if (m_lastVisibleMs >= 0)
+        info << tr("ultima anteprima %1 ms").arg(qRound(m_lastVisibleMs));
+    v.pdfInfoText = info.join(QStringLiteral(" · "));
+    v.syncTexStale = isSyncTexMapStale() && m_preview->state() == PreviewController::State::Idle;
+    return v;
+}
+
+QString LatexCoordinator::detailsTooltip() const
+{
+    const CompileResult &r = m_lastResult;
+    if (r.rev == 0 && r.command.isEmpty())
+        return tr("Nessuna compilazione ancora.");
+    QString t = tr("Revisione %1 (%2), %3\n")
+                    .arg(r.rev)
+                    .arg(r.kind == CompileResult::Full ? tr("completa") : tr("anteprima"))
+                    .arg(r.ok ? tr("riuscita") : tr("non riuscita"));
+    t += tr("Motore: %1\nPausa: %2 ms · coda: %3 ms · copia privata: %4 ms\n")
+             .arg(r.engine)
+             .arg(qRound(r.requestedAt - r.editedAt))
+             .arg(qRound(r.startedAt - r.requestedAt))
+             .arg(qRound(r.syncMs));
+    if (r.simulatedMs > 0)
+        t += tr("Ritardo simulato: %1 ms\n").arg(qRound(r.simulatedMs));
+    t += tr("Compilazione: %1 ms · lettura log e PDF: %2 ms\n").arg(qRound(r.compileMs)).arg(qRound(r.postMs));
+    if (m_lastVisibleMs >= 0)
+        t += tr("Ultimo tasto → pagina visibile: %1 ms\n").arg(qRound(m_lastVisibleMs));
+    t += tr("Comando: %1\nCartella privata: %2").arg(r.command, m_preview->cacheDir());
+    return t;
+}
+
+void LatexCoordinator::exportPdf()
+{
+    m_exportRequested = true;
+    m_preview->requestFull();
+}
+
+void LatexCoordinator::finishExport(const CompileResult &r)
+{
+    m_exportRequested = false;
+    if (!r.ok) {
+        if (m_exportPathOverride.isEmpty())
+            QMessageBox::warning(m_host, tr("Esportazione non riuscita"),
+                                 tr("La compilazione completa non è riuscita: %1").arg(r.failure));
+        return;
+    }
+    QString target = m_exportPathOverride;
+    if (target.isEmpty()) {
+        DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+        const QString p = d ? d->filePath : QString();
+        const QFileInfo fi(p.isEmpty() ? QStringLiteral("documento.tex") : p);
+        target = QFileDialog::getSaveFileName(
+            m_host, tr("Esporta PDF"), fi.absolutePath() + '/' + fi.completeBaseName() + ".pdf", tr("PDF (*.pdf)"));
+        if (target.isEmpty())
+            return;
+    }
+    QFile src(r.pdfPath);
+    QSaveFile dst(target);
+    if (!src.open(QIODevice::ReadOnly) || !dst.open(QIODevice::WriteOnly) || dst.write(src.readAll()) < 0 ||
+        !dst.commit()) {
+        QMessageBox::warning(m_host, tr("Esportazione non riuscita"), tr("Impossibile scrivere %1").arg(target));
+        return;
+    }
+    DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+    const quint64 curRev = (d && d->editor) ? d->editor->revision() : 0;
+    if (r.rev != curRev && m_exportPathOverride.isEmpty())
+        QMessageBox::information(
+            m_host, tr("PDF esportato"),
+            tr("Il testo è cambiato durante la preparazione: il PDF esportato corrisponde alla "
+               "revisione %1, non alle modifiche successive.")
+                .arg(r.rev));
+    emit statusMessage(tr("PDF esportato in %1").arg(target), 5000);
+}

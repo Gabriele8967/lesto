@@ -33,3 +33,21 @@ private:
 
     QVector<DiffLine> m_lines;
 };
+
+class QLabel;
+
+// Pannello laterale per la visualizzazione delle differenze Git con intestazione e pulsante di chiusura.
+class GitDiffPane : public QWidget {
+    Q_OBJECT
+public:
+    explicit GitDiffPane(QWidget *parent = nullptr);
+
+    DiffView *diffView() const { return m_view; }
+    void showGitDiff(const QString &relPath, const QString &stagedDiff, const QString &unstagedDiff);
+    void applyTheme();
+
+private:
+    QWidget *m_header = nullptr;
+    QLabel *m_title = nullptr;
+    DiffView *m_view = nullptr;
+};

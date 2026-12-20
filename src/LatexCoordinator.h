@@ -1,0 +1,97 @@
+#pragma once
+
+#include "DocumentController.h"
+#include "PreviewController.h"
+
+#include <QColor>
+#include <QObject>
+#include <QString>
+
+#include <functional>
+
+class PdfView;
+class ProjectContext;
+class SyncTexRunner;
+class QWidget;
+
+struct LatexStatusView {
+    QString chipText;
+    QColor chipColor;
+    QString pdfInfoText;
+    bool syncTexStale = false;
+};
+
+// Coordinatore dedicato a LaTeX (anteprima, esportazione PDF, SyncTeX bidirezionale,
+// indicizzazione .bib/\label, risoluzione documento principale e documento di prova).
+class LatexCoordinator : public QObject {
+    Q_OBJECT
+public:
+    LatexCoordinator(DocumentController *docs,
+                     ProjectContext *project,
+                     PdfView *pdf,
+                     QWidget *hostWindow,
+                     std::function<DocumentRecord *()> activeDocProvider,
+                     QObject *parent = nullptr);
+
+    PreviewController *preview() const { return m_preview; }
+    SyncTexRunner *syncTex() const { return m_syncTex; }
+    const CompileResult &lastResult() const { return m_lastResult; }
+    double lastVisibleMs() const { return m_lastVisibleMs; }
+    quint64 lastShownRevision() const { return m_lastShownRev; }
+    QString currentMainRelPath() const { return m_preview ? m_preview->mainRelPath() : QString(); }
+
+    void setInstanceId(const QString &instanceId);
+    void setSimulatedDelay(int ms);
+    void setExportPathForTest(const QString &path) { m_exportPathOverride = path; }
+
+    void configureProjectForDoc(DocumentRecord *doc, bool interactiveAmbiguity = true);
+    void chooseMainDocumentInteractive(DocumentRecord *doc);
+    void setRememberedMain(const QString &chapterRelPath, const QString &mainRelPath);
+    void loadBibKeysForDoc(DocumentRecord *doc);
+    QHash<QString, QByteArray> openLatexOverlays() const;
+
+    bool isSyncTexMapStale() const;
+    void syncTexForwardAt(int line1Based, int col0Based, bool isAutomatic = false);
+    void syncTexInverseAt(int page1Based, double xPt, double yPt);
+
+    void exportPdf();
+    void handleErrorLinkClicked();
+    LatexStatusView statusSummary() const;
+    QString detailsTooltip() const;
+    QColor currentErrorColor() const;
+
+    // Prepara i file dell'esempio incorporato in AppData e restituisce il percorso di dimostrazione.tex.
+    static QString ensureSampleFilesPrepared();
+
+signals:
+    void statusChanged();
+    void errorBannerChanged(const QString &htmlText, const QColor &color);
+    void logUpdated(const QString &logText);
+    void slowCompilesDetected(bool slow, int debounceMs);
+    void statusMessage(const QString &msg, int timeoutMs);
+    void openLocationRequested(const QString &absPath, int line1Based, int col0Based);
+
+private:
+    void onCompileResult(const CompileResult &r);
+    void finishExport(const CompileResult &r);
+
+    DocumentController *m_docs = nullptr;
+    ProjectContext *m_project = nullptr;
+    PdfView *m_pdf = nullptr;
+    QWidget *m_host = nullptr;
+    std::function<DocumentRecord *()> m_activeDocProvider;
+
+    PreviewController *m_preview = nullptr;
+    SyncTexRunner *m_syncTex = nullptr;
+
+    CompileResult m_lastResult;
+    QString m_displayedPdfPath;
+    QString m_errorFile;
+    int m_errorLine = 0;
+    bool m_lastFailed = false;
+    bool m_errorIsWarning = false;
+    double m_lastVisibleMs = -1;
+    quint64 m_lastShownRev = 0;
+    bool m_exportRequested = false;
+    QString m_exportPathOverride;
+};

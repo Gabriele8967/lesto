@@ -3,9 +3,13 @@
 #include "ThemeManager.h"
 
 #include <QFontDatabase>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QTextBlock>
 #include <QTextCharFormat>
 #include <QTextCursor>
+#include <QToolButton>
+#include <QVBoxLayout>
 
 #include <algorithm>
 #include <vector>
@@ -186,4 +190,43 @@ void DiffView::renderLines()
     }
     setExtraSelections(sels);
     setUpdatesEnabled(true);
+}
+
+GitDiffPane::GitDiffPane(QWidget *parent)
+    : QWidget(parent)
+{
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    m_header = new QWidget;
+    auto *hl = new QHBoxLayout(m_header);
+    hl->setContentsMargins(8, 3, 6, 3);
+    m_title = new QLabel(tr("Differenze Git"));
+    m_title->setStyleSheet(QStringLiteral("font-weight: 600;"));
+    hl->addWidget(m_title, 1);
+    auto *closeBtn = new QToolButton;
+    closeBtn->setText(QStringLiteral("×"));
+    connect(closeBtn, &QToolButton::clicked, this, &QWidget::hide);
+    hl->addWidget(closeBtn);
+    layout->addWidget(m_header);
+
+    m_view = new DiffView;
+    m_view->setMinimumWidth(260);
+    layout->addWidget(m_view, 1);
+}
+
+void GitDiffPane::showGitDiff(const QString &relPath, const QString &stagedDiff, const QString &unstagedDiff)
+{
+    m_title->setText(tr("Differenze — %1").arg(relPath));
+    m_view->setUnifiedDiff(relPath, stagedDiff, unstagedDiff);
+    show();
+}
+
+void GitDiffPane::applyTheme()
+{
+    const ThemePalette &p = ThemeManager::instance().palette();
+    m_header->setStyleSheet(
+        QStringLiteral("background: %1; border-bottom: 1px solid %2;").arg(p.panelBg.name(), p.border.name()));
+    m_view->applyTheme();
 }

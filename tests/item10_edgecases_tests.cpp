@@ -121,7 +121,7 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(&win));
         win.openFolder(proj.path(), true);
         win.openFile(origFile, true, false);
-        QVERIFY(spinUntil([&] { return win.activeTab() && win.activeTab()->filePath == QFileInfo(origFile).canonicalFilePath(); }, 4000));
+        QVERIFY(spinUntil([&] { return win.fileLoaded() && win.activeTab() && win.activeTab()->filePath == QFileInfo(origFile).canonicalFilePath(); }, 4000));
 
         // Modifica il file in memoria senza salvare
         win.editor()->setText("int main(void) { return 42; }\n");
