@@ -745,6 +745,84 @@ private slots:
         QCoreApplication::processEvents();
         QCOMPARE(QApplication::focusWidget(), static_cast<QWidget *>(bar->findInput()));
     }
+
+    // 8. C3: scorciatoie da tastiera Alt+C / Alt+W / Alt+R nella barra Trova (senza scrivere lettere nei campi!)
+    //    e suggerimenti (tooltip) sui pulsanti.
+    void findBarAltShortcutsToggleOptionsWithoutInsertingChars()
+    {
+        MainWindow win;
+        win.resize(1100, 700);
+        showAndActivate(win);
+
+        LatexEditor *ed = win.editor();
+        QVERIFY(ed != nullptr);
+        ed->setText(QStringLiteral("alfa beta\nAlfa gamma\nalfabeto\nalfa\n"));
+        ed->setCursorPosition(0, 0);
+        ed->setFocus();
+        QCoreApplication::processEvents();
+
+        QTest::keyClick(ed, Qt::Key_H, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        FindReplaceBar *bar = win.findReplaceBar();
+        QVERIFY(bar && bar->isVisible());
+
+        // Tooltip dei pulsanti devono indicare le scorciatoie
+        QVERIFY(bar->caseButton()->toolTip().contains(QStringLiteral("Alt+C")));
+        QVERIFY(bar->wordButton()->toolTip().contains(QStringLiteral("Alt+W")));
+        QVERIFY(bar->regexButton()->toolTip().contains(QStringLiteral("Alt+R")));
+
+        QTest::keyClicks(bar->findInput(), QStringLiteral("alfa"));
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 4; }, 3000));
+
+        // Simula sia QTest::keyClick sia un QKeyEvent X11 reale che porta text="c"/"w"/"r" con AltModifier!
+        auto sendAltKey = [](QWidget *target, Qt::Key key, const QString &text) {
+            QKeyEvent ov(QEvent::ShortcutOverride, key, Qt::AltModifier, text);
+            QApplication::sendEvent(target, &ov);
+            if (!ov.isAccepted()) {
+                QKeyEvent kp(QEvent::KeyPress, key, Qt::AltModifier, text);
+                QApplication::sendEvent(target, &kp);
+            } else {
+                // Se ShortcutOverride è accettato ma non è un QShortcut, manda anche KeyPress come fa Qt
+                QKeyEvent kp(QEvent::KeyPress, key, Qt::AltModifier, text);
+                QApplication::sendEvent(target, &kp);
+            }
+            QCoreApplication::processEvents();
+        };
+
+        // Alt+C: attiva distinzione maiuscole senza scrivere 'c' nel campo Trova
+        QVERIFY(!bar->caseButton()->isChecked());
+        sendAltKey(bar->findInput(), Qt::Key_C, QStringLiteral("c"));
+        QVERIFY(bar->caseButton()->isChecked());
+        QCOMPARE(bar->findInput()->text(), QStringLiteral("alfa"));
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 3; }, 3000));
+
+        // Alt+W: attiva parola intera senza scrivere 'w' nel campo Trova
+        QVERIFY(!bar->wordButton()->isChecked());
+        sendAltKey(bar->findInput(), Qt::Key_W, QStringLiteral("w"));
+        QVERIFY(bar->wordButton()->isChecked());
+        QCOMPARE(bar->findInput()->text(), QStringLiteral("alfa"));
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 2; }, 3000));
+
+        // Alt+R: attiva regex senza scrivere 'r' nel campo Trova
+        QVERIFY(!bar->regexButton()->isChecked());
+        sendAltKey(bar->findInput(), Qt::Key_R, QStringLiteral("r"));
+        QVERIFY(bar->regexButton()->isChecked());
+        QCOMPARE(bar->findInput()->text(), QStringLiteral("alfa"));
+
+        // Anche con fuoco nel campo Sostituisci: Alt+R disattiva regex senza scrivere 'r'!
+        bar->replaceInput()->setFocus();
+        bar->replaceInput()->setText(QStringLiteral("omega"));
+        QCoreApplication::processEvents();
+        sendAltKey(bar->replaceInput(), Qt::Key_R, QStringLiteral("r"));
+        QVERIFY(!bar->regexButton()->isChecked());
+        QCOMPARE(bar->replaceInput()->text(), QStringLiteral("omega"));
+
+        // Ripristina i toggle per pulizia
+        sendAltKey(bar->findInput(), Qt::Key_W, QStringLiteral("w"));
+        sendAltKey(bar->findInput(), Qt::Key_C, QStringLiteral("c"));
+        QVERIFY(!bar->wordButton()->isChecked());
+        QVERIFY(!bar->caseButton()->isChecked());
+    }
 };
 
 QTEST_MAIN(FindEditTests)

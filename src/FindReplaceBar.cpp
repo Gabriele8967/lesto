@@ -657,9 +657,9 @@ FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
         connect(b, &QToolButton::toggled, this, [this] { startAsyncSearch(true); });
         return b;
     };
-    m_caseBtn = makeToggle(QStringLiteral("Aa"), tr("Distingui maiuscole e minuscole"));
-    m_wordBtn = makeToggle(QStringLiteral("\\b"), tr("Solo parole intere"));
-    m_regexBtn = makeToggle(QStringLiteral(".*"), tr("Espressione regolare"));
+    m_caseBtn = makeToggle(QStringLiteral("Aa"), tr("Distingui maiuscole e minuscole (Alt+C)"));
+    m_wordBtn = makeToggle(QStringLiteral("\\b"), tr("Solo parole intere (Alt+W)"));
+    m_regexBtn = makeToggle(QStringLiteral(".*"), tr("Espressione regolare (Alt+R)"));
     findRow->addWidget(m_caseBtn);
     findRow->addWidget(m_wordBtn);
     findRow->addWidget(m_regexBtn);
@@ -722,6 +722,7 @@ FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
                        static_cast<QWidget *>(m_closeBtn), static_cast<QWidget *>(m_replaceBtn),
                        static_cast<QWidget *>(m_replaceAllBtn)}) {
         w->setFocusPolicy(Qt::StrongFocus);
+        w->installEventFilter(this);
     }
     setTabOrder(m_toggleReplaceBtn, m_findEdit);
     setTabOrder(m_findEdit, m_replaceEdit);
@@ -1224,8 +1225,8 @@ void FindReplaceBar::updateReadOnlyState()
     m_replaceAllBtn->setEnabled(canReplace && !m_matches.isEmpty());
     const QString roTip = readOnly ? tr("File in sola lettura: sostituzione non consentita") : QString();
     m_replaceEdit->setToolTip(roTip);
-    m_replaceBtn->setToolTip(roTip);
-    m_replaceAllBtn->setToolTip(roTip);
+    m_replaceBtn->setToolTip(readOnly ? roTip : tr("Sostituisci occorrenza corrente (Invio)"));
+    m_replaceAllBtn->setToolTip(readOnly ? roTip : tr("Sostituisci tutte le occorrenze (Ctrl+Invio)"));
 }
 
 void FindReplaceBar::applyTheme()
@@ -1255,6 +1256,29 @@ void FindReplaceBar::applyTheme()
 
 bool FindReplaceBar::eventFilter(QObject *watched, QEvent *event)
 {
+    if (isVisible() && watched != m_editor &&
+        (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
+        auto *ke = static_cast<QKeyEvent *>(event);
+        const Qt::KeyboardModifiers mods = ke->modifiers() & ~Qt::KeypadModifier;
+        if (mods == Qt::AltModifier) {
+            QToolButton *toggle = nullptr;
+            if (ke->key() == Qt::Key_C)
+                toggle = m_caseBtn;
+            else if (ke->key() == Qt::Key_W)
+                toggle = m_wordBtn;
+            else if (ke->key() == Qt::Key_R)
+                toggle = m_regexBtn;
+            if (toggle) {
+                if (event->type() == QEvent::ShortcutOverride) {
+                    ke->accept();
+                    return true;
+                }
+                toggle->toggle();
+                ke->accept();
+                return true;
+            }
+        }
+    }
     if (event->type() == QEvent::KeyPress) {
         auto *ke = static_cast<QKeyEvent *>(event);
         if (ke->key() == Qt::Key_Escape && isVisible()) {
