@@ -6,6 +6,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QDir>
+#include <QMetaObject>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetrics>
@@ -909,6 +910,11 @@ void TerminalWidget::sendRaw(const QByteArray &data)
 
 void TerminalWidget::clearOutput()
 {
+    // «Pulisci» scarta l'output in coda, ma non la fine del processo: se era in attesa del drenaggio,
+    // processFinished va comunque emesso, altrimenti RunController resta occupato e compila → esegui si ferma.
+    const bool finishPending = m_pendingFinish;
+    const int finishCode = m_pendingExitCode;
+    const bool finishCrashed = m_pendingCrashed;
     m_flushTimer.stop();
     m_pendingRaw.clear();
     m_pendingOffset = 0;
@@ -919,6 +925,11 @@ void TerminalWidget::clearOutput()
     m_floodDroppedLines = 0;
     m_grid->resetAll();
     m_droppedBanner->hide();
+    if (finishPending) {
+        QMetaObject::invokeMethod(
+            this, [this, finishCode, finishCrashed] { emit processFinished(finishCode, finishCrashed); },
+            Qt::QueuedConnection);
+    }
 }
 
 void TerminalWidget::focusTerminal()

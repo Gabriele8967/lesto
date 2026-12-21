@@ -2738,6 +2738,45 @@ private slots:
                  "Il fuoco doveva restare nel terminale.");
     }
 
+    // «Pulisci» mentre il terminale sta ancora drenando l'output di un processo già terminato non deve perdere
+    // la fine del processo (altrimenti la sequenza compila → esegui resta bloccata).
+    void clearDuringDrainStillReportsProcessFinished()
+    {
+        QTemporaryDir dir;
+        const QString done = dir.path() + QStringLiteral("/scritto");
+        TerminalWidget term;
+        term.resize(800, 400);
+        term.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&term));
+        bool finished = false;
+        int code = -1;
+        QObject::connect(&term, &TerminalWidget::processFinished, &term, [&](int c, bool) {
+            finished = true;
+            code = c;
+        });
+        // Molto output, poi un file segnale: da quel momento il processo ha scritto tutto e l'output è in coda.
+        QVERIFY(term.startProcess(QStringLiteral("python3"),
+                                  {QStringLiteral("-c"),
+                                   QStringLiteral("import sys\nfor i in range(300000): sys.stdout.write('riga di output numero %d\\n' % i)\n"
+                                                  "sys.stdout.flush()\nopen(sys.argv[1], 'w').close()\n"),
+                                   done},
+                                  dir.path()));
+        QElapsedTimer t;
+        t.start();
+        int clears = 0;
+        while (!finished && t.elapsed() < 30000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
+            if (QFileInfo::exists(done) && term.isRunning()) {
+                term.clearOutput(); // «Pulisci» durante il drenaggio finale
+                ++clears;
+            }
+        }
+        QVERIFY2(clears > 0, "Il test non ha raggiunto la fase di drenaggio.");
+        QVERIFY2(finished, "Dopo «Pulisci» durante il drenaggio la fine del processo non è mai arrivata!");
+        QCOMPARE(code, 0);
+        QVERIFY(!term.isRunning());
+    }
+
     void noAmbiguousWindowShortcuts()
     {
         MainWindow win;
