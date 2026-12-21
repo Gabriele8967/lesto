@@ -4,6 +4,7 @@
 #include "CodeLexer.h"
 
 #include <QAbstractTextDocumentLayout>
+#include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
@@ -214,7 +215,15 @@ QString renderInline(const QString &raw,
                                        .arg(pal.border.name(), pal.surfaceBg.name(), pal.fgMuted.name(),
                                             htmlEscape(alt.isEmpty() ? target : alt));
                         } else if (!abs.isEmpty() && QFileInfo(abs).isFile()) {
-                            const QString key = QStringLiteral("localimg:%1").arg(res.localImages.size());
+                            // Chiave legata al file (percorso + data di modifica), non alla posizione: cambiare il
+                            // percorso o modificare l'immagine cambia l'HTML del blocco e quindi lo ridisegna, e le
+                            // immagini dei rendering annidati (citazioni) non possono collidere con quelle esterne.
+                            const QByteArray id = QCryptographicHash::hash(
+                                (abs + QLatin1Char('\n') +
+                                 QString::number(QFileInfo(abs).lastModified().toMSecsSinceEpoch()))
+                                    .toUtf8(),
+                                QCryptographicHash::Sha1);
+                            const QString key = QStringLiteral("localimg:") + QString::fromLatin1(id.toHex().left(20));
                             res.localImages.insert(key, abs);
                             out += QStringLiteral("<img src=\"%1\" alt=\"%2\" />")
                                        .arg(key, htmlEscape(alt));

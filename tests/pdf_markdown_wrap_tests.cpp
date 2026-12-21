@@ -431,7 +431,7 @@ private slots:
         QVERIFY(html.contains(QStringLiteral("<pre class=\"code\">")));
         QVERIFY(html.contains(QStringLiteral("<span style=\"color:")));
         // Immagine locale inclusa, remota bloccata come segnaposto e zero script!
-        QVERIFY(html.contains(QStringLiteral("localimg:0")));
+        QVERIFY(html.contains(QStringLiteral("<img src=\"localimg:")));
         QCOMPARE(win.markdownPreview()->lastRemoteImagesBlocked(), 1);
         QVERIFY(html.contains(QStringLiteral("Immagine remota non caricata")));
         QVERIFY(!html.contains(QStringLiteral("<script>")));
@@ -828,7 +828,9 @@ private slots:
         }, 5000));
 
         const QString html = win.markdownPreview()->renderedHtml();
-        QVERIFY2(html.contains(QStringLiteral("<img src=\"localimg:0\"")),
+        const QRegularExpressionMatch imgKey =
+            QRegularExpression(QStringLiteral("<img src=\"(localimg:[0-9a-f]+)\"")).match(html);
+        QVERIFY2(imgKey.hasMatch(),
                  "L'immagine interna al progetto deve essere renderizzata!");
         QVERIFY2(html.count(QStringLiteral("Immagine esterna non caricata")) == 3,
                  qPrintable("Tutte e 3 le immagini esterne (../, assoluta, symlink) devono essere bloccate! HTML:\n" + html));
@@ -837,12 +839,12 @@ private slots:
 
         // Verifica caricamento effettivo della risorsa immagine nel browser (interna OK, esterna assente)
         const QVariant loadedInside =
-            win.markdownPreview()->browser()->loadResource(QTextDocument::ImageResource, QUrl(QStringLiteral("localimg:0")));
+            win.markdownPreview()->browser()->loadResource(QTextDocument::ImageResource, QUrl(imgKey.captured(1)));
         QVERIFY2(loadedInside.canConvert<QImage>() && !loadedInside.value<QImage>().isNull(),
                  "L'immagine locale consentita deve essere realmente caricata come QImage!");
         QCOMPARE(loadedInside.value<QImage>().pixelColor(0, 0), QColor(Qt::green));
         const QVariant loadedBlocked =
-            win.markdownPreview()->browser()->loadResource(QTextDocument::ImageResource, QUrl(QStringLiteral("localimg:1")));
+            win.markdownPreview()->browser()->loadResource(QTextDocument::ImageResource, QUrl(QStringLiteral("localimg:0000000000")));
         QVERIFY2(!loadedBlocked.isValid() || loadedBlocked.value<QImage>().isNull(),
                  "Nessuna immagine bloccata deve essere caricata!");
 
