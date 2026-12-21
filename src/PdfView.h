@@ -152,7 +152,9 @@ private:
         double openMs = 0;
         QVector<QSizeF> sizes; // punti tipografici
         QHash<int, QImage> images;
-        QHash<int, QSize> inflight; // pagina → dimensione richiesta
+        QHash<int, QImage> invertedImages; // cache pigra delle pagine invertite (evita ri-inversione ad ogni paint)
+        QHash<int, QSize> inflight;        // pagina → dimensione richiesta
+        qint64 cachedBytes = 0;            // contatore O(1) dei byte in images + invertedImages
 
         // Cache O(1)/O(log N) per layout su PDF con centinaia di pagine
         double layoutScale = -1.0;
@@ -178,6 +180,10 @@ private:
     void applyFitPage(const Doc &doc);
     void maybeSwap();
     void evict();
+    void pruneOffscreenStaleImages();
+    void insertDocImage(Doc &doc, int page, const QImage &image);
+    void removeDocImage(Doc &doc, int page);
+    void clearDocInvertedImages(Doc &doc);
     void bumpGeneration();
     void scrollToSearchHit(int index);
     void requestSelectionAt(int page, QPointF startPt, QPointF endPt);
@@ -237,5 +243,5 @@ private:
     QTimer m_manualScrollTimer;
 
     static constexpr int kGap = 12;
-    static constexpr qint64 kMemoryBudget = 96ll * 1024 * 1024;
+    static constexpr qint64 kMemoryBudget = 48ll * 1024 * 1024;
 };

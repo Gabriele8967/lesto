@@ -244,6 +244,11 @@ void PdfView::setInvertPages(bool invert)
     if (m_invertPages == invert)
         return;
     m_invertPages = invert;
+    if (!invert) {
+        clearDocInvertedImages(m_cur);
+        if (m_next)
+            clearDocInvertedImages(*m_next);
+    }
     viewport()->update();
 }
 
@@ -356,6 +361,41 @@ void PdfView::onOpened(int docId, const QVector<QSizeF> &sizes, const QString &e
     maybeSwap();
 }
 
+void PdfView::insertDocImage(Doc &doc, int page, const QImage &image)
+{
+    auto it = doc.images.find(page);
+    if (it != doc.images.end())
+        doc.cachedBytes -= it.value().sizeInBytes();
+    auto invIt = doc.invertedImages.find(page);
+    if (invIt != doc.invertedImages.end()) {
+        doc.cachedBytes -= invIt.value().sizeInBytes();
+        doc.invertedImages.erase(invIt);
+    }
+    doc.images.insert(page, image);
+    doc.cachedBytes += image.sizeInBytes();
+}
+
+void PdfView::removeDocImage(Doc &doc, int page)
+{
+    auto it = doc.images.find(page);
+    if (it != doc.images.end()) {
+        doc.cachedBytes -= it.value().sizeInBytes();
+        doc.images.erase(it);
+    }
+    auto invIt = doc.invertedImages.find(page);
+    if (invIt != doc.invertedImages.end()) {
+        doc.cachedBytes -= invIt.value().sizeInBytes();
+        doc.invertedImages.erase(invIt);
+    }
+}
+
+void PdfView::clearDocInvertedImages(Doc &doc)
+{
+    for (auto it = doc.invertedImages.constBegin(); it != doc.invertedImages.constEnd(); ++it)
+        doc.cachedBytes -= it.value().sizeInBytes();
+    doc.invertedImages.clear();
+}
+
 void PdfView::onRendered(int docId, int page, const QImage &image, quint64 generation, double ms)
 {
     Doc *d = nullptr;
@@ -368,7 +408,7 @@ void PdfView::onRendered(int docId, int page, const QImage &image, quint64 gener
     if (generation < m_generation->load(std::memory_order_relaxed))
         return;
     d->inflight.remove(page);
-    d->images.insert(page, image);
+    insertDocImage(*d, page, image);
     if (d == &m_cur) {
         evict();
         viewport()->update();
@@ -587,19 +627,30 @@ void PdfView::evict()
     for (int p : pages) {
         if (cachedImageBytes() <= kMemoryBudget || (p >= first && p <= last))
             break;
-        m_cur.images.remove(p);
+        removeDocImage(m_cur, p);
     }
+}
+
+void PdfView::pruneOffscreenStaleImages()
+{
+    if (!m_cur.id || m_cur.images.isEmpty())
+        return;
+    auto [first, last] = visibleRange(m_cur, verticalScrollBar()->value());
+    QVector<int> toDrop;
+    for (auto it = m_cur.images.constBegin(); it != m_cur.images.constEnd(); ++it) {
+        const int p = it.key();
+        if (p < first || p > last) {
+            if (p >= m_cur.sizes.size() || it.value().size() != pixelSizeFor(m_cur, p))
+                toDrop.push_back(p);
+        }
+    }
+    for (int p : toDrop)
+        removeDocImage(m_cur, p);
 }
 
 qint64 PdfView::cachedImageBytes() const
 {
-    qint64 total = 0;
-    for (const QImage &img : m_cur.images)
-        total += img.sizeInBytes();
-    if (m_next)
-        for (const QImage &img : m_next->images)
-            total += img.sizeInBytes();
-    return total;
+    return m_cur.cachedBytes + (m_next ? m_next->cachedBytes : 0);
 }
 
 bool PdfView::visiblePagesReady() const
@@ -699,6 +750,7 @@ void PdfView::setZoomFactor(double z)
     m_programmaticScroll = true;
     verticalScrollBar()->setValue(scrollYFor(m_cur, page, frac));
     m_programmaticScroll = false;
+    pruneOffscreenStaleImages();
     requestPages(m_cur, true);
     if (m_next)
         requestPages(*m_next, false);
@@ -715,6 +767,7 @@ void PdfView::setFitWidth()
     m_programmaticScroll = true;
     verticalScrollBar()->setValue(scrollYFor(m_cur, page, frac));
     m_programmaticScroll = false;
+    pruneOffscreenStaleImages();
     requestPages(m_cur, true);
     if (m_next)
         requestPages(*m_next, false);
@@ -731,6 +784,7 @@ void PdfView::setFitPage()
     m_programmaticScroll = true;
     verticalScrollBar()->setValue(scrollYFor(m_cur, page, 0.0));
     m_programmaticScroll = false;
+    pruneOffscreenStaleImages();
     requestPages(m_cur, true);
     if (m_next)
         requestPages(*m_next, false);
@@ -787,13 +841,9 @@ void PdfView::onSearchCompleted(int docId, quint64 searchGen, const QVector<PdfS
         return;
     }
     const int curPage = currentPage();
-    int best = 0;
-    for (int i = 0; i < m_searchHits.size(); ++i) {
-        if (m_searchHits[i].page >= curPage) {
-            best = i;
-            break;
-        }
-    }
+    auto it = std::lower_bound(m_searchHits.begin(), m_searchHits.end(), curPage,
+                               [](const PdfSearchHit &h, int page) { return h.page < page; });
+    const int best = (it != m_searchHits.end()) ? int(it - m_searchHits.begin()) : 0;
     scrollToSearchHit(best);
 }
 
@@ -939,6 +989,7 @@ void PdfView::resizeEvent(QResizeEvent *e)
         m_programmaticScroll = true;
         verticalScrollBar()->setValue(scrollYFor(m_cur, page, frac));
         m_programmaticScroll = false;
+        pruneOffscreenStaleImages();
     }
     requestPages(m_cur, true);
     if (m_next)
@@ -1080,14 +1131,24 @@ void PdfView::paintEvent(QPaintEvent *)
         auto it = m_cur.images.constFind(i);
         if (it != m_cur.images.constEnd()) {
             if (m_invertPages) {
-                QImage composed(it->size(), QImage::Format_RGB32);
-                composed.fill(Qt::white);
-                {
-                    QPainter cp(&composed);
-                    cp.drawImage(0, 0, *it);
+                auto invIt = m_cur.invertedImages.constFind(i);
+                if (invIt == m_cur.invertedImages.constEnd() || invIt->size() != it->size()) {
+                    QImage composed(it->size(), QImage::Format_RGB32);
+                    composed.fill(Qt::white);
+                    {
+                        QPainter cp(&composed);
+                        cp.drawImage(0, 0, *it);
+                    }
+                    composed.invertPixels(QImage::InvertRgb);
+                    if (invIt != m_cur.invertedImages.constEnd())
+                        m_cur.cachedBytes -= invIt->sizeInBytes();
+                    m_cur.invertedImages.insert(i, composed);
+                    m_cur.cachedBytes += composed.sizeInBytes();
+                    evict();
+                    invIt = m_cur.invertedImages.constFind(i);
                 }
-                composed.invertPixels(QImage::InvertRgb);
-                p.drawImage(r, composed);
+                if (invIt != m_cur.invertedImages.constEnd())
+                    p.drawImage(r, *invIt);
             } else {
                 p.fillRect(r, Qt::white);
                 p.drawImage(r, *it);
@@ -1096,23 +1157,26 @@ void PdfView::paintEvent(QPaintEvent *)
             p.fillRect(r, m_invertPages ? QColor("#181b20") : Qt::white);
         }
 
-        // Evidenziazione risultati ricerca nel PDF
+        // Evidenziazione risultati ricerca nel PDF — ricerca binaria O(log H + visibili)
         if (!m_searchHits.isEmpty()) {
-            const QColor allFill = pal.isDark ? QColor(227, 179, 65, 90) : QColor(234, 179, 8, 95);
-            const QColor curFill = pal.isDark ? QColor(249, 115, 22, 145) : QColor(234, 88, 12, 145);
-            for (int hi = 0; hi < m_searchHits.size(); ++hi) {
-                if (m_searchHits[hi].page != i)
-                    continue;
-                const bool isCur = (hi == m_searchIndex);
-                p.setPen(isCur ? QPen(QColor("#ea580c"), 1.5) : Qt::NoPen);
-                p.setBrush(isCur ? curFill : allFill);
-                for (const QRectF &pr : m_searchHits[hi].rects) {
-                    const QRectF sr(r.left() + pr.left() * m_scale, r.top() + pr.top() * m_scale,
-                                    qMax(4.0, pr.width() * m_scale), qMax(4.0, pr.height() * m_scale));
-                    p.drawRect(sr);
+            auto hitIt = std::lower_bound(m_searchHits.constBegin(), m_searchHits.constEnd(), i,
+                                          [](const PdfSearchHit &h, int page) { return h.page < page; });
+            if (hitIt != m_searchHits.constEnd() && hitIt->page == i) {
+                const QColor allFill = pal.isDark ? QColor(227, 179, 65, 90) : QColor(234, 179, 8, 95);
+                const QColor curFill = pal.isDark ? QColor(249, 115, 22, 145) : QColor(234, 88, 12, 145);
+                for (int hi = int(hitIt - m_searchHits.constBegin());
+                     hi < m_searchHits.size() && m_searchHits[hi].page == i; ++hi) {
+                    const bool isCur = (hi == m_searchIndex);
+                    p.setPen(isCur ? QPen(QColor("#ea580c"), 1.5) : Qt::NoPen);
+                    p.setBrush(isCur ? curFill : allFill);
+                    for (const QRectF &pr : m_searchHits[hi].rects) {
+                        const QRectF sr(r.left() + pr.left() * m_scale, r.top() + pr.top() * m_scale,
+                                        qMax(4.0, pr.width() * m_scale), qMax(4.0, pr.height() * m_scale));
+                        p.drawRect(sr);
+                    }
                 }
+                p.setBrush(Qt::NoBrush);
             }
-            p.setBrush(Qt::NoBrush);
         }
 
         // Evidenziazione selezione testo
