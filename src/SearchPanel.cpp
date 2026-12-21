@@ -9,18 +9,53 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMutex>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QThread>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <QWaitCondition>
 #include <QtConcurrent/QtConcurrentRun>
+
+#include <cstring>
+#include <thread>
+#include <vector>
 
 namespace {
 constexpr int kFilePathRole = Qt::UserRole + 1;
 constexpr int kLineRole = Qt::UserRole + 2;
 constexpr int kColRole = Qt::UserRole + 3;
 constexpr int kMaxMatches = 2000;
+
+inline unsigned char asciiLower(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+}
+
+int findLiteralBytes(const char *hay, int hayLen, const char *needle, int needleLen, int from, bool caseSens)
+{
+    if (needleLen <= 0 || from < 0 || from + needleLen > hayLen)
+        return -1;
+    if (caseSens) {
+        const void *hit = ::memmem(hay + from, size_t(hayLen - from), needle, size_t(needleLen));
+        return hit ? int(static_cast<const char *>(hit) - hay) : -1;
+    }
+    const unsigned char firstLow = asciiLower(static_cast<unsigned char>(needle[0]));
+    const int limit = hayLen - needleLen;
+    for (int i = from; i <= limit; ++i) {
+        if (asciiLower(static_cast<unsigned char>(hay[i])) != firstLow)
+            continue;
+        int j = 1;
+        while (j < needleLen &&
+               asciiLower(static_cast<unsigned char>(hay[i + j])) == static_cast<unsigned char>(needle[j]))
+            ++j;
+        if (j == needleLen)
+            return i;
+    }
+    return -1;
+}
 } // namespace
 
 SearchPanel::SearchPanel(QWidget *parent) : QWidget(parent)
@@ -148,6 +183,9 @@ void SearchPanel::cancelSearch()
             p->kill();
         }
     }
+    m_rgBuf.clear();
+    if (m_rgBuf.capacity() > 65536)
+        m_rgBuf.squeeze();
 }
 
 void SearchPanel::startSearch(const QString &query)
@@ -188,40 +226,43 @@ void SearchPanel::startSearch(const QString &query)
         auto parseLines = [this](const QByteArray &chunk, bool flushAll) {
             m_rgBuf.append(chunk);
             QVector<SearchMatch> batch;
-            for (;;) {
-                const int nl = m_rgBuf.indexOf('\n');
+            const int total = m_rgBuf.size();
+            const char *buf = m_rgBuf.constData();
+            int pos = 0;
+            while (pos < total) {
+                const int nl = m_rgBuf.indexOf('\n', pos);
                 if (nl < 0 && !flushAll)
                     break;
-                QByteArray raw = (nl >= 0) ? m_rgBuf.left(nl) : m_rgBuf;
-                if (nl >= 0)
-                    m_rgBuf.remove(0, nl + 1);
-                else
-                    m_rgBuf.clear();
-                if (raw.endsWith('\r'))
-                    raw.chop(1);
-                if (raw.isEmpty()) {
-                    if (nl < 0)
-                        break;
-                    continue;
+                int len = (nl >= 0 ? nl : total) - pos;
+                if (len > 0 && buf[pos + len - 1] == '\r')
+                    --len;
+                if (len > 0) {
+                    const QString line = QString::fromUtf8(buf + pos, len);
+                    // Formato --vimgrep: file:line:col:text
+                    const int c1 = line.indexOf(':');
+                    const int c2 = c1 > 0 ? line.indexOf(':', c1 + 1) : -1;
+                    const int c3 = c2 > 0 ? line.indexOf(':', c2 + 1) : -1;
+                    if (c1 > 0 && c2 > c1 && c3 > c2) {
+                        SearchMatch sm;
+                        sm.relPath = line.left(c1);
+                        if (sm.relPath.startsWith(QLatin1String("./")))
+                            sm.relPath = sm.relPath.mid(2);
+                        sm.line = line.mid(c1 + 1, c2 - c1 - 1).toInt();
+                        sm.col = line.mid(c2 + 1, c3 - c2 - 1).toInt();
+                        sm.preview = line.mid(c3 + 1).trimmed().left(200);
+                        batch.push_back(std::move(sm));
+                    }
                 }
-                const QString line = QString::fromUtf8(raw);
-                // Formato --vimgrep: file:line:col:text
-                const int c1 = line.indexOf(':');
-                const int c2 = c1 > 0 ? line.indexOf(':', c1 + 1) : -1;
-                const int c3 = c2 > 0 ? line.indexOf(':', c2 + 1) : -1;
-                if (c1 > 0 && c2 > c1 && c3 > c2) {
-                    SearchMatch sm;
-                    sm.relPath = line.left(c1);
-                    if (sm.relPath.startsWith(QLatin1String("./")))
-                        sm.relPath = sm.relPath.mid(2);
-                    sm.line = line.mid(c1 + 1, c2 - c1 - 1).toInt();
-                    sm.col = line.mid(c2 + 1, c3 - c2 - 1).toInt();
-                    sm.preview = line.mid(c3 + 1).trimmed().left(200);
-                    batch.push_back(sm);
-                }
-                if (nl < 0)
+                if (nl < 0) {
+                    pos = total;
                     break;
+                }
+                pos = nl + 1;
             }
+            if (pos >= total)
+                m_rgBuf.clear();
+            else if (pos > 0)
+                m_rgBuf.remove(0, pos);
             if (!batch.isEmpty())
                 appendMatches(batch);
         };
@@ -238,6 +279,8 @@ void SearchPanel::startSearch(const QString &query)
         });
         connect(proc, &QProcess::finished, this, [this, proc, parseLines] {
             parseLines(proc->readAllStandardOutput(), true);
+            if (m_rgBuf.capacity() > 65536)
+                m_rgBuf.squeeze();
             m_searching = false;
             m_stopBtn->hide();
             const QString resStr = (m_totalMatches == 1) ? tr("1 risultato") : tr("%1 risultati").arg(m_totalMatches);
@@ -251,21 +294,24 @@ void SearchPanel::startSearch(const QString &query)
         return;
     }
 
-    // Fallback asincrono C++ senza ripgrep
+    // Fallback asincrono C++ parallelo senza ripgrep (pre-filtro raw-byte + pool multi-thread)
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     m_cancelFlag = cancel;
     const QString root = m_rootPath;
+    const QString rootPrefix = root.endsWith('/') ? root : (root + '/');
     const bool caseSens = m_caseBox->isChecked();
     const bool useRegex = m_regexBox->isChecked();
     const bool wholeWord = m_wordBox->isChecked();
     QPointer<SearchPanel> self(this);
 
-    (void)QtConcurrent::run([self, root, q, caseSens, useRegex, wholeWord, cancel] {
+    (void)QtConcurrent::run([self, root, rootPrefix, q, caseSens, useRegex, wholeWord, cancel] {
         QString pattern = useRegex ? q : QRegularExpression::escape(q);
         if (wholeWord)
             pattern = QStringLiteral("\\b") + pattern + QStringLiteral("\\b");
-        QRegularExpression re(pattern, caseSens ? QRegularExpression::NoPatternOption : QRegularExpression::CaseInsensitiveOption);
-        if (!re.isValid()) {
+        const QRegularExpression::PatternOptions opts =
+            caseSens ? QRegularExpression::NoPatternOption : QRegularExpression::CaseInsensitiveOption;
+        const QRegularExpression reTest(pattern, opts);
+        if (!reTest.isValid()) {
             QMetaObject::invokeMethod(self, [self] {
                 if (self) {
                     self->m_searching = false;
@@ -277,52 +323,194 @@ void SearchPanel::startSearch(const QString &query)
             return;
         }
 
-        int found = 0;
-        QStringList pending{root};
-        QVector<SearchMatch> batch;
-        while (!pending.isEmpty() && !cancel->load() && found < kMaxMatches) {
-            const QString dir = pending.takeFirst();
-            QDirIterator di(dir, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot);
-            while (di.hasNext() && !cancel->load() && found < kMaxMatches) {
-                di.next();
-                const QFileInfo fi = di.fileInfo();
-                if (fi.isDir()) {
-                    if (!FileExplorer::isExcludedDirName(fi.fileName()))
-                        pending << fi.absoluteFilePath();
-                    continue;
-                }
-                if (fi.size() > 2 * 1024 * 1024)
-                    continue;
-                QFile f(fi.absoluteFilePath());
-                if (!f.open(QIODevice::ReadOnly))
-                    continue;
-                const QByteArray bytes = f.readAll();
-                if (bytes.contains('\0'))
-                    continue; // binario
-                const QString rel = QDir(root).relativeFilePath(fi.absoluteFilePath());
-                const QStringList lines = QString::fromUtf8(bytes).split('\n');
-                for (int i = 0; i < lines.size() && found < kMaxMatches; ++i) {
-                    auto m = re.match(lines.at(i));
-                    if (m.hasMatch()) {
-                        batch.push_back({rel, i + 1, int(m.capturedStart(0)) + 1, lines.at(i).trimmed().left(200)});
-                        ++found;
-                        if (batch.size() >= 40) {
-                            QVector<SearchMatch> send = std::move(batch);
-                            batch.clear();
-                            QMetaObject::invokeMethod(self, [self, send] {
-                                if (self && self->m_searching)
-                                    self->appendMatches(send);
-                            }, Qt::QueuedConnection);
-                        }
-                    }
+        // Pre-filtro velocissimo sui byte grezzi per ricerche letterali (evita decode UTF-16 e split sui file senza match)
+        const QByteArray rawNeedle = (!useRegex) ? (caseSens ? q.toUtf8() : q.toLower().toUtf8()) : QByteArray{};
+        bool asciiNeedle = !rawNeedle.isEmpty();
+        if (!caseSens) {
+            for (unsigned char ch : rawNeedle) {
+                if (ch >= 0x80) {
+                    asciiNeedle = false;
+                    break;
                 }
             }
         }
-        QMetaObject::invokeMethod(self, [self, batch] {
-            if (!self)
+        const bool canBytePrefilter = !rawNeedle.isEmpty() && (caseSens || asciiNeedle);
+
+        QMutex queueMutex;
+        QWaitCondition queueCv;
+        QStringList dirQueue{root};
+        int activeWorkers = 0;
+        std::atomic<int> totalFound{0};
+
+        const int workerCount = qBound(2, QThread::idealThreadCount(), 8);
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount);
+
+        auto workerFn = [&] {
+            const QRegularExpression localRe(pattern, opts);
+            QVector<SearchMatch> batch;
+            batch.reserve(40);
+            auto flushBatch = [&] {
+                if (batch.isEmpty())
+                    return;
+                QVector<SearchMatch> send = std::move(batch);
+                batch.clear();
+                batch.reserve(40);
+                QMetaObject::invokeMethod(self, [self, cancel, send = std::move(send)] {
+                    if (self && self->m_searching && !cancel->load(std::memory_order_relaxed))
+                        self->appendMatches(send);
+                }, Qt::QueuedConnection);
+            };
+
+            for (;;) {
+                QString dir;
+                {
+                    QMutexLocker lk(&queueMutex);
+                    while (dirQueue.isEmpty() && activeWorkers > 0 &&
+                           !cancel->load(std::memory_order_relaxed) &&
+                           totalFound.load(std::memory_order_relaxed) < kMaxMatches) {
+                        queueCv.wait(&queueMutex, 20);
+                    }
+                    if (cancel->load(std::memory_order_relaxed) ||
+                        totalFound.load(std::memory_order_relaxed) >= kMaxMatches ||
+                        dirQueue.isEmpty()) {
+                        queueCv.wakeAll();
+                        break;
+                    }
+                    dir = dirQueue.takeLast();
+                    ++activeWorkers;
+                }
+
+                QStringList subdirs;
+                QDirIterator di(dir, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot);
+                while (di.hasNext() && !cancel->load(std::memory_order_relaxed) &&
+                       totalFound.load(std::memory_order_relaxed) < kMaxMatches) {
+                    di.next();
+                    const QFileInfo fi = di.fileInfo();
+                    if (fi.isDir()) {
+                        if (!FileExplorer::isExcludedDirName(fi.fileName()))
+                            subdirs << fi.absoluteFilePath();
+                        continue;
+                    }
+                    if (fi.size() <= 0 || fi.size() > 2 * 1024 * 1024)
+                        continue;
+                    QFile f(fi.absoluteFilePath());
+                    if (!f.open(QIODevice::ReadOnly))
+                        continue;
+                    const QByteArray bytes = f.readAll();
+                    const int bLen = bytes.size();
+                    const char *bData = bytes.constData();
+                    if (std::memchr(bData, '\0', size_t(qMin(bLen, 8192))) != nullptr)
+                        continue; // binario
+
+                    if (canBytePrefilter) {
+                        int hitPos = findLiteralBytes(bData, bLen, rawNeedle.constData(), rawNeedle.size(), 0, caseSens);
+                        if (hitPos < 0)
+                            continue;
+                        const QString abs = fi.absoluteFilePath();
+                        const QString rel = abs.startsWith(rootPrefix) ? abs.mid(rootPrefix.size())
+                                                                       : QDir(root).relativeFilePath(abs);
+                        int lineNum = 1;
+                        int countedUpTo = 0;
+                        while (hitPos >= 0 && totalFound.load(std::memory_order_relaxed) < kMaxMatches &&
+                               !cancel->load(std::memory_order_relaxed)) {
+                            // Trova i confini della riga contenente hitPos
+                            int lineStart = hitPos;
+                            while (lineStart > 0 && bData[lineStart - 1] != '\n')
+                                --lineStart;
+                            int lineEnd = hitPos;
+                            while (lineEnd < bLen && bData[lineEnd] != '\n')
+                                ++lineEnd;
+                            for (int k = countedUpTo; k < lineStart; ++k)
+                                if (bData[k] == '\n')
+                                    ++lineNum;
+                            countedUpTo = lineStart;
+
+                            int cleanEnd = lineEnd;
+                            if (cleanEnd > lineStart && bData[cleanEnd - 1] == '\r')
+                                --cleanEnd;
+                            const QString lineStr = QString::fromUtf8(bData + lineStart, cleanEnd - lineStart);
+                            int col1 = 1;
+                            bool matched = true;
+                            if (wholeWord) {
+                                const auto m = localRe.match(lineStr);
+                                matched = m.hasMatch();
+                                if (matched)
+                                    col1 = int(m.capturedStart(0)) + 1;
+                            } else {
+                                col1 = QString::fromUtf8(bData + lineStart, hitPos - lineStart).size() + 1;
+                            }
+                            if (matched) {
+                                if (totalFound.fetch_add(1, std::memory_order_relaxed) < kMaxMatches) {
+                                    batch.push_back({rel, lineNum, col1, lineStr.trimmed().left(200)});
+                                    if (batch.size() >= 40)
+                                        flushBatch();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if (lineEnd >= bLen)
+                                break;
+                            hitPos = findLiteralBytes(bData, bLen, rawNeedle.constData(), rawNeedle.size(),
+                                                      lineEnd + 1, caseSens);
+                        }
+                        continue;
+                    }
+
+                    // Percorso regex o letterale Unicode case-insensitive: scansione righe senza QStringList
+                    const QString abs = fi.absoluteFilePath();
+                    const QString rel = abs.startsWith(rootPrefix) ? abs.mid(rootPrefix.size())
+                                                                   : QDir(root).relativeFilePath(abs);
+                    int lineStart = 0;
+                    int lineNum = 1;
+                    while (lineStart <= bLen && totalFound.load(std::memory_order_relaxed) < kMaxMatches &&
+                           !cancel->load(std::memory_order_relaxed)) {
+                        const void *nlPtr = std::memchr(bData + lineStart, '\n', size_t(bLen - lineStart));
+                        const int lineEnd = nlPtr ? int(static_cast<const char *>(nlPtr) - bData) : bLen;
+                        int cleanEnd = lineEnd;
+                        if (cleanEnd > lineStart && bData[cleanEnd - 1] == '\r')
+                            --cleanEnd;
+                        if (cleanEnd > lineStart) {
+                            const QString lineStr = QString::fromUtf8(bData + lineStart, cleanEnd - lineStart);
+                            const auto m = localRe.match(lineStr);
+                            if (m.hasMatch()) {
+                                if (totalFound.fetch_add(1, std::memory_order_relaxed) < kMaxMatches) {
+                                    batch.push_back({rel, lineNum, int(m.capturedStart(0)) + 1, lineStr.trimmed().left(200)});
+                                    if (batch.size() >= 40)
+                                        flushBatch();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if (!nlPtr)
+                            break;
+                        lineStart = lineEnd + 1;
+                        ++lineNum;
+                    }
+                }
+
+                {
+                    QMutexLocker lk(&queueMutex);
+                    if (!subdirs.isEmpty() && !cancel->load(std::memory_order_relaxed) &&
+                        totalFound.load(std::memory_order_relaxed) < kMaxMatches) {
+                        dirQueue.append(subdirs);
+                    }
+                    --activeWorkers;
+                    queueCv.wakeAll();
+                }
+            }
+            flushBatch();
+        };
+
+        for (int w = 0; w < workerCount; ++w)
+            workers.emplace_back(workerFn);
+        for (auto &t : workers)
+            t.join();
+
+        QMetaObject::invokeMethod(self, [self, cancel] {
+            if (!self || cancel->load(std::memory_order_relaxed))
                 return;
-            if (!batch.isEmpty() && self->m_searching)
-                self->appendMatches(batch);
             self->m_searching = false;
             self->m_stopBtn->hide();
             const QString resStr = (self->m_totalMatches == 1) ? tr("1 risultato") : tr("%1 risultati").arg(self->m_totalMatches);

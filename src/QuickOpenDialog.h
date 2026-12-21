@@ -4,6 +4,11 @@
 #include <QPointer>
 #include <QProcess>
 #include <QStringList>
+#include <QTimer>
+#include <QVector>
+
+#include <atomic>
+#include <memory>
 
 class QLabel;
 class QLineEdit;
@@ -28,23 +33,34 @@ signals:
 
 protected:
     bool eventFilter(QObject *obj, QEvent *e) override;
+    void hideEvent(QHideEvent *e) override;
 
 private:
+    struct FileEntry {
+        QString relPath;
+        QString lowerPath;
+        int fileNamePos = 0; // indice subito dopo l'ultimo '/' (0 se nella radice)
+    };
+
+    static int matchEntryScore(const FileEntry &entry, const QString &lowQuery, const QStringList &tokens);
     void startIndexing();
     void stopIndexing();
+    void releaseIndexMemory();
     void appendFilesBatch(const QStringList &relPaths);
     void updateResults();
     void acceptCurrent();
 
     QString m_rootDir;
-    QStringList m_allFiles;
+    QVector<FileEntry> m_allFiles;
     QString m_selectedPath;
     bool m_indexing = false;
+    bool m_capped = false;
     QByteArray m_rgBuffer;
 
     QLineEdit *m_input = nullptr;
     QListWidget *m_list = nullptr;
     QLabel *m_status = nullptr;
+    QTimer m_updateTimer;
     QPointer<QProcess> m_rgProc;
     std::shared_ptr<std::atomic<bool>> m_cancelFlag;
 };

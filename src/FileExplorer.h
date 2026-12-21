@@ -2,6 +2,7 @@
 
 #include <QCollator>
 #include <QFileSystemWatcher>
+#include <QHash>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -105,6 +106,7 @@ private:
                                 const QString &selectAfter = {});
     void enqueueBatchJob(BatchJob job);
     void processNextBatchChunk();
+    void unregisterSubtree(QTreeWidgetItem *item);
     QTreeWidgetItem *findItemByPath(const QString &absPath) const;
     void onItemExpanded(QTreeWidgetItem *item);
     void onItemCollapsed(QTreeWidgetItem *item);
@@ -127,6 +129,7 @@ private:
     QVector<BatchJob> m_pendingBatches;
     bool m_batchScheduled = false;
     QSet<QString> m_wantedExpanded;
+    QHash<QString, QTreeWidgetItem *> m_itemByPath;
 
     QLabel *m_titleLabel = nullptr;
     QLabel *m_dropBanner = nullptr;

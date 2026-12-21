@@ -1,4 +1,5 @@
 #include "FileExplorer.h"
+#include "Clock.h"
 #include "Icons.h"
 
 #include "ItalianDialogs.h"
@@ -285,6 +286,7 @@ void FileExplorer::setRootPath(const QString &dirPath)
         m_watchedDirs.clear();
     }
     m_tree->clear();
+    m_itemByPath.clear();
     if (m_rootPath.isEmpty()) {
         m_titleLabel->setText(tr("FILE"));
         return;
@@ -400,17 +402,22 @@ QVector<FileExplorer::ScannedEntry> FileExplorer::scanDirectoryWorker(const QStr
     return out;
 }
 
+void FileExplorer::unregisterSubtree(QTreeWidgetItem *item)
+{
+    if (!item)
+        return;
+    const QString path = item->data(0, kPathRole).toString();
+    if (!path.isEmpty() && m_itemByPath.value(path) == item)
+        m_itemByPath.remove(path);
+    for (int i = 0; i < item->childCount(); ++i)
+        unregisterSubtree(item->child(i));
+}
+
 QTreeWidgetItem *FileExplorer::findItemByPath(const QString &absPath) const
 {
     if (absPath.isEmpty())
         return nullptr;
-    QTreeWidgetItemIterator it(m_tree);
-    while (*it) {
-        if ((*it)->data(0, kPathRole).toString() == absPath)
-            return *it;
-        ++it;
-    }
-    return nullptr;
+    return m_itemByPath.value(absPath, nullptr);
 }
 
 void FileExplorer::enqueueBatchJob(BatchJob job)
@@ -425,7 +432,9 @@ void FileExplorer::enqueueBatchJob(BatchJob job)
 void FileExplorer::processNextBatchChunk()
 {
     m_batchScheduled = false;
-    constexpr int kBatchSize = 150; // #24: lotti limitati per mantenere la GUI reattiva (< 16 ms)!
+    constexpr int kSubBatchSize = 60;
+    constexpr double kTickBudgetMs = 6.0; // budget temporale stretto per mantenere la GUI reattiva (< 16 ms)
+    const double tickStart = Clock::nowMs();
 
     while (!m_pendingBatches.isEmpty()) {
         BatchJob &job = m_pendingBatches.first();
@@ -450,37 +459,47 @@ void FileExplorer::processNextBatchChunk()
 
         m_tree->setUpdatesEnabled(false);
         if (!job.cleared) {
-            if (!parentItem)
+            if (!parentItem) {
                 m_tree->clear();
-            else
-                parentItem->takeChildren();
+                m_itemByPath.clear();
+            } else {
+                const QList<QTreeWidgetItem *> old = parentItem->takeChildren();
+                for (QTreeWidgetItem *ch : old)
+                    unregisterSubtree(ch);
+                qDeleteAll(old);
+            }
             job.cleared = true;
         }
 
-        const int endIdx = qMin(job.nextIndex + kBatchSize, int(job.entries.size()));
-        QList<QTreeWidgetItem *> chunk;
-        chunk.reserve(endIdx - job.nextIndex);
-        for (int i = job.nextIndex; i < endIdx; ++i) {
-            const ScannedEntry &e = job.entries.at(i);
-            auto *item = new QTreeWidgetItem;
-            item->setText(0, e.label);
-            item->setIcon(0, e.isDir ? dirIcon : fileIcon);
-            item->setData(0, kPathRole, e.absPath);
-            item->setData(0, kIsDirRole, e.isDir);
-            if (e.isDir) {
-                item->setData(0, kLoadedRole, false);
-                item->setChildIndicatorPolicy(QTreeWidgetItem::ShowIndicator);
+        while (job.nextIndex < job.entries.size()) {
+            const int endIdx = qMin(job.nextIndex + kSubBatchSize, int(job.entries.size()));
+            QList<QTreeWidgetItem *> chunk;
+            chunk.reserve(endIdx - job.nextIndex);
+            for (int i = job.nextIndex; i < endIdx; ++i) {
+                const ScannedEntry &e = job.entries.at(i);
+                auto *item = new QTreeWidgetItem;
+                item->setText(0, e.label);
+                item->setIcon(0, e.isDir ? dirIcon : fileIcon);
+                item->setData(0, kPathRole, e.absPath);
+                item->setData(0, kIsDirRole, e.isDir);
+                if (e.isDir) {
+                    item->setData(0, kLoadedRole, false);
+                    item->setChildIndicatorPolicy(QTreeWidgetItem::ShowIndicator);
+                }
+                item->setToolTip(0, e.absPath);
+                m_itemByPath.insert(e.absPath, item);
+                chunk.append(item);
             }
-            item->setToolTip(0, e.absPath);
-            chunk.append(item);
+            if (!chunk.isEmpty()) {
+                if (parentItem)
+                    parentItem->addChildren(chunk);
+                else
+                    m_tree->addTopLevelItems(chunk);
+            }
+            job.nextIndex = endIdx;
+            if (Clock::nowMs() - tickStart >= kTickBudgetMs)
+                break;
         }
-        if (!chunk.isEmpty()) {
-            if (parentItem)
-                parentItem->addChildren(chunk);
-            else
-                m_tree->addTopLevelItems(chunk);
-        }
-        job.nextIndex = endIdx;
         m_tree->setUpdatesEnabled(true);
 
         if (job.nextIndex < job.entries.size()) {
