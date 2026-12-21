@@ -197,6 +197,12 @@ private:
     int m_pendingScrollTotalLines = 0;
     bool m_pendingScrollAtBottom = false;
 
+    // Posizione salvata prima di un cambio tema / deduplicazione applyTheme()
+    QString m_appliedThemeKey;
+    bool m_savedRestoreValid = false;
+    bool m_savedRestoreAtBottom = false;
+    double m_savedRestoreRatio = 0.0;
+
     QString m_lastHtml;
     int m_lastRemoteBlocked = 0;
     bool m_syncingScroll = false;

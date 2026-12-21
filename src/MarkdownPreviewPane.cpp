@@ -65,6 +65,16 @@ QFont markdownBaseFont()
     return f;
 }
 
+void flushDocumentScrollRange(QTextDocument *doc)
+{
+    if (!doc)
+        return;
+    if (QAbstractTextDocumentLayout *lay = doc->documentLayout()) {
+        const QSizeF sz = lay->documentSize();
+        emit lay->documentSizeChanged(sz);
+    }
+}
+
 QString htmlEscape(const QString &s)
 {
     QString out;
@@ -884,12 +894,19 @@ MarkdownPreviewPane::MarkdownPreviewPane(QWidget *parent) : QWidget(parent)
     m_browser->setFont(markdownBaseFont());
     connect(m_browser, &QTextBrowser::anchorClicked, this, &MarkdownPreviewPane::onAnchorClicked);
     connect(m_browser->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int val) {
-        if (m_syncingScroll)
+        if (m_syncingScroll || m_bgLayoutActive)
             return;
-        m_bgRestoreScroll = false;
         const int maxV = m_browser->verticalScrollBar()->maximum();
         if (maxV > 0)
             emit scrolledToFraction(double(val) / double(maxV));
+    });
+    connect(m_browser->verticalScrollBar(), &QScrollBar::actionTriggered, this, [this](int) {
+        if (!m_syncingScroll) {
+            m_bgRestoreScroll = false;
+            m_stagingRestoreScroll = false;
+            m_savedRestoreValid = false;
+            m_pendingScrollValid = false;
+        }
     });
     root->addWidget(m_browser, 1);
 
@@ -1014,6 +1031,7 @@ void MarkdownPreviewPane::clear()
     m_headingSlugs.clear();
     m_totalSourceLines = 0;
     m_pendingScrollValid = false;
+    m_savedRestoreValid = false;
     m_browser->setAllowedLocalImages({});
     m_browser->setStagingLocalImages({});
     m_browser->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -1309,7 +1327,7 @@ bool MarkdownPreviewPane::tryPatchInPlace(quint64 revision, MarkdownRenderResult
     if (wasAtBottom) {
         if (doc->blockCount() > 0) {
             (void)doc->documentLayout()->blockBoundingRect(doc->lastBlock());
-            (void)doc->documentLayout()->documentSize();
+            flushDocumentScrollRange(doc);
         }
         sb->setValue(sb->maximum());
     } else if (prevVal > 0) {
@@ -1348,6 +1366,7 @@ void MarkdownPreviewPane::onRenderReady(quint64 gen, quint64 revision, MarkdownR
         m_renderedCss = res.css;
         m_renderedChunks.clear();
         m_pendingScrollValid = false;
+        m_savedRestoreValid = false;
         m_browser->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         m_lastHtml = res.html;
         m_headingSlugs = std::move(res.headingSlugs);
@@ -1382,16 +1401,39 @@ void MarkdownPreviewPane::onRenderReady(quint64 gen, quint64 revision, MarkdownR
         return;
 
     // Altrimenti (apertura iniziale, cambio tema o modifica massiva > 8 chunk):
-    // fase 1 costruisce SafeStagingDocument a fette <= 4,5 ms, poi fase 2 completa il layout off-screen.
+    // fase 1 costruisce SafeStagingDocument a fette <= 3,5 ms, poi fase 2 completa il layout.
+    // Preserva l'eventuale posizione di lettura già salvata (es. cambio tema o rebuild interrotto).
+    bool restoreScroll = false;
+    bool restoreAtBottom = false;
+    double restoreRatio = 0.0;
+    if (m_savedRestoreValid) {
+        restoreScroll = true;
+        restoreAtBottom = m_savedRestoreAtBottom;
+        restoreRatio = m_savedRestoreRatio;
+        m_savedRestoreValid = false;
+    } else if (m_stagingRestoreScroll) {
+        restoreScroll = true;
+        restoreAtBottom = m_stagingRestoreAtBottom;
+        restoreRatio = m_stagingRestoreRatio;
+    } else if (m_bgRestoreScroll) {
+        restoreScroll = true;
+        restoreAtBottom = m_bgRestoreAtBottom;
+        restoreRatio = m_bgRestoreRatio;
+    } else {
+        QScrollBar *sb = m_browser->verticalScrollBar();
+        const int prevVal = sb->value();
+        const int prevMax = sb->maximum();
+        restoreScroll = (prevVal > 0 && prevMax > 0);
+        restoreAtBottom = (prevMax > 0 && prevVal >= prevMax - 8);
+        restoreRatio = (prevMax > 0) ? double(prevVal) / double(prevMax) : 0.0;
+    }
+
     cancelStaging();
     stopBackgroundLayout();
 
-    QScrollBar *sb = m_browser->verticalScrollBar();
-    const int prevVal = sb->value();
-    const int prevMax = sb->maximum();
-    m_stagingRestoreScroll = (prevVal > 0 && prevMax > 0);
-    m_stagingRestoreAtBottom = (prevMax > 0 && prevVal >= prevMax - 6);
-    m_stagingRestoreRatio = (prevMax > 0) ? double(prevVal) / double(prevMax) : 0.0;
+    m_stagingRestoreScroll = restoreScroll;
+    m_stagingRestoreAtBottom = restoreAtBottom;
+    m_stagingRestoreRatio = restoreRatio;
 
     m_stagingGen = gen;
     m_stagingRev = revision;
@@ -1560,8 +1602,11 @@ void MarkdownPreviewPane::pumpBackgroundLayout()
     }
 
     m_bgLayoutActive = false;
-    // Tutti i blocchi sono già impaginati: documentSize() aggiorna subito sb->maximum() in < 0,2 ms!
-    (void)lay->documentSize();
+    // Tutti i blocchi sono già impaginati: notifica subito QTextBrowser così sb->maximum()
+    // è aggiornato in modo sincrono senza attendere il timer differito interno di Qt.
+    m_syncingScroll = true;
+    flushDocumentScrollRange(doc);
+    m_syncingScroll = false;
     if (m_pendingScrollValid) {
         const int line0 = m_pendingScrollLine0;
         const int totalLines = m_pendingScrollTotalLines;
@@ -1599,7 +1644,7 @@ void MarkdownPreviewPane::scrollToSourceLine(int line0, int totalLines, bool atB
     if (atBottom || (totalLines > 1 && line0 >= totalLines - 1)) {
         if (doc->blockCount() > 0) {
             (void)doc->documentLayout()->blockBoundingRect(doc->lastBlock());
-            (void)doc->documentLayout()->documentSize();
+            flushDocumentScrollRange(doc);
             if (m_bgLayoutActive)
                 m_bgLayoutBlockIdx = doc->blockCount();
         }
@@ -1632,7 +1677,7 @@ void MarkdownPreviewPane::scrollToSourceLine(int line0, int totalLines, bool atB
             const int targetY = int(std::lround(br.top()));
             int maxV = sb->maximum();
             if (maxV < targetY) {
-                (void)doc->documentLayout()->documentSize();
+                flushDocumentScrollRange(doc);
                 if (m_bgLayoutActive)
                     m_bgLayoutBlockIdx = doc->blockCount();
                 maxV = sb->maximum();
@@ -1715,6 +1760,33 @@ void MarkdownPreviewPane::onAnchorClicked(const QUrl &url)
 void MarkdownPreviewPane::applyTheme()
 {
     const ThemePalette &p = ThemeManager::instance().palette();
+    const QString themeKey = QStringLiteral("%1|%2|%3|%4|%5|%6|%7")
+                                 .arg(p.bg.name(), p.fg.name(), p.border.name(), p.accentText.name(),
+                                      p.surfaceBg.name(), p.panelBg.name(), p.fgMuted.name());
+    if (themeKey == m_appliedThemeKey)
+        return;
+
+    // Salva la posizione di lettura prima che setStyleSheet possa alterare la geometria della barra.
+    if (m_browser && !m_savedRestoreValid) {
+        if (m_stagingRestoreScroll) {
+            m_savedRestoreValid = true;
+            m_savedRestoreAtBottom = m_stagingRestoreAtBottom;
+            m_savedRestoreRatio = m_stagingRestoreRatio;
+        } else if (m_bgRestoreScroll) {
+            m_savedRestoreValid = true;
+            m_savedRestoreAtBottom = m_bgRestoreAtBottom;
+            m_savedRestoreRatio = m_bgRestoreRatio;
+        } else {
+            QScrollBar *sb = m_browser->verticalScrollBar();
+            if (sb && sb->maximum() > 0 && sb->value() > 0) {
+                m_savedRestoreValid = true;
+                m_savedRestoreAtBottom = (sb->value() >= sb->maximum() - 8);
+                m_savedRestoreRatio = double(sb->value()) / double(sb->maximum());
+            }
+        }
+    }
+
+    m_appliedThemeKey = themeKey;
     m_header->setStyleSheet(QStringLiteral(
                                 "QWidget#MarkdownHeader { background: %1; border-bottom: 1px solid %2; }"
                                 "QWidget#MarkdownHeader QLabel { color: %3; font-size: 12px; }")

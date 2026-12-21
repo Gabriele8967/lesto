@@ -1695,6 +1695,8 @@ bool LatexEditor::isScrolledToBottom() const
     const int lineCount = lines();
     if (lineCount <= 1)
         return true;
+    if (const QScrollBar *sb = verticalScrollBar(); sb && sb->maximum() > 0 && sb->value() >= sb->maximum() - 1)
+        return true;
     const int firstVis = int(sci(SCI_GETFIRSTVISIBLELINE));
     const int onScreen = qMax(1, int(sci(SCI_LINESONSCREEN)));
     const int lastVis = int(sci(SCI_VISIBLEFROMDOCLINE, lineCount - 1)) +

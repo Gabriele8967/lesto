@@ -28,6 +28,8 @@
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QTextBlock>
+#include <QTextDocument>
 #include <QUrl>
 #include <QtTest/QtTest>
 
@@ -465,32 +467,95 @@ private slots:
         win.setViewMode(MainWindow::ViewMode::Split);
         QVERIFY(win.markdownPreview()->isVisible());
 
-        // Markdown di 5.000 righe modificato in continuo: digitazione fluida + aggiornamento live + tema chiaro/scuro
+        // Markdown di 5.000 sezioni (10.000 righe) modificato in continuo: aggiornamento live in-place,
+        // navigazione #slug, scorrimento fino in fondo, aggiunta in coda e cambio tema chiaro/scuro.
         QStringList bigMd;
         bigMd.reserve(5000);
         for (int i = 0; i < 5000; ++i)
             bigMd << QStringLiteral("## Sezione %1\nParagrafo con **testo** numero %1.").arg(i);
+        QSignalSpy fullSpy(win.markdownPreview(), &MarkdownPreviewPane::previewUpdated);
         win.editor()->setText(bigMd.join('\n'));
         QVERIFY(spinUntil([&] {
-            return win.markdownPreview()->renderedHtml().contains(QStringLiteral("Sezione 4999"));
+            return fullSpy.count() >= 1 &&
+                   win.markdownPreview()->renderedHtml().contains(QStringLiteral("Sezione 4999"));
         }, 8000));
+        QTextDocument *liveDoc = win.markdownPreview()->browser()->document();
+        QVERIFY(liveDoc != nullptr);
+        QVERIFY(liveDoc->lastBlock().text().contains(QStringLiteral("4999")));
 
-        // Scorrimento sincronizzato + modifica continua
+        // Scorrimento sincronizzato + navigazione interna #slug senza <a name>
         win.editor()->scrollToDocLine(2500);
         QCoreApplication::processEvents();
-        QVERIFY(win.markdownPreview()->browser()->verticalScrollBar()->value() > 0);
+        const int sbAt2500 = win.markdownPreview()->browser()->verticalScrollBar()->value();
+        QVERIFY(sbAt2500 > 0);
+        emit win.markdownPreview()->browser()->anchorClicked(QUrl(QStringLiteral("#sezione-4000")));
+        QCoreApplication::processEvents();
+        QVERIFY2(win.markdownPreview()->browser()->verticalScrollBar()->value() > sbAt2500,
+                 "Il clic su #sezione-4000 non ha fatto scorrere l'anteprima in avanti!");
 
+        // Modifica live in testa: diff-patch in-place sullo stesso QTextDocument
+        fullSpy.clear();
         win.editor()->setCursorPosition(0, 0);
+        win.editor()->scrollToDocLine(0);
         win.editor()->setFocus();
         QTest::keyClicks(win.editor(), "MOD_LIVE_5000 ");
         QVERIFY(spinUntil([&] {
-            return win.markdownPreview()->renderedHtml().contains(QStringLiteral("MOD_LIVE_5000"));
+            return fullSpy.count() >= 1 &&
+                   win.markdownPreview()->renderedHtml().contains(QStringLiteral("MOD_LIVE_5000"));
         }, 5000));
+        QCOMPARE(win.markdownPreview()->browser()->document(), liveDoc);
+        QVERIFY(liveDoc->firstBlock().text().contains(QStringLiteral("MOD_LIVE_5000")));
 
-        ThemeManager::instance().setMode(ThemeManager::Mode::Light);
+        // Scorrimento fino in fondo + aggiunta in coda (scenario m5.sh): resta in fondo in-place
+        const int lastLine = qMax(0, win.editor()->lines() - 1);
+        win.editor()->setCursorPosition(lastLine, win.editor()->text(lastLine).size());
+        win.editor()->scrollToDocLine(lastLine);
         QCoreApplication::processEvents();
-        ThemeManager::instance().setMode(ThemeManager::Mode::Dark);
-        QCoreApplication::processEvents();
+        QScrollBar *mdSb = win.markdownPreview()->browser()->verticalScrollBar();
+        QVERIFY2(mdSb->maximum() > 0 && mdSb->value() >= mdSb->maximum() - 8,
+                 "Lo scorrimento a fine documento non ha raggiunto il fondo dell'anteprima!");
+
+        fullSpy.clear();
+        QTest::keyClick(win.editor(), Qt::Key_Return);
+        QTest::keyClicks(win.editor(), "## ULTIMA_SEZIONE_5000");
+        QVERIFY(spinUntil([&] {
+            return fullSpy.count() >= 1 &&
+                   win.markdownPreview()->renderedHtml().contains(QStringLiteral("ULTIMA_SEZIONE_5000"));
+        }, 5000));
+        QCOMPARE(win.markdownPreview()->browser()->document(), liveDoc);
+        QVERIFY(liveDoc->lastBlock().text().contains(QStringLiteral("ULTIMA_SEZIONE_5000")));
+        QVERIFY2(mdSb->value() >= mdSb->maximum() - 8,
+                 "Dopo l'aggiunta in coda l'anteprima ha perso la posizione a fine documento!");
+
+        // Cambio tema chiaro/scuro: rebuild incrementale pulito con posizione di lettura preservata
+        const ThemeManager::Mode origMode = ThemeManager::instance().mode();
+        const ThemeManager::Mode otherMode =
+            (origMode == ThemeManager::Mode::Light) ? ThemeManager::Mode::Dark : ThemeManager::Mode::Light;
+        fullSpy.clear();
+        ThemeManager::instance().setMode(otherMode);
+        QVERIFY(spinUntil([&] { return fullSpy.count() >= 1; }, 5000));
+        QVERIFY(win.markdownPreview()->browser()->document()->lastBlock().text().contains(
+            QStringLiteral("ULTIMA_SEZIONE_5000")));
+        QVERIFY2(mdSb->maximum() > 0 && mdSb->value() >= mdSb->maximum() - 8,
+                 qPrintable(QStringLiteral("Dopo cambio tema 1: val=%1 max=%2 edTop=%3 edLines=%4 edBottom=%5")
+                                .arg(mdSb->value())
+                                .arg(mdSb->maximum())
+                                .arg(win.editor()->firstVisibleDocLine())
+                                .arg(win.editor()->lines())
+                                .arg(win.editor()->isScrolledToBottom())));
+
+        fullSpy.clear();
+        ThemeManager::instance().setMode(origMode);
+        QVERIFY(spinUntil([&] { return fullSpy.count() >= 1; }, 5000));
+        QVERIFY(win.markdownPreview()->browser()->document()->lastBlock().text().contains(
+            QStringLiteral("ULTIMA_SEZIONE_5000")));
+        QVERIFY2(mdSb->maximum() > 0 && mdSb->value() >= mdSb->maximum() - 8,
+                 qPrintable(QStringLiteral("Dopo cambio tema 2: val=%1 max=%2 edTop=%3 edLines=%4 edBottom=%5")
+                                .arg(mdSb->value())
+                                .arg(mdSb->maximum())
+                                .arg(win.editor()->firstVisibleDocLine())
+                                .arg(win.editor()->lines())
+                                .arg(win.editor()->isScrolledToBottom())));
     }
 
     // 3. A capo automatico (Alt+Z): voce in Visualizza, ricordato per linguaggio, non altera contenuto,
