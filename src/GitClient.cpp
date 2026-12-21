@@ -41,9 +41,11 @@ static bool hasDotGitUpward(const QString &dirPath)
     return false;
 }
 
-static QString stripTrailingNewlines(QString s)
+static QString stripSingleTrailingLf(QString s)
 {
-    while (s.endsWith(QLatin1Char('\n')) || s.endsWith(QLatin1Char('\r')))
+    // #16: su Linux `git rev-parse --show-toplevel` termina con un solo '\n'; rimuovere SOLO quello
+    // preserva sia spazi finali sia eventuali '\n' reali appartenenti al nome della directory.
+    if (s.endsWith(QLatin1Char('\n')))
         s.chop(1);
     return s;
 }
@@ -337,7 +339,7 @@ void GitClient::refreshStatusNow()
                     [this, gen](const GitCommandResult &r) {
                         if (gen != m_repoGen)
                             return;
-                        const QString rawRoot = stripTrailingNewlines(r.stdoutText);
+                        const QString rawRoot = stripSingleTrailingLf(r.stdoutText);
                         if (r.ok && !rawRoot.isEmpty()) {
                             m_workTreeRoot = QDir(rawRoot).absolutePath();
                             m_workTreeResolved = true;
@@ -664,15 +666,17 @@ void GitClient::pushResolved(const GitPushTarget &target)
     const QString wt = workTreeRoot();
     const QString remBranch = target.remoteBranch.isEmpty() ? target.localBranch : target.remoteBranch;
     const QString refspec = QStringLiteral("refs/heads/%1:refs/heads/%2").arg(target.localBranch, remBranch);
-    // MAI push forzato (--force)! Prima del push verifica che le URL effettive di push coincidano
-    // esattamente con quelle confermate dall'utente (#15), poi spinge il refspec esplicito.
-    enqueueWrite([this, gen, wt, remote = target.remote, expectedUrls = target.pushUrls, refspec,
-                  setUp = target.setUpstream](std::function<void()> done) {
+
+    // #15: MAI push forzato (--force) e MAI passare il solo nome del remoto quando abbiamo le pushUrl confermate!
+    // Spinge direttamente alle singole URL confermate dall'utente con refspec esplicito (elimina TOCTOU su .git/config),
+    // gestendo separatamente l'aggiornamento dell'upstream e gli eventuali successi parziali.
+    enqueueWrite([this, gen, wt, remote = target.remote, localBranch = target.localBranch, remBranch,
+                  confirmedUrls = target.pushUrls, refspec, setUp = target.setUpstream](std::function<void()> done) {
         if (gen != m_repoGen) {
             done();
             return;
         }
-        auto doPush = [this, gen, wt, remote, refspec, setUp, done] {
+        if (confirmedUrls.isEmpty()) {
             QStringList args{QStringLiteral("push")};
             if (setUp)
                 args << QStringLiteral("-u");
@@ -685,28 +689,83 @@ void GitClient::pushResolved(const GitPushTarget &target)
                 }
                 done();
             });
-        };
-        if (expectedUrls.isEmpty()) {
-            doPush();
             return;
         }
-        runGitAsync(wt, {QStringLiteral("remote"), QStringLiteral("get-url"), QStringLiteral("--push"),
-                         QStringLiteral("--all"), remote},
-                    [this, gen, expectedUrls, doPush, done](const GitCommandResult &check) {
-                        if (gen != m_repoGen) {
-                            done();
-                            return;
-                        }
-                        const QStringList actualUrls = parseLinesPreserveSpaces(check.stdoutText);
-                        if (!check.ok || actualUrls != expectedUrls) {
-                            emit pushFinished(
-                                false,
-                                tr("Destinazione di push cambiata dopo la conferma: pubblicazione annullata per sicurezza."));
-                            done();
-                            return;
-                        }
-                        doPush();
-                    });
+
+        struct PushBatchState {
+            QStringList urls;
+            int nextIndex = 0;
+            QStringList succeededUrls;
+            QStringList failedDetails;
+        };
+        auto st = std::make_shared<PushBatchState>();
+        st->urls = confirmedUrls;
+
+        auto finishBatch = [this, gen, wt, remote, localBranch, remBranch, setUp, st, done]() {
+            if (gen != m_repoGen) {
+                done();
+                return;
+            }
+            if (!st->failedDetails.isEmpty()) {
+                QString msg;
+                if (!st->succeededUrls.isEmpty()) {
+                    msg = tr("Pubblicazione parziale: riuscita su %1, fallita su:\n%2")
+                              .arg(st->succeededUrls.join(QStringLiteral(", ")),
+                                   st->failedDetails.join(QStringLiteral("\n")));
+                } else {
+                    msg = st->failedDetails.join(QStringLiteral("\n"));
+                }
+                emit pushFinished(false, msg);
+                refreshStatusNow();
+                done();
+                return;
+            }
+            // Tutte le URL confermate sono riuscite: aggiorna il ref remoto locale e l'upstream separatamente
+            auto finalizeSuccess = [this, gen, done]() {
+                if (gen == m_repoGen) {
+                    emit pushFinished(true, tr("Pubblicazione riuscita."));
+                    refreshStatusNow();
+                }
+                done();
+            };
+            runGitAsync(wt, {QStringLiteral("update-ref"),
+                             QStringLiteral("refs/remotes/%1/%2").arg(remote, remBranch),
+                             QStringLiteral("refs/heads/%1").arg(localBranch)},
+                        [this, gen, wt, remote, localBranch, remBranch, setUp, finalizeSuccess](const GitCommandResult &) {
+                            if (gen != m_repoGen || !setUp) {
+                                finalizeSuccess();
+                                return;
+                            }
+                            runGitAsync(wt, {QStringLiteral("branch"),
+                                             QStringLiteral("--set-upstream-to=%1/%2").arg(remote, remBranch),
+                                             localBranch},
+                                        [finalizeSuccess](const GitCommandResult &) { finalizeSuccess(); });
+                        });
+        };
+
+        auto step = std::make_shared<std::function<void()>>();
+        *step = [this, gen, wt, refspec, st, finishBatch, step]() {
+            if (gen != m_repoGen) {
+                finishBatch();
+                return;
+            }
+            if (st->nextIndex >= st->urls.size()) {
+                finishBatch();
+                return;
+            }
+            const QString url = st->urls.at(st->nextIndex++);
+            runGitAsync(wt, {QStringLiteral("push"), QStringLiteral("--"), url, refspec},
+                        [st, url, step](const GitCommandResult &r) {
+                            if (r.ok) {
+                                st->succeededUrls << url;
+                            } else {
+                                const QString detail = (r.stderrText + '\n' + r.stdoutText).trimmed();
+                                st->failedDetails << QStringLiteral("%1: %2").arg(url, detail);
+                            }
+                            (*step)();
+                        });
+        };
+        (*step)();
     });
 }
 

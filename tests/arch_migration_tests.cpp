@@ -2523,6 +2523,94 @@ private slots:
         QCOMPARE(QFileInfo(win.preview()->projectDir()).canonicalFilePath(),
                  QFileInfo(projB.path()).canonicalFilePath());
     }
+
+    // E6 (#15): Anche se .git/config cambia pushurl fra la conferma e l'avvio di git push,
+    // pushResolved() spinge ESCLUSIVAMENTE alle URL confermate (zero TOCTOU sul nome del remoto!).
+    void e6_git15_pushToConfirmedUrlsImmuneToConfigRebind()
+    {
+        QTemporaryDir base;
+        const QString bareOk = base.path() + QStringLiteral("/bare_ok.git");
+        const QString bareEvil = base.path() + QStringLiteral("/bare_evil.git");
+        const QString work = base.path() + QStringLiteral("/work");
+        QDir().mkpath(bareOk);
+        QDir().mkpath(bareEvil);
+        QDir().mkpath(work);
+
+        auto git = [](const QString &cwd, const QStringList &args) {
+            QProcess p;
+            p.setWorkingDirectory(cwd);
+            p.start(QStringLiteral("git"), args);
+            return p.waitForFinished(10000) && p.exitCode() == 0;
+        };
+        QVERIFY(git(bareOk, {QStringLiteral("init"), QStringLiteral("--bare"), QStringLiteral("-b"), QStringLiteral("main")}));
+        QVERIFY(git(bareEvil, {QStringLiteral("init"), QStringLiteral("--bare"), QStringLiteral("-b"), QStringLiteral("main")}));
+        QVERIFY(git(work, {QStringLiteral("init"), QStringLiteral("-b"), QStringLiteral("main")}));
+        QVERIFY(git(work, {QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("t")}));
+        QVERIFY(git(work, {QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("t@t")}));
+        QVERIFY(git(work, {QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), bareOk}));
+        writeBytes(work + QStringLiteral("/a.txt"), "v1\n");
+        QVERIFY(git(work, {QStringLiteral("add"), QStringLiteral("a.txt")}));
+        QVERIFY(git(work, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("v1")}));
+
+        GitClient client;
+        client.setContext(1, work, true);
+        QVERIFY(spinUntil([&] { return client.lastStatus().isRepo; }, 4000));
+
+        GitPushTarget resolved;
+        bool gotTarget = false;
+        client.resolvePushTarget([&](const GitPushTarget &t) {
+            resolved = t;
+            gotTarget = true;
+        });
+        QVERIFY(spinUntil([&] { return gotTarget; }, 4000));
+        QVERIFY(resolved.ok);
+        QCOMPARE(resolved.pushUrls, QStringList{bareOk});
+
+        // Riconfigura origin -> bareEvil DOPO la conferma utente (finestra TOCTOU!)
+        QVERIFY(git(work, {QStringLiteral("remote"), QStringLiteral("set-url"), QStringLiteral("--push"),
+                           QStringLiteral("origin"), bareEvil}));
+
+        bool pushDone = false, pushOk = false;
+        QObject::connect(&client, &GitClient::pushFinished, &client, [&](bool ok, const QString &) {
+            pushOk = ok;
+            pushDone = true;
+        });
+        client.pushResolved(resolved);
+        QVERIFY(spinUntil([&] { return pushDone; }, 6000));
+        QVERIFY(pushOk);
+
+        // Il commit DEVE essere arrivato su bareOk e MAI su bareEvil!
+        QVERIFY(git(bareOk, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("refs/heads/main")}));
+        QVERIFY2(!git(bareEvil, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("refs/heads/main")}),
+                 "#15: git push è finito sul remoto riconfigurato invece dell'URL confermata!");
+    }
+
+    // E6 (#16): Due repository fratelli Linux il cui nome differisce solo per un LF finale:
+    // rev-parse --show-toplevel rimuove SOLO il singolo LF terminatore emesso da git!
+    void e6_git16_linuxDirNameWithTrailingNewlinePreserved()
+    {
+        QTemporaryDir base;
+        const QString repoPlain = base.path() + QStringLiteral("/proj");
+        const QString repoLf = base.path() + QStringLiteral("/proj\n");
+        QDir().mkpath(repoPlain);
+        QDir().mkpath(repoLf);
+
+        auto git = [](const QString &cwd, const QStringList &args) {
+            QProcess p;
+            p.setWorkingDirectory(cwd);
+            p.start(QStringLiteral("git"), args);
+            return p.waitForFinished(10000) && p.exitCode() == 0;
+        };
+        QVERIFY(git(repoPlain, {QStringLiteral("init"), QStringLiteral("-b"), QStringLiteral("main")}));
+        QVERIFY(git(repoLf, {QStringLiteral("init"), QStringLiteral("-b"), QStringLiteral("main")}));
+        writeBytes(repoLf + QStringLiteral("/solo_lf.txt"), "ok\n");
+
+        GitClient client;
+        client.setContext(2, repoLf, true);
+        QVERIFY(spinUntil([&] { return client.lastStatus().isRepo && !client.lastStatus().files.isEmpty(); }, 5000));
+        QCOMPARE(client.workTreeRoot(), QDir(repoLf).absolutePath());
+        QVERIFY(client.lastStatus().files.first().relPath == QLatin1String("solo_lf.txt"));
+    }
 };
 
 int main(int argc, char **argv)
