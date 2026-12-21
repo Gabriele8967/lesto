@@ -154,9 +154,23 @@ double aggregatePssMiB()
     return sum;
 }
 
-QString fmtRow(const QString &name, const Stats &s, double targetMs)
+QString fmtRow(const QString &name, const Stats &s, double targetMs, int &failedCount)
 {
-    const QString verdict = (s.p95 <= targetMs) ? QStringLiteral("OK") : QStringLiteral("MANCATA");
+    const bool p95Ok = s.p95 <= targetMs;
+    const bool maxOk = s.max <= targetMs;
+    QString verdict;
+    if (p95Ok && maxOk) {
+        verdict = QStringLiteral("OK");
+    } else if (!p95Ok && !maxOk) {
+        verdict = QStringLiteral("MANCATA (p95+max)");
+        ++failedCount;
+    } else if (!p95Ok) {
+        verdict = QStringLiteral("MANCATA (p95)");
+        ++failedCount;
+    } else {
+        verdict = QStringLiteral("MANCATA (max)");
+        ++failedCount;
+    }
     return QStringLiteral("| %1 | %2 | %3 ms | %4 ms | %5 ms | ≤ %6 ms | %7 |")
         .arg(name)
         .arg(s.n)
@@ -174,6 +188,8 @@ int main(int argc, char **argv)
     static QTemporaryDir home;
     qputenv("XDG_CACHE_HOME", (home.path() + "/cache").toUtf8());
     qputenv("XDG_CONFIG_HOME", (home.path() + "/config").toUtf8());
+    qputenv("XDG_DATA_HOME", (home.path() + "/data").toUtf8());
+    qputenv("XDG_STATE_HOME", (home.path() + "/state").toUtf8());
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
         qputenv("QT_QPA_PLATFORM", "offscreen");
 
@@ -193,7 +209,7 @@ int main(int argc, char **argv)
               "del disegno nel backing store Qt, non la presentazione fisica del fotogramma a 60 Hz sul portatile "
               "di riferimento (Intel Core i5 + Iris Xe + monitor fisico)."
            << ""
-           << "| Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |"
+           << "| Operazione | Prove | Mediana | p95 | Massimo | Soglia (p95 & max) | Esito |"
            << "|---|---:|---:|---:|---:|---:|---|";
 
     // -------------------------------------------------------- 1. Memoria base (5 sorgenti brevi, PDF chiuso)
@@ -788,31 +804,32 @@ int main(int argc, char **argv)
         }
     }
 
-    report << fmtRow(QStringLiteral("Digitazione durante build"), computeStats(keystrokeDuringBuild), 33)
-           << fmtRow(QStringLiteral("Suggerimenti locali LaTeX"), computeStats(completionTimes), 50)
-           << fmtRow(QStringLiteral("Cambio linguaggio (500 righe)"), computeStats(langSwitchTimes), 50)
-           << fmtRow(QStringLiteral("Riapertura del terminale"), computeStats(termReopenTimes), 50)
-           << fmtRow(QStringLiteral("Apertura file 100 KB"), computeStats(open100kTimes), 100)
-           << fmtRow(QStringLiteral("Stato Git locale (5.000 file, 10 mod.)"), computeStats(gitStatus5000Times), 300)
-           << fmtRow(QStringLiteral("Avvio a caldo (finestra + primo carattere)"), computeStats(warmStartupTimes), 500)
-           << fmtRow(QStringLiteral("Anteprima LaTeX breve (2 pagine)"), computeStats(preview2PagesTimes), 400)
+    int failedThresholds = 0;
+    report << fmtRow(QStringLiteral("Digitazione durante build"), computeStats(keystrokeDuringBuild), 33, failedThresholds)
+           << fmtRow(QStringLiteral("Suggerimenti locali LaTeX"), computeStats(completionTimes), 50, failedThresholds)
+           << fmtRow(QStringLiteral("Cambio linguaggio (500 righe)"), computeStats(langSwitchTimes), 50, failedThresholds)
+           << fmtRow(QStringLiteral("Riapertura del terminale"), computeStats(termReopenTimes), 50, failedThresholds)
+           << fmtRow(QStringLiteral("Apertura file 100 KB"), computeStats(open100kTimes), 100, failedThresholds)
+           << fmtRow(QStringLiteral("Stato Git locale (5.000 file, 10 mod.)"), computeStats(gitStatus5000Times), 300, failedThresholds)
+           << fmtRow(QStringLiteral("Avvio a caldo (finestra + primo carattere)"), computeStats(warmStartupTimes), 500, failedThresholds)
+           << fmtRow(QStringLiteral("Anteprima LaTeX breve (2 pagine)"), computeStats(preview2PagesTimes), 400, failedThresholds)
            << ""
            << "## Nuove funzioni (Incarico B, C e D)"
            << ""
-           << "| Operazione | Prove | Mediana | p95 | Massimo | Obiettivo p95 | Esito |"
+           << "| Operazione | Prove | Mediana | p95 | Massimo | Soglia (p95 & max) | Esito |"
            << "|---|---:|---:|---:|---:|---:|---|"
-           << fmtRow(QStringLiteral("Albero file 2.500 voci (pausa max GUI)"), computeStats(explorerMaxGapTimes), 33)
-           << fmtRow(QStringLiteral("AutoIndent parola completa (Invio)"), computeStats(autoIndentNewlineTimes), 5)
-           << fmtRow(QStringLiteral("Snapshot profili O(1) (N6)"), computeStats(snapshotTimes), 1)
-           << fmtRow(QStringLiteral("Apertura barra Trova"), computeStats(findBarOpenTimes), 50)
-           << fmtRow(QStringLiteral("Primo risultato file 10 MB"), computeStats(find10MbFirstTimes), 100)
+           << fmtRow(QStringLiteral("Albero file 2.500 voci (pausa max GUI)"), computeStats(explorerMaxGapTimes), 33, failedThresholds)
+           << fmtRow(QStringLiteral("AutoIndent parola completa (Invio)"), computeStats(autoIndentNewlineTimes), 5, failedThresholds)
+           << fmtRow(QStringLiteral("Snapshot profili O(1) (N6)"), computeStats(snapshotTimes), 1, failedThresholds)
+           << fmtRow(QStringLiteral("Apertura barra Trova"), computeStats(findBarOpenTimes), 50, failedThresholds)
+           << fmtRow(QStringLiteral("Primo risultato file 10 MB"), computeStats(find10MbFirstTimes), 100, failedThresholds)
            << fmtRow(QStringLiteral("Digitazione con tutte le occorrenze evidenziate"),
-                     computeStats(typingWithFindHighlightsTimes), 16)
-           << fmtRow(QStringLiteral("Prima pagina PDF 200 pagine"), computeStats(pdf200FirstPageTimes), 200)
-           << fmtRow(QStringLiteral("Cambio pagina PDF già in cache"), computeStats(pdfCachedPageSwitchTimes), 16)
-           << fmtRow(QStringLiteral("Anteprima Markdown aggiornata (500 righe)"), computeStats(md500UpdateTimes), 100)
-           << fmtRow(QStringLiteral("Digitazione Markdown 5.000 righe con anteprima"), computeStats(md5000TypingTimes), 16)
-           << fmtRow(QStringLiteral("Alt+Z a capo automatico (10.000 righe)"), computeStats(wrap10kToggleTimes), 100)
+                     computeStats(typingWithFindHighlightsTimes), 16, failedThresholds)
+           << fmtRow(QStringLiteral("Prima pagina PDF 200 pagine"), computeStats(pdf200FirstPageTimes), 200, failedThresholds)
+           << fmtRow(QStringLiteral("Cambio pagina PDF già in cache"), computeStats(pdfCachedPageSwitchTimes), 16, failedThresholds)
+           << fmtRow(QStringLiteral("Anteprima Markdown aggiornata (500 righe)"), computeStats(md500UpdateTimes), 100, failedThresholds)
+           << fmtRow(QStringLiteral("Digitazione Markdown 5.000 righe con anteprima"), computeStats(md5000TypingTimes), 16, failedThresholds)
+           << fmtRow(QStringLiteral("Alt+Z a capo automatico (10.000 righe)"), computeStats(wrap10kToggleTimes), 100, failedThresholds)
            << ""
            << QStringLiteral("- Dettaglio anteprima LaTeX (mediana / p95): pausa `%1 / %2 ms`, pdfLaTeX `%3 / %4 ms`.")
                   .arg(computeStats(previewDebounceOnly).median, 0, 'f', 1)
@@ -829,6 +846,9 @@ int main(int argc, char **argv)
                   .arg(pssAggregateActiveMiB, 0, 'f', 1)
            << "";
 
+    if (pss5FilesMiB > 180.0)
+        ++failedThresholds;
+
     const QString fullReport = report.join('\n');
     std::printf("%s\n", qPrintable(fullReport));
 
@@ -839,5 +859,5 @@ int main(int argc, char **argv)
         if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
             f.write(fullReport.toUtf8());
     }
-    return 0;
+    return failedThresholds == 0 ? 0 : 1;
 }
