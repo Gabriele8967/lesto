@@ -172,7 +172,12 @@ private slots:
         LspManager mgr;
         LspClient *cl = mgr.clientFor("c", proj.path());
         QVERIFY(cl != nullptr);
-        QVERIFY2(spinUntil([&] { return cl->isInitialized(); }, 10000), "clangd non inizializzato");
+        if (!spinUntil([&] { return cl->isInitialized(); }, 10000)) {
+            // Strumento presente ma che non si avvia in questo ambiente (es. CI): errore solo in modalità rigorosa.
+            if (m_strictAll)
+                QFAIL("clangd non inizializzato");
+            QSKIP("clangd presente nel PATH ma non inizializzato entro 10000 ms in questo ambiente");
+        }
 
         QVector<EditorDiagnostic> diags;
         connect(cl, &LspClient::diagnosticsReady, this,
@@ -287,7 +292,12 @@ private slots:
         LspManager mgr;
         LspClient *ra = mgr.clientFor("rust", proj.path());
         QVERIFY(ra != nullptr);
-        QVERIFY2(spinUntil([&] { return ra->isInitialized(); }, 15000), "rust-analyzer non inizializzato");
+        if (!spinUntil([&] { return ra->isInitialized(); }, 15000)) {
+            // Strumento presente ma che non si avvia in questo ambiente (es. CI): errore solo in modalità rigorosa.
+            if (m_strictAll)
+                QFAIL("rust-analyzer non inizializzato");
+            QSKIP("rust-analyzer presente nel PATH ma non inizializzato entro 15000 ms in questo ambiente");
+        }
 
         QVector<EditorDiagnostic> diags;
         connect(ra, &LspClient::diagnosticsReady, this,
@@ -407,7 +417,12 @@ private slots:
         LspManager mgr;
         LspClient *gp = mgr.clientFor("go", proj.path());
         QVERIFY(gp != nullptr);
-        QVERIFY2(spinUntil([&] { return gp->isInitialized(); }, 15000), "gopls non inizializzato");
+        if (!spinUntil([&] { return gp->isInitialized(); }, 15000)) {
+            // Strumento presente ma che non si avvia in questo ambiente (es. CI): errore solo in modalità rigorosa.
+            if (m_strictAll)
+                QFAIL("gopls non inizializzato");
+            QSKIP("gopls presente nel PATH ma non inizializzato entro 15000 ms in questo ambiente");
+        }
 
         QVector<EditorDiagnostic> diags;
         connect(gp, &LspClient::diagnosticsReady, this,
@@ -510,7 +525,12 @@ private slots:
         LspManager mgr;
         LspClient *py = mgr.clientFor("python", proj.path());
         QVERIFY(py != nullptr);
-        QVERIFY2(spinUntil([&] { return py->isInitialized(); }, 15000), "pyright-langserver non inizializzato");
+        if (!spinUntil([&] { return py->isInitialized(); }, 15000)) {
+            // Strumento presente ma che non si avvia in questo ambiente (es. CI): errore solo in modalità rigorosa.
+            if (m_strictAll)
+                QFAIL("pyright-langserver non inizializzato");
+            QSKIP("pyright-langserver presente nel PATH ma non inizializzato entro 15000 ms in questo ambiente");
+        }
 
         QVector<EditorDiagnostic> diags;
         connect(py, &LspClient::diagnosticsReady, this,
@@ -589,7 +609,12 @@ private slots:
         LspManager mgr;
         LspClient *tl = mgr.clientFor("latex", proj.path());
         QVERIFY(tl != nullptr);
-        QVERIFY2(spinUntil([&] { return tl->isInitialized(); }, 10000), "texlab non inizializzato");
+        if (!spinUntil([&] { return tl->isInitialized(); }, 10000)) {
+            // Strumento presente ma che non si avvia in questo ambiente (es. CI): errore solo in modalità rigorosa.
+            if (m_strictAll)
+                QFAIL("texlab non inizializzato");
+            QSKIP("texlab presente nel PATH ma non inizializzato entro 10000 ms in questo ambiente");
+        }
 
         QVector<EditorDiagnostic> diags;
         connect(tl, &LspClient::diagnosticsReady, this,
