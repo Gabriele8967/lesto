@@ -2,6 +2,7 @@
 
 #include "DocumentController.h"
 #include "DocumentDialogs.h"
+#include "PdfCoordinator.h"
 #include "PreviewController.h"
 #include "ProjectContext.h"
 #include "ThemeManager.h"
@@ -11,27 +12,29 @@
 #include <functional>
 
 class BottomPanel;
+class CursorStatus;
 class DiffView;
 class EditMenuController;
 class EditorTabStrip;
 class FileExplorer;
 class FindReplaceBar;
+class FocusCoordinator;
 class GitDiffPane;
 class GitPanel;
-class LanguageSelectorPopup;
 class LatexCoordinator;
 class LatexEditor;
 class LspManager;
+class MarkdownCoordinator;
 class MarkdownPreviewPane;
 class NotificationBanners;
 class PdfDocumentTab;
 class PdfPreviewPane;
 class PdfView;
-class QuickOpenDialog;
 class RunController;
 class SearchPanel;
 class SessionCoordinator;
 class SyncTexRunner;
+class WordWrapCoordinator;
 class WorkspaceRunCoordinator;
 class WorkspaceSidebar;
 
@@ -49,7 +52,7 @@ using EditorTab = DocumentRecord;
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
-    enum class ViewMode { Split, SourceOnly, PdfOnly };
+    using ViewMode = PdfCoordinator::ViewMode;
     enum class SidebarView { Files = 0, Search = 1, Git = 2 };
 
     explicit MainWindow(QWidget *parent = nullptr);
@@ -86,7 +89,7 @@ public:
     DocumentController *documentController() const { return m_docs; }
     ProjectContext *projectContext() const { return m_project; }
 
-    ViewMode viewMode() const { return m_viewMode; }
+    ViewMode viewMode() const;
     void setViewMode(ViewMode mode);
     void setSidebarVisible(bool visible);
     bool sidebarVisible() const;
@@ -104,8 +107,8 @@ public:
 
     LatexEditor *editor() const;
     PdfDocumentTab *activePdfTab() const;
-    MarkdownPreviewPane *markdownPreview() const { return m_mdPane; }
-    FindReplaceBar *findReplaceBar() const { return m_findBar; }
+    MarkdownPreviewPane *markdownPreview() const;
+    FindReplaceBar *findReplaceBar() const;
     void openFindBar(bool replaceMode = false);
     void openGotoLineDialog();
     void restoreEditorFocus();
@@ -157,27 +160,22 @@ private:
     void activateReadyDocument(DocumentRecord *d, bool interactiveAmbiguity);
     void updateBannersForDoc(const DocumentRecord *doc);
     void compareExternalChange(DocumentId id);
-    void enforceSmallScreenRule();
-    void openQuickOpen();
-    void openLanguageSelector();
-    FindReplaceBar *ensureFindBar();
-    MarkdownPreviewPane *ensureMarkdownPane();
-    bool activeTabIsMarkdown() const;
-    void syncMarkdownPreviewForDoc(const DocumentRecord *d, bool immediate);
     void onRunOrCompile();
     void refreshStatus();
     void setTrusted(bool trusted);
-    void toggleSingleView();
-    void updateLatexVisibilityForCurrentTab();
     bool askProjectTrustInteractive();
 
     QString m_instanceId;
     ProjectContext *m_project = nullptr;
     DocumentController *m_docs = nullptr;
-    class CursorStatus *m_cursorStatus = nullptr;
+    CursorStatus *m_cursorStatus = nullptr;
     LatexCoordinator *m_latex = nullptr;
     WorkspaceRunCoordinator *m_runCoord = nullptr;
     SessionCoordinator *m_session = nullptr;
+    MarkdownCoordinator *m_markdown = nullptr;
+    PdfCoordinator *m_pdf = nullptr;
+    WordWrapCoordinator *m_wordWrap = nullptr;
+    FocusCoordinator *m_focus = nullptr;
 
     QSplitter *m_outerSplit = nullptr;
     QSplitter *m_verticalSplit = nullptr;
@@ -188,14 +186,10 @@ private:
 
     QWidget *m_editorArea = nullptr;
     QVBoxLayout *m_editorAreaLayout = nullptr;
-    FindReplaceBar *m_findBar = nullptr;
     EditMenuController *m_editMenu = nullptr;
     EditorTabStrip *m_tabs = nullptr;
     GitDiffPane *m_diffPane = nullptr;
     PdfPreviewPane *m_pdfPane = nullptr;
-    MarkdownPreviewPane *m_mdPane = nullptr;
-    QMetaObject::Connection m_mdScrollConn;
-    bool m_syncingMdFromPreview = false;
     QPlainTextEdit *m_logView = nullptr;
 
     QToolButton *m_projectBtn = nullptr;
@@ -210,17 +204,10 @@ private:
     QToolButton *m_onSaveButton = nullptr;
     QToolButton *m_logButton = nullptr;
 
-    QAction *m_invertPdfAction = nullptr;
-    QAction *m_wordWrapAction = nullptr;
     QAction *m_sidebarAction = nullptr;
     QAction *m_bottomPanelAction = nullptr;
     QAction *m_stopAction = nullptr;
 
-    QuickOpenDialog *m_quickOpen = nullptr;
-    LanguageSelectorPopup *m_langPopup = nullptr;
-
-    bool m_autoClosedSidebarForLatex = false;
-    ViewMode m_viewMode = ViewMode::Split;
     int m_lastSidebarWidth = 240;
     int m_lastBottomHeight = 200;
 

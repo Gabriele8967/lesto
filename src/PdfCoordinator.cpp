@@ -1,0 +1,236 @@
+#include "PdfCoordinator.h"
+
+#include "LatexCoordinator.h"
+#include "LatexEditor.h"
+#include "MarkdownCoordinator.h"
+#include "MarkdownPreviewPane.h"
+#include "PdfDocumentTab.h"
+#include "PdfPreviewPane.h"
+#include "PdfView.h"
+#include "PreviewController.h"
+#include "ProjectContext.h"
+
+#include <QAction>
+#include <QLabel>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QSettings>
+#include <QSignalBlocker>
+#include <QSplitter>
+#include <QToolButton>
+#include <QWidget>
+
+PdfCoordinator::PdfCoordinator(UiRefs ui, Callbacks cb, QObject *parent)
+    : QObject(parent), m_ui(ui), m_cb(std::move(cb))
+{
+}
+
+void PdfCoordinator::wirePdfPane()
+{
+    if (!m_ui.pdfPane)
+        return;
+    connect(m_ui.pdfPane, &PdfPreviewPane::detailsRequested, this, [this] {
+        if (m_ui.latex)
+            QMessageBox::information(m_ui.hostWindow, tr("Dettagli compilazione"), m_ui.latex->detailsTooltip());
+    });
+    connect(m_ui.pdfPane, &PdfPreviewPane::refreshSyncRequested, this, [this] {
+        if (m_ui.latex)
+            m_ui.latex->preview()->requestDraftNow();
+    });
+    connect(m_ui.pdfPane, &PdfPreviewPane::invertPagesToggled, this,
+            [this](bool on) { applyInvertPages(on, true); });
+
+    const bool savedInvert = QSettings().value(QStringLiteral("pdf/invertPages"), false).toBool();
+    applyInvertPages(savedInvert, false);
+}
+
+QAction *PdfCoordinator::attachInvertAction(QMenu *viewMenu)
+{
+    if (!viewMenu)
+        return nullptr;
+    m_invertAction = viewMenu->addAction(tr("Inverti pagina PDF"));
+    m_invertAction->setCheckable(true);
+    m_invertAction->setChecked(m_invertPages);
+    connect(m_invertAction, &QAction::toggled, this, [this](bool on) { applyInvertPages(on, true); });
+    return m_invertAction;
+}
+
+void PdfCoordinator::wirePdfTab(PdfDocumentTab *pdfTab)
+{
+    if (!pdfTab)
+        return;
+    pdfTab->setInvertPages(m_invertPages);
+    connect(pdfTab, &PdfDocumentTab::viewStateChanged, this, [this] {
+        if (m_cb.scheduleSessionPersist)
+            m_cb.scheduleSessionPersist();
+    });
+}
+
+PdfDocumentTab *PdfCoordinator::pdfTabOf(const DocumentRecord *doc)
+{
+    return doc ? qobject_cast<PdfDocumentTab *>(doc->customWidget.data()) : nullptr;
+}
+
+PdfDocumentTab *PdfCoordinator::activePdfTab() const
+{
+    return pdfTabOf(m_cb.activeDoc ? m_cb.activeDoc() : nullptr);
+}
+
+void PdfCoordinator::applyInvertPages(bool on, bool persist)
+{
+    m_invertPages = on;
+    if (m_ui.pdfPane) {
+        m_ui.pdfPane->setInvertPagesChecked(on);
+        m_ui.pdfPane->pdfView()->setInvertPages(on);
+    }
+    if (PdfDocumentTab *pt = activePdfTab())
+        pt->setInvertPages(on);
+    if (m_invertAction && m_invertAction->isChecked() != on) {
+        QSignalBlocker b(m_invertAction);
+        m_invertAction->setChecked(on);
+    }
+    if (persist)
+        QSettings().setValue(QStringLiteral("pdf/invertPages"), on);
+}
+
+void PdfCoordinator::restoreLatexPaneView(bool fitWidth, double zoom)
+{
+    if (!m_ui.pdfPane)
+        return;
+    if (fitWidth)
+        m_ui.pdfPane->pdfView()->setFitWidth();
+    else if (zoom > 0.2)
+        m_ui.pdfPane->pdfView()->setZoomFactor(zoom);
+}
+
+void PdfCoordinator::restorePdfTabInitialView(PdfDocumentTab *pdfTab, int page, double zoom, bool fitWidth)
+{
+    if (pdfTab && (page > 0 || !fitWidth))
+        pdfTab->setInitialView(page, zoom, fitWidth);
+}
+
+void PdfCoordinator::setViewMode(ViewMode mode)
+{
+    m_viewMode = mode;
+    DocumentRecord *d = m_cb.activeDoc ? m_cb.activeDoc() : nullptr;
+    const bool isLatex = d && d->editor && d->editor->isLatex();
+    const bool isMd = MarkdownCoordinator::isMarkdown(d);
+    const bool hasSidePreview = isLatex || isMd;
+    QWidget *previewWidget =
+        isLatex ? static_cast<QWidget *>(m_ui.pdfPane)
+                : (isMd && m_ui.markdown ? static_cast<QWidget *>(m_ui.markdown->ensurePane()) : nullptr);
+
+    if (isLatex && m_ui.markdown)
+        m_ui.markdown->clearAndHide();
+    if (isMd && m_ui.pdfPane)
+        m_ui.pdfPane->hide();
+
+    if (mode == ViewMode::Split) {
+        m_ui.editorArea->show();
+        if (previewWidget) {
+            previewWidget->show();
+            const int hostW = m_ui.hostWindow ? m_ui.hostWindow->width() : 1200;
+            const int half = qMax(hostW / 2, 400);
+            QList<int> sizes(m_ui.workSplit->count(), 0);
+            sizes[0] = half;
+            if (m_ui.diffPane && m_ui.diffPane->isVisible() && m_ui.workSplit->indexOf(m_ui.diffPane) >= 0)
+                sizes[m_ui.workSplit->indexOf(m_ui.diffPane)] = 260;
+            const int pIdx = m_ui.workSplit->indexOf(previewWidget);
+            if (pIdx >= 0)
+                sizes[pIdx] = half;
+            m_ui.workSplit->setSizes(sizes);
+        }
+    } else if (mode == ViewMode::SourceOnly || !hasSidePreview) {
+        m_viewMode = ViewMode::SourceOnly;
+        m_ui.editorArea->show();
+        if (previewWidget)
+            previewWidget->hide();
+    } else {
+        m_ui.editorArea->hide();
+        if (previewWidget)
+            previewWidget->show();
+    }
+    enforceSmallScreenRule();
+}
+
+void PdfCoordinator::toggleSingleView()
+{
+    setViewMode(m_viewMode == ViewMode::SourceOnly ? ViewMode::PdfOnly : ViewMode::SourceOnly);
+}
+
+void PdfCoordinator::updateVisibilityForCurrentTab()
+{
+    DocumentRecord *d = m_cb.activeDoc ? m_cb.activeDoc() : nullptr;
+    const bool isLatex = d && d->editor && d->editor->isLatex();
+    const bool isMd = MarkdownCoordinator::isMarkdown(d);
+    if (m_ui.markdown)
+        m_ui.markdown->detachEditorScroll();
+
+    if (m_ui.onSaveButton)
+        m_ui.onSaveButton->setVisible(isLatex);
+    if (m_ui.logButton)
+        m_ui.logButton->setVisible(isLatex);
+    if (!isLatex) {
+        if (m_ui.pdfPane)
+            m_ui.pdfPane->hide();
+        if (m_ui.logView)
+            m_ui.logView->hide();
+        if (m_ui.errorLabel)
+            m_ui.errorLabel->clear();
+        if (m_ui.hintLabel)
+            m_ui.hintLabel->hide();
+    }
+    if (!isMd && m_ui.markdown)
+        m_ui.markdown->clearAndHide();
+
+    if (isLatex) {
+        m_ui.editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
+        if (m_ui.pdfPane)
+            m_ui.pdfPane->setVisible(m_viewMode != ViewMode::SourceOnly);
+        enforceSmallScreenRule();
+    } else if (isMd && m_ui.markdown) {
+        MarkdownPreviewPane *pane = m_ui.markdown->ensurePane();
+        m_ui.editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
+        pane->setVisible(m_viewMode != ViewMode::SourceOnly);
+        m_ui.markdown->attachEditorScroll(d->editor.data());
+        m_ui.markdown->syncForDoc(d, true);
+        enforceSmallScreenRule();
+    } else {
+        m_ui.editorArea->show();
+        if (m_autoClosedSidebarForPreview && m_ui.project && !m_ui.project->isScratch()) {
+            m_autoClosedSidebarForPreview = false;
+            if (m_cb.setSidebarVisible)
+                m_cb.setSidebarVisible(true);
+        }
+    }
+}
+
+void PdfCoordinator::enforceSmallScreenRule()
+{
+    const bool previewVis =
+        (m_ui.pdfPane && m_ui.pdfPane->isVisible()) || (m_ui.markdown && m_ui.markdown->isPaneVisible());
+    if (!previewVis || !m_ui.editorArea || !m_ui.editorArea->isVisible())
+        return;
+    if (!m_cb.sidebarVisible || !m_cb.sidebarVisible())
+        return;
+    const int hostW = m_ui.hostWindow ? m_ui.hostWindow->width() : 0;
+    const int sideW = m_ui.sidebar ? m_ui.sidebar->width() : 0;
+    if ((hostW - sideW) / 2 < 440) {
+        m_autoClosedSidebarForPreview = true;
+        if (m_cb.setSidebarVisible)
+            m_cb.setSidebarVisible(false);
+    }
+}
+
+void PdfCoordinator::refreshLatexStatus()
+{
+    if (!m_ui.latex || !m_ui.pdfPane)
+        return;
+    const LatexStatusView st = m_ui.latex->statusSummary();
+    m_ui.pdfPane->setStatusChip(st.chipText, st.chipColor);
+    m_ui.pdfPane->setInfoText(st.pdfInfoText);
+    m_ui.pdfPane->setSyncStaleVisible(st.syncTexStale);
+    if (m_ui.onSaveButton)
+        m_ui.onSaveButton->setChecked(m_ui.latex->preview()->mode() == PreviewController::Mode::OnSave);
+}

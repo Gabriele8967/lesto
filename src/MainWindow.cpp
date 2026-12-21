@@ -1,27 +1,23 @@
 #include "MainWindow.h"
 
-#include "CursorStatus.h"
-
-#include <QRegularExpression>
-#include "Icons.h"
-
 #include "BottomPanel.h"
+#include "CursorStatus.h"
 #include "DiffView.h"
 #include "EditorTabStrip.h"
 #include "FileExplorer.h"
 #include "FindReplaceBar.h"
+#include "FocusCoordinator.h"
 #include "GitPanel.h"
 #include "LanguageProfile.h"
-#include "LanguageSelector.h"
 #include "LatexCoordinator.h"
 #include "LatexEditor.h"
 #include "LspClient.h"
+#include "MarkdownCoordinator.h"
 #include "MarkdownPreviewPane.h"
 #include "NotificationBanners.h"
 #include "PdfDocumentTab.h"
 #include "PdfPreviewPane.h"
 #include "PdfView.h"
-#include "QuickOpenDialog.h"
 #include "RunController.h"
 #include "SearchPanel.h"
 #include "SessionCoordinator.h"
@@ -29,11 +25,11 @@
 #include "SyncTex.h"
 #include "TerminalWidget.h"
 #include "ThemeManager.h"
+#include "WordWrapCoordinator.h"
 #include "WorkspaceRunCoordinator.h"
 #include "WorkspaceSidebar.h"
 
 #include <QAction>
-#include <QApplication>
 #include <QCloseEvent>
 #include <QDir>
 #include <QFileDialog>
@@ -41,11 +37,9 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
-#include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QRegularExpression>
 #include <QResizeEvent>
-#include <QScrollBar>
-#include <QSettings>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
@@ -68,17 +62,31 @@ MainWindow::MainWindow(QWidget *parent)
     m_latex = new LatexCoordinator(m_docs, m_project, m_pdfPane->pdfView(), this, [this] { return activeTab(); }, this);
     m_latex->setInstanceId(m_instanceId);
     m_runCoord = new WorkspaceRunCoordinator(m_docs, m_project, m_bottomPanel, this, [this] { return activeTab(); }, this);
+    m_markdown = new MarkdownCoordinator(
+        m_workSplit, [this] { return activeTab(); }, [this] { return projectDir(); }, this);
+    m_pdf = new PdfCoordinator(
+        {this, m_workSplit, m_editorArea, m_pdfPane, m_diffPane, m_sidebar, m_onSaveButton, m_logButton, m_logView,
+         m_errorLabel, m_hintLabel, m_markdown, m_latex, m_project},
+        {[this] { return activeTab(); }, [this] { return sidebarVisible(); },
+         [this](bool v) { setSidebarVisible(v); }, [this] { m_session->schedulePersist(); }},
+        this);
+    m_wordWrap = new WordWrapCoordinator([this] { return editor(); }, this);
+    m_focus = new FocusCoordinator(
+        this, m_editorArea, m_editorAreaLayout,
+        {[this] { return activeTab(); }, [this] { return projectDir(); }, [this] { return isProjectTrusted(); },
+         [this](const QString &p, bool tr, bool prev) { openFile(p, tr, prev); },
+         [this](const QString &langId) { setActiveTabLanguage(langId); },
+         [this](const QString &langId, bool tpl) { newUntitledTab(langId, tpl); },
+         [this] { updateTopBar(); },
+         [this](const QString &msg, int ms) { statusBar()->showMessage(msg, ms); }, m_latex, m_runCoord},
+        this);
 
+    m_pdf->wirePdfPane();
     buildMenus();
     wireCoordinators();
 
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this](bool) { applyTheme(); });
     applyTheme();
-
-    const bool inv = QSettings().value(QStringLiteral("pdf/invertPages"), false).toBool();
-    m_pdfPane->setInvertPagesChecked(inv);
-    if (m_invertPdfAction)
-        m_invertPdfAction->setChecked(inv);
 
     setSidebarVisible(false);
     newUntitledTab(QStringLiteral("text"));
@@ -105,8 +113,8 @@ void MainWindow::wireCoordinators()
             if (m_editMenu)
                 d->editor->setAutoCloseEnabled(m_editMenu->isAutoCloseChecked());
             m_runCoord->wireEditorLspSignals(d, [this](int line, int col) { syncTexForwardAt(line, col, false); });
-        } else if (auto *pdfTab = qobject_cast<PdfDocumentTab *>(d->customWidget.data())) {
-            connect(pdfTab, &PdfDocumentTab::viewStateChanged, m_session, &SessionCoordinator::schedulePersist);
+        } else if (auto *pdfTab = PdfCoordinator::pdfTabOf(d)) {
+            m_pdf->wirePdfTab(pdfTab);
         }
         m_session->recordMru(id);
     });
@@ -148,8 +156,8 @@ void MainWindow::wireCoordinators()
         if (rec->editor->isLatex()) {
             m_latex->notifyActiveSourceEdited(rec);
             m_pdfPane->setSyncStaleVisible(m_latex->isSyncTexMapStale());
-        } else if (rec->languageId == QLatin1String("markdown")) {
-            syncMarkdownPreviewForDoc(rec, false);
+        } else if (MarkdownCoordinator::isMarkdown(rec)) {
+            m_markdown->syncForDoc(rec, false);
         } else {
             m_runCoord->scheduleLspDidChange();
         }
@@ -264,6 +272,11 @@ void MainWindow::wireCoordinators()
                 openFile(absPath, isProjectTrusted(), false, line1Based, col0Based);
             });
 
+    connect(m_markdown, &MarkdownCoordinator::openLocalFileRequested, this,
+            [this](const QString &absPath) { openFile(absPath, isProjectTrusted(), false); });
+    connect(m_markdown, &MarkdownCoordinator::blockedLinkClicked, this, [this](const QString &u) {
+        statusBar()->showMessage(tr("Collegamento bloccato per sicurezza: %1").arg(u), 4000);
+    });
     connect(m_session, &SessionCoordinator::persistRequested, this, &MainWindow::persistSession);
 }
 
@@ -289,7 +302,7 @@ void MainWindow::buildUi()
     m_langBtn->setText(tr("Testo semplice"));
     m_langBtn->setProperty("dropdown", true);
     m_langBtn->setToolTip(tr("Cambia linguaggio, nuova prova o configura strumenti (Ctrl+L)"));
-    connect(m_langBtn, &QToolButton::clicked, this, &MainWindow::openLanguageSelector);
+    connect(m_langBtn, &QToolButton::clicked, this, [this] { m_focus->openLanguageSelector(m_langBtn); });
     top->addWidget(m_langBtn);
 
     m_runAction = new QAction(tr("Esegui"), this);
@@ -333,14 +346,8 @@ void MainWindow::buildUi()
         if (DocumentRecord *d = activeTab())
             d->externalConflict = false;
     });
-    connect(m_banners, &NotificationBanners::configureToolRequested, this, [this] {
-        if (DocumentRecord *d = activeTab()) {
-            if (!m_langPopup)
-                m_langPopup = new LanguageSelectorPopup(this);
-            m_langPopup->openToolConfigDialog(d->languageId, this);
-            updateTopBar();
-        }
-    });
+    connect(m_banners, &NotificationBanners::configureToolRequested, this,
+            [this] { m_focus->openToolConfigForActiveDoc(); });
     connect(m_banners, &NotificationBanners::acceptLanguageProposalRequested, this, [this] {
         if (DocumentRecord *d = activeTab(); d && !d->proposedLanguageId.isEmpty()) {
             const QString id = d->proposedLanguageId;
@@ -419,17 +426,6 @@ void MainWindow::buildUi()
     m_workSplit->addWidget(m_diffPane);
 
     m_pdfPane = new PdfPreviewPane;
-    connect(m_pdfPane, &PdfPreviewPane::detailsRequested, this,
-            [this] { QMessageBox::information(this, tr("Dettagli compilazione"), m_latex->detailsTooltip()); });
-    connect(m_pdfPane, &PdfPreviewPane::refreshSyncRequested, this, [this] { m_latex->preview()->requestDraftNow(); });
-    connect(m_pdfPane, &PdfPreviewPane::invertPagesToggled, this, [this](bool on) {
-        m_pdfPane->pdfView()->setInvertPages(on);
-        if (m_invertPdfAction) {
-            QSignalBlocker b(m_invertPdfAction);
-            m_invertPdfAction->setChecked(on);
-        }
-        QSettings().setValue(QStringLiteral("pdf/invertPages"), on);
-    });
     m_pdfPane->hide();
     m_workSplit->addWidget(m_pdfPane);
     m_workSplit->setStretchFactor(0, 1);
@@ -560,21 +556,15 @@ void MainWindow::buildMenus()
          [this] { return activePdfTab(); },
          [this] { return activeTab() && activeTab()->loadState == LoadState::Ready; },
          [this](bool rep) { openFindBar(rep); },
-         [this] {
-             if (PdfDocumentTab *pt = activePdfTab()) { pt->findNext(); return; }
-             if (LatexEditor *ed = editor()) { ensureFindBar()->attachEditor(ed); m_findBar->findNext(); }
-         },
-         [this] {
-             if (PdfDocumentTab *pt = activePdfTab()) { pt->findPrevious(); return; }
-             if (LatexEditor *ed = editor()) { ensureFindBar()->attachEditor(ed); m_findBar->findPrevious(); }
-         },
+         [this] { m_focus->findNext(); },
+         [this] { m_focus->findPrevious(); },
          [this] { openGotoLineDialog(); },
-         [this] { openQuickOpen(); },
+         [this] { m_focus->openQuickOpen(); },
          [this] {
              showSidebarView(SidebarView::Search);
              m_sidebar->searchPanel()->focusSearchInput(editor() ? editor()->selectedText() : QString());
          },
-         [this] { openLanguageSelector(); },
+         [this] { m_focus->openLanguageSelector(m_langBtn); },
          [this](bool on) {
              for (DocumentId id : m_docs->allDocumentIds())
                  if (DocumentRecord *d = m_docs->record(id); d && d->editor)
@@ -627,26 +617,11 @@ void MainWindow::buildMenus()
         ->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Backslash));
     view->addAction(tr("Solo sorgente"), this, [this] { setViewMode(ViewMode::SourceOnly); });
     view->addAction(tr("Solo anteprima"), this, [this] { setViewMode(ViewMode::PdfOnly); });
-    view->addAction(tr("Alterna sorgente / anteprima"), this, &MainWindow::toggleSingleView)->setShortcut(Qt::Key_F6);
+    view->addAction(tr("Alterna sorgente / anteprima"), this, [this] { m_pdf->toggleSingleView(); })
+        ->setShortcut(Qt::Key_F6);
     view->addSeparator();
-    m_wordWrapAction = view->addAction(tr("A capo automatico"));
-    m_wordWrapAction->setCheckable(true);
-    m_wordWrapAction->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Z));
-    connect(m_wordWrapAction, &QAction::toggled, this, [this](bool on) {
-        if (LatexEditor *ed = editor()) {
-            ed->setWordWrapEnabled(on);
-            LatexEditor::setSavedWordWrapForLanguage(ed->languageId(), on);
-        }
-    });
-
-    m_invertPdfAction = view->addAction(tr("Inverti pagina PDF"));
-    m_invertPdfAction->setCheckable(true);
-    connect(m_invertPdfAction, &QAction::toggled, this, [this](bool on) {
-        m_pdfPane->setInvertPagesChecked(on);
-        if (PdfDocumentTab *pt = activePdfTab())
-            pt->setInvertPages(on);
-        QSettings().setValue(QStringLiteral("pdf/invertPages"), on);
-    });
+    m_wordWrap->attachMenuAction(view);
+    m_pdf->attachInvertAction(view);
 
     ThemeManager::instance().populateThemeMenu(view->addMenu(tr("Tema")));
 }
@@ -658,10 +633,8 @@ void MainWindow::applyTheme()
     m_pdfPane->applyTheme();
     m_diffPane->applyTheme();
     m_bottomPanel->applyTheme();
-    if (m_findBar)
-        m_findBar->applyTheme();
-    if (m_mdPane)
-        m_mdPane->applyTheme();
+    m_focus->applyTheme();
+    m_markdown->applyTheme();
     for (DocumentId id : m_docs->allDocumentIds())
         if (DocumentRecord *d = m_docs->record(id); d && d->editor)
             d->editor->applyTheme();
@@ -760,17 +733,13 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
     for (const TabSessionState &ts : prev.tabs) {
         if (!ts.filePath.isEmpty() && QFileInfo::exists(ts.filePath)) {
             openFile(ts.filePath, m_project->isTrusted(), ts.isPreview, ts.cursorLine + 1, ts.cursorCol);
-            if (PdfDocumentTab *pt = activePdfTab(); pt && (ts.pdfPage > 0 || !ts.pdfFitWidth))
-                pt->setInitialView(ts.pdfPage, ts.pdfZoom, ts.pdfFitWidth);
+            m_pdf->restorePdfTabInitialView(activePdfTab(), ts.pdfPage, ts.pdfZoom, ts.pdfFitWidth);
             openedAny = true;
         }
     }
     if (prev.activeTabIndex >= 0 && prev.activeTabIndex < m_tabs->count())
         m_tabs->setCurrentIndex(prev.activeTabIndex);
-    if (prev.pdfFitWidth)
-        m_pdfPane->pdfView()->setFitWidth();
-    else if (prev.pdfZoom > 0.2)
-        m_pdfPane->pdfView()->setZoomFactor(prev.pdfZoom);
+    m_pdf->restoreLatexPaneView(prev.pdfFitWidth, prev.pdfZoom);
 
     recoverDraftsIfAny(canon);
 
@@ -781,7 +750,7 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
     updateTopBar();
     updateBannersForDoc(activeTab());
     setTrusted(m_project->isTrusted());
-    enforceSmallScreenRule();
+    m_pdf->enforceSmallScreenRule();
     emit projectOpened(canon);
 }
 
@@ -850,13 +819,8 @@ void MainWindow::activateReadyDocument(DocumentRecord *d, bool interactiveAmbigu
         return;
     updateTopBar();
     updateBannersForDoc(d);
-    updateLatexVisibilityForCurrentTab();
-    if (m_findBar) {
-        if (d->editor)
-            m_findBar->attachEditor(d->editor.data());
-        else
-            m_findBar->closeBar();
-    }
+    m_pdf->updateVisibilityForCurrentTab();
+    m_focus->syncFindBarForDocument(d);
     if (m_editMenu)
         m_editMenu->refreshEnabledState();
     if (d->loadState != LoadState::Ready || !d->editor)
@@ -887,113 +851,17 @@ void MainWindow::onCurrentTabChanged(int index)
     m_session->schedulePersist();
 }
 
-bool MainWindow::activeTabIsMarkdown() const
-{
-    const DocumentRecord *d = activeTab();
-    return d && d->kind == DocumentKind::Text && d->editor && d->languageId == QLatin1String("markdown");
-}
-
-MarkdownPreviewPane *MainWindow::ensureMarkdownPane()
-{
-    if (!m_mdPane) {
-        m_mdPane = new MarkdownPreviewPane;
-        m_mdPane->hide();
-        connect(m_mdPane, &MarkdownPreviewPane::localFileLinkClicked, this,
-                [this](const QString &absPath) { openFile(absPath, isProjectTrusted(), false); });
-        connect(m_mdPane, &MarkdownPreviewPane::blockedLinkClicked, this, [this](const QString &u) {
-            statusBar()->showMessage(tr("Collegamento bloccato per sicurezza: %1").arg(u), 4000);
-        });
-        connect(m_mdPane, &MarkdownPreviewPane::scrolledToFraction, this, [this](double frac) {
-            if (m_syncingMdFromPreview)
-                return;
-            if (LatexEditor *ed = editor(); ed && activeTabIsMarkdown()) {
-                m_syncingMdFromPreview = true;
-                ed->scrollToDocLine(int(std::lround(frac * qMax(0, ed->lines() - 1))));
-                m_syncingMdFromPreview = false;
-            }
-        });
-        m_workSplit->addWidget(m_mdPane);
-        m_workSplit->setStretchFactor(m_workSplit->indexOf(m_mdPane), 1);
-    }
-    return m_mdPane;
-}
-
-void MainWindow::syncMarkdownPreviewForDoc(const DocumentRecord *d, bool immediate)
-{
-    if (!d || !d->editor || d->languageId != QLatin1String("markdown"))
-        return;
-    MarkdownPreviewPane *pane = ensureMarkdownPane();
-    const QString baseDir = !d->filePath.isEmpty() ? QFileInfo(d->filePath).absolutePath() : projectDir();
-    pane->setSource(d->editor->text(), baseDir, d->editor->revision(), immediate);
-}
-
-void MainWindow::updateLatexVisibilityForCurrentTab()
-{
-    DocumentRecord *d = activeTab();
-    const bool isLatex = d && d->editor && d->editor->isLatex();
-    const bool isMd = activeTabIsMarkdown();
-    if (m_mdScrollConn)
-        disconnect(m_mdScrollConn);
-
-    m_onSaveButton->setVisible(isLatex);
-    m_logButton->setVisible(isLatex);
-    if (!isLatex) {
-        m_pdfPane->hide();
-        m_logView->hide();
-        m_errorLabel->clear();
-        m_hintLabel->hide();
-    }
-    if (!isMd && m_mdPane) {
-        m_mdPane->clear();
-        m_mdPane->hide();
-    }
-
-    if (isLatex) {
-        m_editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
-        m_pdfPane->setVisible(m_viewMode != ViewMode::SourceOnly);
-        enforceSmallScreenRule();
-    } else if (isMd) {
-        MarkdownPreviewPane *pane = ensureMarkdownPane();
-        m_editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
-        pane->setVisible(m_viewMode != ViewMode::SourceOnly);
-        LatexEditor *ed = d->editor.data();
-        m_mdScrollConn = connect(ed, &LatexEditor::viewportChanged, this, [this, ed] {
-            if (m_syncingMdFromPreview || !m_mdPane || !m_mdPane->isVisible() || ed != editor())
-                return;
-            m_mdPane->syncFromEditorScroll(ed->firstVisibleDocLine(), ed->lines());
-        });
-        syncMarkdownPreviewForDoc(d, true);
-        enforceSmallScreenRule();
-    } else {
-        m_editorArea->show();
-        if (m_autoClosedSidebarForLatex && !m_project->isScratch()) {
-            m_autoClosedSidebarForLatex = false;
-            setSidebarVisible(true);
-        }
-    }
-}
-
-void MainWindow::enforceSmallScreenRule()
-{
-    const bool previewVis =
-        (m_pdfPane && m_pdfPane->isVisible()) || (m_mdPane && m_mdPane->isVisible());
-    if (!previewVis || !m_editorArea->isVisible() || !sidebarVisible())
-        return;
-    if ((width() - m_sidebar->width()) / 2 < 440) {
-        m_autoClosedSidebarForLatex = true;
-        setSidebarVisible(false);
-    }
-}
-
 void MainWindow::resizeEvent(QResizeEvent *e)
 {
     QMainWindow::resizeEvent(e);
-    enforceSmallScreenRule();
+    if (m_pdf)
+        m_pdf->enforceSmallScreenRule();
 }
 
 void MainWindow::updateTopBar()
 {
     DocumentRecord *d = activeTab();
+    m_wordWrap->syncForDocument(d);
     const bool nonText = d && d->kind != DocumentKind::Text;
     if (nonText) {
         m_langBtn->setText(d->kind == DocumentKind::Pdf ? tr("PDF") : tr("Binario"));
@@ -1004,11 +872,6 @@ void MainWindow::updateTopBar()
             m_runBtn->setText(m_runAction->text());
             m_runBtn->setEnabled(false);
         }
-        if (m_wordWrapAction) {
-            QSignalBlocker b(m_wordWrapAction);
-            m_wordWrapAction->setEnabled(false);
-            m_wordWrapAction->setChecked(false);
-        }
         m_banners->hideToolWarning();
         return;
     }
@@ -1016,11 +879,6 @@ void MainWindow::updateTopBar()
     m_runAction->setEnabled(true);
     if (m_runBtn)
         m_runBtn->setEnabled(true);
-    if (m_wordWrapAction) {
-        QSignalBlocker b(m_wordWrapAction);
-        m_wordWrapAction->setEnabled(d && d->editor != nullptr);
-        m_wordWrapAction->setChecked(d && d->editor && d->editor->wordWrapEnabled());
-    }
     const LanguageProfile *p = LanguageRegistry::instance().findById(d ? d->languageId : QStringLiteral("text"));
     m_langBtn->setText(p ? p->label : tr("Testo semplice"));
 
@@ -1136,7 +994,7 @@ void MainWindow::recoverDraftsIfAny(const QString &projectFilter, const QString 
 
 void MainWindow::persistSession()
 {
-    m_session->persistNow(m_tabs->visualDocIds(), m_tabs->activeDocId(), sidebarVisible(), int(m_viewMode),
+    m_session->persistNow(m_tabs->visualDocIds(), m_tabs->activeDocId(), sidebarVisible(), int(m_pdf->viewMode()),
                           m_sidebar->explorer()->expandedRelativePaths(), m_pdfPane->pdfView()->currentPage(),
                           m_pdfPane->pdfView()->zoomFactor(), m_pdfPane->pdfView()->fitWidth(),
                           m_latex->currentMainRelPath());
@@ -1194,132 +1052,9 @@ void MainWindow::setBottomPanelVisible(bool visible)
     }
 }
 
-void MainWindow::restoreEditorFocus()
-{
-    auto doRestore = [this] {
-        if (QApplication::activeModalWidget() || QApplication::activePopupWidget())
-            return;
-        if (!isVisible())
-            return;
-        activateWindow();
-        raise();
-        if (LatexEditor *ed = editor()) {
-            ed->setFocus(Qt::OtherFocusReason);
-            ed->SendScintilla(QsciScintillaBase::SCI_SETFOCUS, 1);
-        } else if (PdfDocumentTab *pt = activePdfTab(); pt && pt->pdfView()) {
-            pt->pdfView()->setFocus(Qt::OtherFocusReason);
-        }
-    };
-    doRestore();
-    QTimer::singleShot(0, this, doRestore);
-}
-
-FindReplaceBar *MainWindow::ensureFindBar()
-{
-    if (!m_findBar) {
-        m_findBar = new FindReplaceBar(m_editorArea);
-        connect(m_findBar, &FindReplaceBar::closed, this, &MainWindow::restoreEditorFocus);
-        m_editorAreaLayout->insertWidget(0, m_findBar);
-    }
-    return m_findBar;
-}
-
-void MainWindow::openFindBar(bool replaceMode)
-{
-    if (PdfDocumentTab *pt = activePdfTab()) {
-        pt->openSearchBar();
-        return;
-    }
-    if (DocumentRecord *d = activeTab(); d && d->loadState == LoadState::Ready && d->editor)
-        ensureFindBar()->openForEditor(d->editor.data(), replaceMode && !d->editor->isReadOnly());
-}
-
-void MainWindow::openGotoLineDialog()
-{
-    if (PdfDocumentTab *pt = activePdfTab()) {
-        pt->focusPageJump();
-        return;
-    }
-    if (DocumentRecord *d = activeTab(); d && d->loadState == LoadState::Ready && d->editor) {
-        GotoLineDialog(d->editor.data(), this).exec();
-        restoreEditorFocus();
-    }
-}
-
-void MainWindow::openQuickOpen()
-{
-    const QString projDir = projectDir();
-    if (projDir.isEmpty())
-        return;
-    if (!m_quickOpen) {
-        m_quickOpen = new QuickOpenDialog(this);
-        connect(m_quickOpen, &QuickOpenDialog::fileChosen, this,
-                [this](const QString &p) { openFile(p, isProjectTrusted(), false); });
-        connect(m_quickOpen, &QDialog::finished, this, [this](int) { restoreEditorFocus(); });
-    }
-    m_quickOpen->move(mapToGlobal(QPoint((width() - m_quickOpen->width()) / 2, 56)));
-    m_quickOpen->openForProject(projDir);
-}
-
-void MainWindow::openLanguageSelector()
-{
-    if (const DocumentRecord *cur = activeTab(); cur && cur->kind != DocumentKind::Text)
-        return;
-    if (!m_langPopup) {
-        m_langPopup = new LanguageSelectorPopup(this);
-        connect(m_langPopup, &LanguageSelectorPopup::languageSelected, this, [this](const QString &id) {
-            setActiveTabLanguage(id);
-            restoreEditorFocus();
-        });
-        connect(m_langPopup, &LanguageSelectorPopup::popupClosed, this, [this] { restoreEditorFocus(); });
-        connect(m_langPopup, &LanguageSelectorPopup::newScratchRequested, this, [this](const QString &id) {
-            newUntitledTab(id, false);
-            restoreEditorFocus();
-        });
-        connect(m_langPopup, &LanguageSelectorPopup::insertTemplateRequested, this, [this](const QString &langId) {
-            if (DocumentRecord *d = activeTab(); d && d->editor)
-                if (const LanguageProfile *p = LanguageRegistry::instance().findById(langId); p && !p->templateCode.isEmpty())
-                    d->editor->setText(p->templateCode);
-            restoreEditorFocus();
-        });
-        connect(m_langPopup, &LanguageSelectorPopup::latexEngineSelected, this, [this](const QString &eng) {
-            m_latex->preview()->setEngineOverride(eng);
-            if (DocumentRecord *d = activeTab(); d && d->editor && d->editor->isLatex())
-                m_latex->preview()->requestDraftNow();
-        });
-        connect(m_langPopup, &LanguageSelectorPopup::latexMainFileChooseRequested, this,
-                [this] { m_latex->chooseMainDocumentInteractive(activeTab()); });
-        connect(m_langPopup, &LanguageSelectorPopup::runTargetSelected, this, [this](const QString &target) {
-            if (DocumentRecord *d = activeTab()) {
-                d->runTarget = target;
-                m_runCoord->setSavedRunTargetFor(d->languageId, target);
-                statusBar()->showMessage(tr("Bersaglio F5 impostato: %1").arg(target), 3000);
-            }
-        });
-        connect(m_langPopup, &LanguageSelectorPopup::customRunCommandRequested, this,
-                [this] { m_runCoord->promptCustomRunCommandInteractive(activeTab()); });
-        connect(m_langPopup, &LanguageSelectorPopup::toolConfigured, this, [this](const QString &) { updateTopBar(); });
-        connect(m_langPopup, &LanguageSelectorPopup::newJsonProfileRequested, this, [this] {
-            const QString filePath = m_runCoord->createNewJsonProfileInteractive();
-            if (!filePath.isEmpty())
-                openFile(filePath, false, false);
-        });
-    }
-
-    DocumentRecord *d = activeTab();
-    LanguageSelectorContext ctx;
-    ctx.currentLangId = d ? d->languageId : QStringLiteral("text");
-    ctx.isEmptySheet = !d || !d->editor || d->editor->text().trimmed().isEmpty();
-    ctx.isLatex = d && d->editor && d->editor->isLatex();
-    ctx.latexMainFile = m_latex->currentMainRelPath();
-    if (d && !ctx.isLatex) {
-        ctx.runTargets = m_runCoord->runTargetsForLanguage(d->languageId);
-        ctx.selectedRunTarget = d->runTarget.isEmpty() ? m_runCoord->savedRunTargetFor(d->languageId) : d->runTarget;
-        if (ctx.selectedRunTarget.isEmpty() && !ctx.runTargets.isEmpty())
-            ctx.selectedRunTarget = ctx.runTargets.first();
-    }
-    m_langPopup->openAt(m_langBtn->mapToGlobal(QPoint(0, m_langBtn->height() + 2)), ctx);
-}
+void MainWindow::restoreEditorFocus() { m_focus->restoreEditorFocus(); }
+void MainWindow::openFindBar(bool replaceMode) { m_focus->openFindBar(replaceMode); }
+void MainWindow::openGotoLineDialog() { m_focus->openGotoLineDialog(); }
 
 bool MainWindow::askProjectTrustInteractive()
 {
@@ -1386,60 +1121,9 @@ void MainWindow::openSampleLatexDocument()
     }
 }
 
-void MainWindow::refreshStatus()
-{
-    const LatexStatusView st = m_latex->statusSummary();
-    m_pdfPane->setStatusChip(st.chipText, st.chipColor);
-    m_pdfPane->setInfoText(st.pdfInfoText);
-    m_pdfPane->setSyncStaleVisible(st.syncTexStale);
-    m_onSaveButton->setChecked(m_latex->preview()->mode() == PreviewController::Mode::OnSave);
-}
-
-void MainWindow::setViewMode(ViewMode mode)
-{
-    m_viewMode = mode;
-    DocumentRecord *d = activeTab();
-    const bool isLatex = d && d->editor && d->editor->isLatex();
-    const bool isMd = activeTabIsMarkdown();
-    const bool hasSidePreview = isLatex || isMd;
-    QWidget *previewWidget = isLatex ? static_cast<QWidget *>(m_pdfPane)
-                                     : (isMd ? static_cast<QWidget *>(ensureMarkdownPane()) : nullptr);
-    if (isLatex && m_mdPane)
-        m_mdPane->hide();
-    if (isMd)
-        m_pdfPane->hide();
-
-    if (mode == ViewMode::Split) {
-        m_editorArea->show();
-        if (previewWidget) {
-            previewWidget->show();
-            const int half = qMax(width() / 2, 400);
-            QList<int> sizes(m_workSplit->count(), 0);
-            sizes[0] = half;
-            if (m_diffPane->isVisible() && m_workSplit->indexOf(m_diffPane) >= 0)
-                sizes[m_workSplit->indexOf(m_diffPane)] = 260;
-            const int pIdx = m_workSplit->indexOf(previewWidget);
-            if (pIdx >= 0)
-                sizes[pIdx] = half;
-            m_workSplit->setSizes(sizes);
-        }
-    } else if (mode == ViewMode::SourceOnly || !hasSidePreview) {
-        m_viewMode = ViewMode::SourceOnly;
-        m_editorArea->show();
-        if (previewWidget)
-            previewWidget->hide();
-    } else {
-        m_editorArea->hide();
-        if (previewWidget)
-            previewWidget->show();
-    }
-    enforceSmallScreenRule();
-}
-
-void MainWindow::toggleSingleView()
-{
-    setViewMode(m_viewMode == ViewMode::SourceOnly ? ViewMode::PdfOnly : ViewMode::SourceOnly);
-}
+void MainWindow::refreshStatus() { m_pdf->refreshLatexStatus(); }
+MainWindow::ViewMode MainWindow::viewMode() const { return m_pdf->viewMode(); }
+void MainWindow::setViewMode(ViewMode mode) { m_pdf->setViewMode(mode); }
 
 bool MainWindow::sidebarVisible() const { return !m_sidebar->isHidden(); }
 bool MainWindow::bottomPanelVisible() const { return m_bottomPanel && m_bottomPanel->isVisible(); }
@@ -1451,7 +1135,9 @@ EditorTab *MainWindow::activeTab() { return m_docs->record(m_tabs->activeDocId()
 const EditorTab *MainWindow::activeTab() const { return m_docs->record(m_tabs->activeDocId()); }
 EditorTab *MainWindow::tabAt(int index) { return m_docs->record(m_tabs->docIdAt(index)); }
 LatexEditor *MainWindow::editor() const { return activeTab() ? activeTab()->editor.data() : nullptr; }
-PdfDocumentTab *MainWindow::activePdfTab() const { return activeTab() ? qobject_cast<PdfDocumentTab *>(activeTab()->customWidget.data()) : nullptr; }
+PdfDocumentTab *MainWindow::activePdfTab() const { return PdfCoordinator::pdfTabOf(activeTab()); }
+MarkdownPreviewPane *MainWindow::markdownPreview() const { return m_markdown ? m_markdown->pane() : nullptr; }
+FindReplaceBar *MainWindow::findReplaceBar() const { return m_focus ? m_focus->findReplaceBar() : nullptr; }
 bool MainWindow::fileLoaded() const { return activeTab() && !activeTab()->filePath.isEmpty() && activeTab()->loadState == LoadState::Ready; }
 PdfView *MainWindow::pdfView() const { return m_pdfPane->pdfView(); }
 FileExplorer *MainWindow::fileExplorer() const { return m_sidebar->explorer(); }
@@ -1501,7 +1187,7 @@ void MainWindow::closeEvent(QCloseEvent *e)
             SessionManager::removeDraft(m_instanceId, d->draftId);
     }
     persistSession();
-    LatexEditor::flushSavedWordWrapPreferences();
+    WordWrapCoordinator::flushPreferences();
     m_runCoord->stopExecution();
     m_runCoord->shutdownAllLsp();
     m_latex->preview()->setEnabled(false);

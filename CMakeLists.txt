@@ -47,6 +47,7 @@ add_library(lesto_core STATIC
   src/EditorTabStrip.cpp
   src/FileExplorer.cpp
   src/FindReplaceBar.cpp
+  src/FocusCoordinator.cpp
   src/Icons.cpp
   src/GitClient.cpp
   src/GitPanel.cpp
@@ -60,8 +61,10 @@ add_library(lesto_core STATIC
   src/LogParser.cpp
   src/LspClient.cpp
   src/MainWindow.cpp
+  src/MarkdownCoordinator.cpp
   src/MarkdownPreviewPane.cpp
   src/NotificationBanners.cpp
+  src/PdfCoordinator.cpp
   src/PdfDocumentTab.cpp
   src/PdfPreviewPane.cpp
   src/PdfView.cpp
@@ -78,6 +81,7 @@ add_library(lesto_core STATIC
   src/TerminalWidget.cpp
   src/ThemeManager.cpp
   src/TimingLog.cpp
+  src/WordWrapCoordinator.cpp
   src/WorkspaceRunCoordinator.cpp
   src/WorkspaceSidebar.cpp
 )

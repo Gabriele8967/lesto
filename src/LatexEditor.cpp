@@ -7,15 +7,14 @@
 #include "CodeLexer.h"
 #include "ThemeManager.h"
 #include "TimingLog.h"
+#include "WordWrapCoordinator.h"
 
 #include <Qsci/qscicommand.h>
 #include <Qsci/qscicommandset.h>
 
 #include <QAccessible>
 #include <QAccessibleWidget>
-#include <QCoreApplication>
 #include <QFontDatabase>
-#include <QHash>
 #include <QJsonObject>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -23,7 +22,6 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QSettings>
-#include <QTimer>
 #include <QToolTip>
 
 #include <algorithm>
@@ -71,24 +69,6 @@ QAccessibleInterface *fastLatexEditorAccessibleFactory(const QString &classname,
     if (classname == QLatin1String("LatexEditor") && object && object->isWidgetType())
         return new QAccessibleWidget(static_cast<QWidget *>(object), QAccessible::EditableText);
     return nullptr;
-}
-
-struct WordWrapPrefsCache {
-    QString scope;
-    QHash<QString, bool> pending;
-    QTimer *flushTimer = nullptr;
-    bool quitHooked = false;
-};
-
-WordWrapPrefsCache &wordWrapPrefs()
-{
-    static WordWrapPrefsCache c;
-    return c;
-}
-
-QString currentSettingsScope()
-{
-    return QCoreApplication::organizationName() + QLatin1Char('\x1f') + QCoreApplication::applicationName();
 }
 } // namespace
 
@@ -318,69 +298,22 @@ void LatexEditor::setAutoCloseEnabled(bool enabled)
 
 bool LatexEditor::defaultWordWrapForLanguage(const QString &langId)
 {
-    return langId == QLatin1String("latex") || langId == QLatin1String("markdown") ||
-           langId == QLatin1String("text") || langId.isEmpty();
+    return WordWrapCoordinator::defaultForLanguage(langId);
 }
 
 bool LatexEditor::savedWordWrapForLanguage(const QString &langId)
 {
-    const QString normLang = langId.isEmpty() ? QStringLiteral("text") : langId;
-    WordWrapPrefsCache &c = wordWrapPrefs();
-    const QString scope = currentSettingsScope();
-    if (c.scope == scope) {
-        auto it = c.pending.constFind(normLang);
-        if (it != c.pending.constEnd())
-            return *it;
-    }
-    const QString key = QStringLiteral("editor/wordWrap/%1").arg(normLang);
-    QSettings s;
-    if (s.contains(key))
-        return s.value(key).toBool();
-    return defaultWordWrapForLanguage(langId);
+    return WordWrapCoordinator::savedForLanguage(langId);
 }
 
 void LatexEditor::flushSavedWordWrapPreferences()
 {
-    WordWrapPrefsCache &c = wordWrapPrefs();
-    if (c.flushTimer)
-        c.flushTimer->stop();
-    if (c.pending.isEmpty())
-        return;
-    if (c.scope == currentSettingsScope()) {
-        QSettings s;
-        for (auto it = c.pending.constBegin(); it != c.pending.constEnd(); ++it)
-            s.setValue(QStringLiteral("editor/wordWrap/%1").arg(it.key()), it.value());
-    }
-    c.pending.clear();
+    WordWrapCoordinator::flushPreferences();
 }
 
 void LatexEditor::setSavedWordWrapForLanguage(const QString &langId, bool enabled)
 {
-    const QString normLang = langId.isEmpty() ? QStringLiteral("text") : langId;
-    WordWrapPrefsCache &c = wordWrapPrefs();
-    const QString scope = currentSettingsScope();
-    if (c.scope != scope) {
-        c.pending.clear();
-        c.scope = scope;
-    }
-    c.pending.insert(normLang, enabled);
-
-    QCoreApplication *app = QCoreApplication::instance();
-    if (!app) {
-        flushSavedWordWrapPreferences();
-        return;
-    }
-    if (!c.flushTimer) {
-        c.flushTimer = new QTimer(app);
-        c.flushTimer->setSingleShot(true);
-        c.flushTimer->setInterval(400);
-        QObject::connect(c.flushTimer, &QTimer::timeout, [] { LatexEditor::flushSavedWordWrapPreferences(); });
-    }
-    if (!c.quitHooked) {
-        c.quitHooked = true;
-        QObject::connect(app, &QCoreApplication::aboutToQuit, [] { LatexEditor::flushSavedWordWrapPreferences(); });
-    }
-    c.flushTimer->start();
+    WordWrapCoordinator::setSavedForLanguage(langId, enabled);
 }
 
 void LatexEditor::setWordWrapEnabled(bool enabled)
