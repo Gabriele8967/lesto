@@ -302,34 +302,37 @@ e garantisce piena fedeltà tipografica.
 (cd build && DISPLAY=:99 QT_QPA_PLATFORM=xcb ./bench_suite)         # suite benchmark ripetibili
 ```
 
-### Risultati misurati (build Release, `offscreen` e `xcb` su Xvfb 1440×900)
+### Risultati misurati (build Release, piattaforma `offscreen`, sistema scarico)
 
 - **Macchina**: Intel Core i5-1340P (16 thread logici), Ubuntu 24.04.5 LTS, Qt 6.4.2, build Release.
-- **Nota metodologica**: le misure su `offscreen` e `xcb` (Xvfb) rilevano il completamento del disegno nel
-  backing store Qt e **non** equivalgono a una misura con presentazione fisica del fotogramma a 60 Hz sul
-  portatile di riferimento.
+- **Nota metodologica**: le misure rilevano il completamento del disegno nel backing store Qt e **non**
+  equivalgono a una misura con presentazione fisica del fotogramma a 60 Hz su un monitor reale.
+- Le soglie valgono sia per il 95° percentile sia per il caso peggiore.
 
-| Operazione | Prove | `offscreen` med / p95 | `xcb` (Xvfb) med / p95 | Obiettivo p95 | Esito |
-|---|---:|---:|---:|---:|---|
-| Digitazione durante build | 100 | 4,6 / 4,9 ms | 5,3 / 5,8 ms | ≤ 33 ms | OK |
-| Suggerimenti locali LaTeX | 200 | 0,8 / 1,5 ms | 1,1 / 1,8 ms | ≤ 50 ms | OK |
-| Cambio linguaggio (500 righe) | 100 | 14,0 / 25,2 ms | 16,6 / 27,4 ms | ≤ 50 ms | OK |
-| Riapertura del terminale | 100 | 2,2 / 2,3 ms | 2,7 / 2,8 ms | ≤ 50 ms | OK |
-| Apertura file 100 KB | 100 | 19,5 / 25,7 ms | 20,0 / 26,1 ms | ≤ 100 ms | OK |
-| Stato Git locale (5.000 file, 10 mod.) | 20 | 25,3 / 32,4 ms | 26,4 / 34,4 ms | ≤ 300 ms | OK |
-| Avvio a caldo (finestra + primo carattere) | 20 | 69,5 / 77,7 ms | 77,1 / 88,0 ms | ≤ 500 ms | OK |
-| Anteprima LaTeX breve (2 pagine) | 20 | 283,9 / 289,2 ms | 284,2 / 288,3 ms | ≤ 400 ms | OK |
-| Albero file 2.500 voci (pausa max GUI) | 5 | 6,7 / 9,0 ms | 7,2 / 8,4 ms | ≤ 33 ms | OK |
-| AutoIndent parola completa (Invio) | 100 | 0,3 / 0,3 ms | 0,3 / 0,3 ms | ≤ 5 ms | OK |
-| Snapshot profili linguaggio O(1) | 200 | 0,0 / 0,0 ms | 0,0 / 0,0 ms | ≤ 1 ms | OK |
-| Apertura barra Trova | 30 | 2,3 / 2,4 ms | 3,4 / 8,9 ms | ≤ 50 ms | OK |
-| Primo risultato file 10 MB | 20 | 4,7 / 7,8 ms | 4,7 / 7,4 ms | ≤ 100 ms | OK |
-| Digitazione con tutte le occorrenze evidenziate | 100 | 1,0 / 1,0 ms | 1,0 / 1,1 ms | ≤ 16 ms | OK |
-| Prima pagina PDF 200 pagine | 15 | 22,1 / 31,5 ms | 25,2 / 34,6 ms | ≤ 200 ms | OK |
-| Cambio pagina PDF già in cache | 50 | 2,6 / 5,5 ms | 3,1 / 3,5 ms | ≤ 16 ms | OK |
-| Anteprima Markdown aggiornata (500 righe) | 20 | 60,7 / 64,5 ms | 58,5 / 64,0 ms | ≤ 100 ms | OK |
-| Digitazione Markdown 5.000 righe con anteprima | 100 | 1,9 / 2,1 ms | 2,0 / 2,3 ms | ≤ 16 ms | OK |
-| `Alt+Z` a capo automatico (10.000 righe) | 20 | 13,7 / 20,0 ms | 15,1 / 21,3 ms | ≤ 100 ms | OK |
+| Operazione | Prove | Mediana | p95 | Massimo | Soglia | Esito |
+|---|---:|---:|---:|---:|---:|---|
+| Digitazione durante build | 100 | 4,6 ms | 4,9 ms | 11,9 ms | ≤ 33 ms | OK |
+| Suggerimenti locali LaTeX | 200 | 0,8 ms | 1,5 ms | 1,8 ms | ≤ 50 ms | OK |
+| Cambio linguaggio (500 righe) | 100 | 17,3 ms | 28,1 ms | 37,7 ms | ≤ 50 ms | OK |
+| Riapertura del terminale | 100 | 2,2 ms | 2,4 ms | 5,3 ms | ≤ 50 ms | OK |
+| Apertura file 100 KB | 100 | 19,8 ms | 27,4 ms | 45,4 ms | ≤ 100 ms | OK |
+| Stato Git locale (5.000 file, 10 mod.) | 20 | 29,4 ms | 35,0 ms | 36,0 ms | ≤ 300 ms | OK |
+| Avvio a caldo (finestra + primo carattere) | 20 | 71,7 ms | 84,7 ms | 88,5 ms | ≤ 500 ms | OK |
+| Anteprima LaTeX breve (2 pagine) | 20 | 285,2 ms | 292,2 ms | 294,1 ms | ≤ 400 ms | OK |
+| Albero file 2.500 voci (pausa max GUI) | 5 | 6,3 ms | 7,4 ms | 7,4 ms | ≤ 33 ms | OK |
+| AutoIndent parola completa (Invio) | 100 | 0,3 ms | 0,3 ms | 0,5 ms | ≤ 5 ms | OK |
+| Snapshot profili O(1) (N6) | 200 | 0,0 ms | 0,0 ms | 0,0 ms | ≤ 1 ms | OK |
+| Apertura barra Trova | 30 | 2,3 ms | 2,5 ms | 3,9 ms | ≤ 50 ms | OK |
+| Primo risultato file 10 MB | 20 | 4,7 ms | 6,5 ms | 51,8 ms | ≤ 100 ms | OK |
+| Digitazione con tutte le occorrenze evidenziate | 100 | 1,0 ms | 1,0 ms | 1,2 ms | ≤ 16 ms | OK |
+| Prima pagina PDF 200 pagine | 15 | 20,8 ms | 30,8 ms | 30,8 ms | ≤ 200 ms | OK |
+| Cambio pagina PDF già in cache | 50 | 2,2 ms | 2,7 ms | 2,9 ms | ≤ 16 ms | OK |
+| Anteprima Markdown aggiornata (500 righe) | 20 | 63,2 ms | 66,8 ms | 67,8 ms | ≤ 100 ms | OK |
+| Digitazione Markdown 5.000 righe con anteprima | 100 | 1,9 ms | 2,2 ms | 2,3 ms | ≤ 16 ms | OK |
+| Anteprima Markdown aggiornata (5.000 sezioni) | 20 | 71,2 ms | 78,7 ms | 78,9 ms | ≤ 150 ms | OK |
+| Anteprima Markdown completa (5.000 sezioni) | 20 | 71,8 ms | 79,0 ms | 80,3 ms | ≤ 500 ms | OK |
+| Anteprima Markdown 5.000 sezioni (pausa max GUI) | 20 | 6,7 ms | 13,3 ms | 13,6 ms | ≤ 16 ms | OK |
+| Alt+Z a capo automatico (10.000 righe) | 20 | 13,6 ms | 20,1 ms | 29,2 ms | ≤ 100 ms | OK |
 
 - **Indagine e ottimizzazione anteprima LaTeX breve**: con la cache asincrona del **formato precompilato non
   compresso del preambolo con convalida `-recorder` (`.fls`)** (SHA-256 di tutti gli input del progetto
@@ -340,8 +343,33 @@ e garantisce piena fedeltà tipografica.
   Sotto carico o nel transitorio mentre la cache viene costruita in background su `texlive-full`, il p95 può
   comunque avvicinarsi o superare i 400 ms.
 - **Memoria PSS** (`/proc/<pid>/smaps_rollup`):
-  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **34,9 MiB PSS `offscreen` / 31,2 MiB PSS `xcb`** (obiettivo ≤ 180 MiB — OK).
-  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **171,9 MiB PSS `offscreen` / 165,7 MiB PSS `xcb`**.
+  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **35,0 MiB** (obiettivo ≤ 180 MiB).
+  - Consumo aggregato con visualizzatore PDF, terminale e server di linguaggio attivi: **175,1 MiB**.
+
+---
+
+## Problemi noti
+
+Casi limite segnalati dalla revisione indipendente del codice e non ancora corretti. Nessuno causa la
+perdita di testo.
+
+- **Bozze di recupero, dopo un arresto improvviso in una finestra di pochi millisecondi**:
+  - se chiudi una scheda scegliendo «Chiudi senza salvare» mentre la sua bozza viene scritta su disco e
+    Lesto termina in quell'istante, al riavvio la bozza scartata può essere proposta di nuovo;
+  - se rinomini un file durante il suo primo salvataggio automatico, la scrittura della bozza fallisce e
+    Lesto termina prima del nuovo tentativo, la bozza viene recuperata con il vecchio nome.
+- **Anteprima Markdown**:
+  - i link interni `[testo](#titolo)` possono portare a una posizione approssimata e non funzionano
+    per i titoli dentro una citazione;
+  - un documento composto da pochi blocchi enormi (per esempio tabelle da migliaia di righe) viene
+    disegnato in un unico passaggio, con una breve pausa dell'interfaccia;
+  - le immagini locali molto grandi vengono decodificate sul thread grafico.
+- **Visualizzatore PDF**: a zoom molto alto l'uso di memoria cresce sensibilmente.
+- **LSP**: le colonne delle diagnostiche possono andare perse per i file usciti dalla cache.
+- **Ricerca nel progetto senza `ripgrep`**: la ricerca di righe vuote non trova risultati (con `ripgrep`
+  installato, come indicato sopra, funziona).
+- Le misure di velocità sono state fatte senza un monitor reale: su schermi 4K o con il portatile a
+  batteria i tempi possono essere più alti.
 
 ---
 
