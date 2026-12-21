@@ -669,10 +669,12 @@ MarkdownRenderResult renderMarkdownImpl(const QString &markdown,
             struct ListFrame {
                 bool ordered;
                 int indent;
+                qsizetype openPos; // posizione di "<ul>" in listHtml, per togliere il pallino agli elenchi di attività
+                bool taskStyled;
             };
             QVector<ListFrame> stack;
             auto openList = [&](bool ordered, int indent) {
-                stack.push_back({ordered, indent});
+                stack.push_back({ordered, indent, listHtml.size(), false});
                 listHtml += ordered ? QStringLiteral("<ol>\n") : QStringLiteral("<ul>\n");
             };
             auto closeList = [&] {
@@ -714,6 +716,12 @@ MarkdownRenderResult renderMarkdownImpl(const QString &markdown,
                         prefix = QStringLiteral("<span style=\"color:%1;font-weight:600;\">☑ </span>")
                                      .arg(p.successFg.name());
                         itemBody = itemBody.mid(4);
+                    }
+                    // Come su GitHub: negli elenchi di attività la casella sostituisce il pallino.
+                    if (!prefix.isEmpty() && !stack.back().taskStyled) {
+                        static const QString kTaskUl = QStringLiteral("<ul style=\"list-style-type:none;\">\n");
+                        listHtml.replace(stack.back().openPos, 5, kTaskUl);
+                        stack.back().taskStyled = true;
                     }
                 }
                 listHtml += QStringLiteral("<li>%1%2</li>\n")
