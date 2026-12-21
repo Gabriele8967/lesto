@@ -1,13 +1,102 @@
 # Lesto — IDE per codice e LaTeX
 
-IDE desktop leggero per Linux costruito con **C++20, Qt 6 Widgets, Qt PDF e QScintilla**.
-Progettato per programmare quotidianamente in qualsiasi linguaggio (C, C++, Rust, Go, Python e
-profili estensibili via JSON) con **LaTeX integrato** (anteprima PDF affiancata, progetti multi-file
-e SyncTeX bidirezionale), **terminale PTY persistente**, **client LSP asincrono**, **Git in un solo
-pannello** e **modalità scura completa**.
+**Lesto** è un ambiente di sviluppo per Linux, leggero e rapidissimo, pensato per programmare ogni giorno
+e per scrivere in LaTeX e Markdown con l'anteprima accanto al testo.
 
-> **Regola di progetto** — Se Git è lento, il compilatore è occupato o il completamento è ancora in
-> avvio, il prossimo carattere compare comunque al ritmo normale.
+- **Codice**: 36 linguaggi riconosciuti automaticamente, colori della sintassi, indentazione automatica,
+  esecuzione con `F5` nel terminale integrato, completamento e diagnostica LSP, Git in un solo pannello.
+- **LaTeX**: anteprima PDF affiancata che si aggiorna mentre scrivi, progetti con più file, SyncTeX.
+- **Markdown**: anteprima in tempo reale, anche su documenti di migliaia di sezioni.
+- **PDF**: visualizzatore integrato con zoom, ricerca e selezione del testo.
+- **Tema chiaro e scuro**, a capo automatico attivabile con `Alt+Z`, recupero delle modifiche dopo un arresto improvviso.
+
+Scritto in C++20 con Qt 6 e QScintilla, senza browser incorporato: si avvia in meno di 0,1 s e con
+cinque file aperti occupa circa 35 MiB di memoria.
+
+| Markdown con anteprima (tema scuro) | LaTeX con anteprima PDF (tema chiaro) |
+|---|---|
+| ![Lesto con un file Markdown e l'anteprima](docs/img/lesto-md.png) | ![Lesto con un file LaTeX e l'anteprima PDF](docs/img/lesto-tex.png) |
+
+---
+
+## Installazione rapida (Ubuntu 24.04)
+
+Verificata da zero su Ubuntu 24.04 pulito, comando per comando. Servono circa 5 minuti.
+
+**1. Installa le dipendenze**
+
+```sh
+sudo apt install cmake g++ git ripgrep clangd python3 \
+     qt6-base-dev qt6-pdf-dev qt6-svg-dev qt6-translations-l10n libqscintilla2-qt6-dev libvterm-dev \
+     libpcre2-dev libgl-dev libxkbcommon-dev file dpkg-dev \
+     texlive-latex-base texlive-latex-recommended texlive-fonts-recommended \
+     texlive-lang-italian texlive-binaries latexmk
+```
+
+I pacchetti `texlive-*` e `latexmk` servono solo per LaTeX; `clangd` per il completamento in C/C++.
+
+**2. Scarica e compila**
+
+```sh
+git clone https://github.com/Gabriele8967/lesto.git
+cd lesto
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+```
+
+**3. Installa** (scegli uno dei due modi)
+
+Come pacchetto di sistema, con voce nel menu delle applicazioni:
+
+```sh
+(cd build && cpack -G DEB)
+sudo apt install ./build/lesto_*.deb
+```
+
+Oppure solo per il tuo utente, senza `sudo` (in `~/.local`):
+
+```sh
+cmake --install build --prefix ~/.local
+```
+
+**4. Avvia**
+
+```sh
+lesto                    # foglio vuoto
+lesto ~/progetti/tesi    # apre una cartella come progetto
+lesto programma.py       # apre un singolo file
+```
+
+Oppure cerca **Lesto** nel menu delle applicazioni. Se il comando `lesto` non viene trovato dopo
+l'installazione in `~/.local`, esci e rientra nella sessione (Ubuntu aggiunge `~/.local/bin` al `PATH`).
+
+### Aggiornamento
+
+```sh
+cd lesto
+git pull
+cmake --build build -j"$(nproc)"
+(cd build && cpack -G DEB) && sudo apt install ./build/lesto_*.deb   # oppure: cmake --install build --prefix ~/.local
+```
+
+### Disinstallazione
+
+```sh
+sudo apt remove lesto                         # se installato come pacchetto
+xargs rm -f < build/install_manifest.txt      # se installato in ~/.local (dalla cartella lesto)
+```
+
+Impostazioni, sessioni e bozze di recupero restano nella tua cartella personale. Per eliminare ogni traccia:
+
+```sh
+rm -rf ~/.config/Lesto ~/.local/share/Lesto ~/.local/share/lesto ~/.local/state/lesto
+```
+
+### Altre distribuzioni
+
+Lesto richiede **Qt 6.4 o successivo**. Debian 12, Fedora 38+ e derivate recenti dovrebbero funzionare
+con i pacchetti equivalenti (vedi [Compilazione per sviluppatori](#installazione-e-compilazione)), ma
+**non sono state verificate**. Ubuntu 22.04 ha Qt 6.2 e non è supportata.
 
 ---
 
@@ -99,6 +188,8 @@ pannello** e **modalità scura completa**.
 ---
 
 ## Installazione e compilazione
+
+Sezione per chi sviluppa Lesto o usa un'altra distribuzione.
 
 Servono un compilatore C++20, CMake ≥ 3.21, Qt ≥ 6.4 (Core, Gui, Widgets, Concurrent, Pdf, Svg),
 QScintilla per Qt 6 e, per le funzionalità di sistema, `git`, `ripgrep` (facoltativo ma consigliato),
