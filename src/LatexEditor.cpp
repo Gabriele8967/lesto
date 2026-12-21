@@ -1672,7 +1672,7 @@ void LatexEditor::clearErrors()
     markerDeleteAll(kWarningMarker);
 }
 
-void LatexEditor::goToLine(int line, int col)
+void LatexEditor::goToLine(int line, int col, bool takeFocus)
 {
     if (line <= 0)
         return;
@@ -1681,7 +1681,8 @@ void LatexEditor::goToLine(int line, int col)
     sci(SCI_ENSUREVISIBLEENFORCEPOLICY, l);
     sci(SCI_VERTICALCENTRECARET);
     ensureLineVisible(l);
-    setFocus();
+    if (takeFocus)
+        setFocus();
 }
 
 int LatexEditor::firstVisibleDocLine() const

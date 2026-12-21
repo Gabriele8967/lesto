@@ -85,7 +85,8 @@ public:
     void showError(int line, const QString &message);
     void setDiagnostics(const QVector<EditorDiagnostic> &diags);
     void clearErrors();
-    void goToLine(int line, int col = 0); // 1-based line, 0-based col
+    // 1-based line, 0-based col. takeFocus=false: solo posizione (es. fine di una lettura asincrona), il fuoco lo decide la finestra.
+    void goToLine(int line, int col = 0, bool takeFocus = true);
     int firstVisibleDocLine() const;
     bool isScrolledToBottom() const;
     void scrollToDocLine(int line0);

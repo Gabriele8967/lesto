@@ -1037,7 +1037,7 @@ void DocumentController::startAsyncRead(DocumentId id,
             r->editor->setUtf8Text(toDisplayText(out.decoded).toUtf8());
         r->editor->setModified(false);
         if (targetLine > 0)
-            r->editor->goToLine(targetLine, targetCol);
+            r->editor->goToLine(targetLine, targetCol, /*takeFocus=*/false); // la lettura è asincrona: non rubare il fuoco
         else
             r->editor->setCursorPosition(0, 0);
         r->loadState = LoadState::Ready;

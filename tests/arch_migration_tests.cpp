@@ -2703,6 +2703,41 @@ private slots:
     // nella cartella del file (con o senza fiducia) e mostrare un errore chiaro se manca l'interprete!
     // Nessuna scorciatoia della finestra può appartenere a due azioni: Qt le considera ambigue e non ne esegue nessuna
     // (è successo con Ctrl+W e con F5).
+    // Aprire un file su una riga precisa (es. risultato di ricerca) e spostarsi nel terminale prima che la lettura
+    // asincrona finisca: il completamento posiziona il cursore ma NON riporta il fuoco nell'editor.
+    void openAtLineDoesNotStealFocusFromTerminal()
+    {
+        QTemporaryDir dir;
+        const QString file = dir.path() + QStringLiteral("/lungo.py");
+        QByteArray body;
+        for (int i = 1; i <= 2000; ++i)
+            body += "riga_" + QByteArray::number(i) + " = " + QByteArray::number(i) + "\n";
+        writeBytes(file, body);
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&win));
+        win.bottomPanel()->show();
+        win.bottomPanel()->showView(BottomPanel::View::Terminal);
+
+        win.openFile(file, true, false, 1500, 0);
+        // L'utente passa subito al terminale: la lettura è ancora in coda.
+        TerminalWidget *term = win.bottomPanel()->shellTerminal();
+        term->setFocus();
+        QCoreApplication::processEvents();
+        QVERIFY(spinUntil([&] { return win.activeTab() && win.activeTab()->loadState == LoadState::Ready; }, 5000));
+        QTest::qWait(50);
+        int line = -1, col = -1;
+        win.editor()->getCursorPosition(&line, &col);
+        QCOMPARE(line, 1499);
+        QVERIFY2(!win.editor()->hasFocus(), "La fine della lettura ha rubato il fuoco al terminale!");
+        QVERIFY2(term->hasFocus() || term->isAncestorOf(QApplication::focusWidget()),
+                 "Il fuoco doveva restare nel terminale.");
+    }
+
     void noAmbiguousWindowShortcuts()
     {
         MainWindow win;
