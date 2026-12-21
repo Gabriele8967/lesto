@@ -32,7 +32,7 @@ public:
 
     bool startProcess(const QString &program, const QStringList &args, const QString &workingDir,
                       const QStringList &extraEnv = {});
-    bool isRunning() const { return m_pty.isRunning(); }
+    bool isRunning() const { return m_pty.isRunning() || m_pendingFinish; }
     void stopProcess();
     void sendText(const QString &text);
     void sendRaw(const QByteArray &data);
@@ -65,6 +65,8 @@ private:
     class GridView;
     void onPtyOutput(const QByteArray &data);
     void flushPendingOutput();
+    void compactPendingIfNeeded();
+    int pendingByteCount() const { return m_pendingRaw.size() - m_pendingOffset; }
     void updateDroppedBanner();
 
     PtyProcess m_pty;
@@ -73,7 +75,11 @@ private:
     QString m_baseDir;
 
     QByteArray m_pendingRaw;
+    int m_pendingOffset = 0;
     QByteArray m_utf8Tail;
     QTimer m_flushTimer;
     qint64 m_floodDroppedLines = 0;
+    bool m_pendingFinish = false;
+    int m_pendingExitCode = 0;
+    bool m_pendingCrashed = false;
 };

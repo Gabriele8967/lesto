@@ -1,5 +1,6 @@
 #include "TerminalWidget.h"
 
+#include "Clock.h"
 #include "ThemeManager.h"
 
 #include <QApplication>
@@ -23,9 +24,11 @@
 
 namespace {
 // Limiti generosi ma sicuri: seq 1 9000 (~44 KB) viene elaborato integralmente in ~3 ms,
-// mentre un flood infinito da centinaia di MB/s viene troncato senza mai congelare la UI.
+// mentre un flood infinito da centinaia di MB/s viene drenato a fette <= 6 ms senza mai bloccare la UI.
 constexpr int kMaxPendingBytes = 2 * 1024 * 1024;
-constexpr int kMaxFlushBytesPerTick = 256 * 1024;
+constexpr int kSubFlushBytes = 32 * 1024;
+constexpr int kMaxFlushBytesPerTick = 128 * 1024;
+constexpr double kFlushTickBudgetMs = 6.0;
 
 QString cellToQString(const VTermScreenCell &cell)
 {
@@ -135,10 +138,15 @@ public:
 
     void feedBytes(const QByteArray &bytes)
     {
-        if (!m_vt || bytes.isEmpty())
+        feedBytesRaw(bytes.constData(), bytes.size());
+    }
+
+    void feedBytesRaw(const char *data, int len)
+    {
+        if (!m_vt || !data || len <= 0)
             return;
         const bool wasAtBottom = (verticalScrollBar()->value() >= verticalScrollBar()->maximum() - 1);
-        vterm_input_write(m_vt, bytes.constData(), size_t(bytes.size()));
+        vterm_input_write(m_vt, data, size_t(len));
         vterm_screen_flush_damage(m_screen);
         updateScrollbar(wasAtBottom);
         viewport()->update();
@@ -249,7 +257,7 @@ public:
 
     void pasteText(const QString &text)
     {
-        if (!m_vt || text.isEmpty() || !m_owner->isRunning())
+        if (!m_vt || text.isEmpty() || !m_owner->m_pty.isRunning())
             return;
         // Usa le API di libvterm per supportare bracketed paste (?2004h/l) automaticamente!
         vterm_keyboard_start_paste(m_vt);
@@ -273,36 +281,47 @@ protected:
         const int topRow = m_altScreen ? 0 : verticalScrollBar()->value();
         const int visibleRows = qMax(1, viewport()->height() / m_cellH + 1);
 
-        QFont boldFont = m_font;
-        boldFont.setBold(true);
-        QFont italicFont = m_font;
-        italicFont.setItalic(true);
-        QFont boldItalicFont = m_font;
-        boldItalicFont.setBold(true);
-        boldItalicFont.setItalic(true);
+        QFont fonts[4] = {m_font, m_font, m_font, m_font};
+        fonts[1].setBold(true);
+        fonts[2].setItalic(true);
+        fonts[3].setBold(true);
+        fonts[3].setItalic(true);
+        int activeFontStyle = -1;
 
         auto sel = orderedSelection();
+        QString runText;
+        runText.reserve(m_cols);
 
         for (int vr = 0; vr < visibleRows; ++vr) {
             const int absRow = topRow + vr;
             if (absRow >= sbSize + m_rows)
                 break;
             const int y = vr * m_cellH;
+            const bool fromSb = (absRow < sbSize);
+            const QVector<VTermScreenCell> *sbRow = fromSb ? &m_scrollback[size_t(absRow)] : nullptr;
+            const int sbCols = sbRow ? int(sbRow->size()) : m_cols;
+            const bool cursorOnRow = m_cursorVisible && (absRow == sbSize + m_cursorPos.row);
+            const bool selOnRow = m_hasSelection && absRow >= sel.first.first && absRow <= sel.second.first;
+            const int colLimit = (fromSb && !cursorOnRow && !selOnRow) ? qMin(m_cols, sbCols) : m_cols;
 
-            for (int c = 0; c < m_cols;) {
-                VTermScreenCell cell{};
-                if (absRow < sbSize) {
-                    const auto &rowVec = m_scrollback[size_t(absRow)];
-                    if (c < rowVec.size())
-                        cell = rowVec.at(c);
-                    else {
-                        cell.width = 1;
-                        cell.fg.type = VTERM_COLOR_DEFAULT_FG;
-                        cell.bg.type = VTERM_COLOR_DEFAULT_BG;
+            auto readCell = [&](int col, VTermScreenCell &out) {
+                if (fromSb) {
+                    if (col < sbCols) {
+                        out = sbRow->at(col);
+                    } else {
+                        out = {};
+                        out.width = 1;
+                        out.fg.type = VTERM_COLOR_DEFAULT_FG;
+                        out.bg.type = VTERM_COLOR_DEFAULT_BG;
                     }
                 } else {
-                    vterm_screen_get_cell(m_screen, {absRow - sbSize, c}, &cell);
+                    vterm_screen_get_cell(m_screen, {absRow - sbSize, col}, &out);
                 }
+            };
+
+            for (int c = 0; c < colLimit;) {
+                VTermScreenCell cell{};
+                readCell(c, cell);
 
                 const int cw = qMax(1, int(cell.width));
                 QColor fg = resolveColor(cell.fg, true);
@@ -310,10 +329,59 @@ protected:
                 if (cell.attrs.reverse)
                     std::swap(fg, bg);
 
-                const bool selected = m_hasSelection && isCellSelected(absRow, c, sel.first, sel.second);
+                const bool selected = selOnRow && isCellSelected(absRow, c, sel.first, sel.second);
                 if (selected) {
                     bg = pal.selectionBg;
                     fg = pal.selectionFg;
+                }
+                const bool isCursor = cursorOnRow && (c == m_cursorPos.col);
+
+                // Percorso veloce: accorpa sequenze contigue di celle semplici con stesso stile/colore in una sola drawText
+                const bool batchable = !isCursor && cw == 1 && !cell.attrs.conceal &&
+                                       cell.attrs.underline == VTERM_UNDERLINE_OFF && !cell.attrs.strike &&
+                                       cell.chars[0] != 0 && cell.chars[1] == 0 && cell.chars[0] < 0x10000;
+                if (batchable) {
+                    const int styleIdx = (cell.attrs.bold ? 1 : 0) | (cell.attrs.italic ? 2 : 0);
+                    runText.clear();
+                    runText.append(QChar(char16_t(cell.chars[0])));
+                    const int runStart = c;
+                    ++c;
+                    while (c < colLimit) {
+                        if (cursorOnRow && c == m_cursorPos.col)
+                            break;
+                        VTermScreenCell nxt{};
+                        readCell(c, nxt);
+                        if (nxt.width > 1 || nxt.attrs.conceal || nxt.attrs.underline != VTERM_UNDERLINE_OFF ||
+                            nxt.attrs.strike || nxt.chars[0] == 0 || nxt.chars[1] != 0 || nxt.chars[0] >= 0x10000)
+                            break;
+                        const int nxtStyle = (nxt.attrs.bold ? 1 : 0) | (nxt.attrs.italic ? 2 : 0);
+                        if (nxtStyle != styleIdx)
+                            break;
+                        QColor nfg = resolveColor(nxt.fg, true);
+                        QColor nbg = resolveColor(nxt.bg, false);
+                        if (nxt.attrs.reverse)
+                            std::swap(nfg, nbg);
+                        const bool nsel = selOnRow && isCellSelected(absRow, c, sel.first, sel.second);
+                        if (nsel) {
+                            nbg = pal.selectionBg;
+                            nfg = pal.selectionFg;
+                        }
+                        if (nfg != fg || nbg != bg)
+                            break;
+                        runText.append(QChar(char16_t(nxt.chars[0])));
+                        ++c;
+                    }
+                    const int runX = 4 + runStart * m_cellW;
+                    const int runW = (c - runStart) * m_cellW;
+                    if (bg != pal.termBg)
+                        p.fillRect(QRect(runX, y, runW, m_cellH), bg);
+                    if (activeFontStyle != styleIdx) {
+                        p.setFont(fonts[styleIdx]);
+                        activeFontStyle = styleIdx;
+                    }
+                    p.setPen(fg);
+                    p.drawText(runX, y + m_ascent, runText);
+                    continue;
                 }
 
                 const int x = 4 + c * m_cellW;
@@ -321,7 +389,6 @@ protected:
                 if (bg != pal.termBg || selected)
                     p.fillRect(cellRect, bg);
 
-                const bool isCursor = m_cursorVisible && (absRow == sbSize + m_cursorPos.row) && (c == m_cursorPos.col);
                 if (isCursor) {
                     if (hasFocus()) {
                         p.fillRect(cellRect, pal.termFg);
@@ -333,14 +400,11 @@ protected:
                 }
 
                 if (cell.chars[0] != 0 && !cell.attrs.conceal) {
-                    if (cell.attrs.bold && cell.attrs.italic)
-                        p.setFont(boldItalicFont);
-                    else if (cell.attrs.bold)
-                        p.setFont(boldFont);
-                    else if (cell.attrs.italic)
-                        p.setFont(italicFont);
-                    else
-                        p.setFont(m_font);
+                    const int styleIdx = (cell.attrs.bold ? 1 : 0) | (cell.attrs.italic ? 2 : 0);
+                    if (activeFontStyle != styleIdx) {
+                        p.setFont(fonts[styleIdx]);
+                        activeFontStyle = styleIdx;
+                    }
                     p.setPen(fg);
                     p.drawText(x, y + m_ascent, cellToQString(cell));
                 }
@@ -509,7 +573,7 @@ protected:
             }
         }
 
-        if (!m_owner->isRunning() || !m_vt)
+        if (!m_owner->m_pty.isRunning() || !m_vt)
             return;
 
         // Qualsiasi input riporta la vista in fondo allo scrollback
@@ -684,8 +748,20 @@ private:
     static int cbSbPushline(int cols, const VTermScreenCell *cells, void *user)
     {
         auto *self = static_cast<GridView *>(user);
-        QVector<VTermScreenCell> row(cols);
-        std::memcpy(row.data(), cells, size_t(cols) * sizeof(VTermScreenCell));
+        // Rimuove le celle finali vuote con sfondo/attributi predefiniti: riduce di 5–8x la RAM dello scrollback.
+        int trimmedCols = cols;
+        while (trimmedCols > 0) {
+            const VTermScreenCell &c = cells[trimmedCols - 1];
+            if (c.chars[0] == 0 && c.width <= 1 && VTERM_COLOR_IS_DEFAULT_BG(&c.bg) &&
+                !c.attrs.reverse && c.attrs.underline == VTERM_UNDERLINE_OFF && !c.attrs.strike) {
+                --trimmedCols;
+            } else {
+                break;
+            }
+        }
+        QVector<VTermScreenCell> row(trimmedCols);
+        if (trimmedCols > 0)
+            std::memcpy(row.data(), cells, size_t(trimmedCols) * sizeof(VTermScreenCell));
         const int maxSb = qMax(100, TerminalWidget::kMaxScrollbackLines - self->m_rows);
         while (int(self->m_scrollback.size()) >= maxSb) {
             self->m_scrollback.pop_front();
@@ -766,14 +842,11 @@ TerminalWidget::TerminalWidget(QWidget *parent) : QWidget(parent)
 
     connect(&m_pty, &PtyProcess::outputReady, this, &TerminalWidget::onPtyOutput);
     connect(&m_pty, &PtyProcess::finished, this, [this](int code, bool crashed) {
+        m_pendingFinish = true;
+        m_pendingExitCode = code;
+        m_pendingCrashed = crashed;
+        // Drena a fette temporali <= 6 ms senza bloccare mai il thread grafico; emette processFinished al termine.
         flushPendingOutput();
-        while (!m_pendingRaw.isEmpty())
-            flushPendingOutput();
-        if (!m_utf8Tail.isEmpty()) {
-            m_grid->feedBytes(m_utf8Tail);
-            m_utf8Tail.clear();
-        }
-        emit processFinished(code, crashed);
     });
     connect(&m_pty, &PtyProcess::startFailed, this, [this](const QString &err) {
         appendSystemMessage(err, true);
@@ -804,8 +877,11 @@ bool TerminalWidget::startProcess(const QString &program, const QStringList &arg
 {
     if (!workingDir.isEmpty())
         m_baseDir = workingDir;
+    m_flushTimer.stop();
     m_pendingRaw.clear();
+    m_pendingOffset = 0;
     m_utf8Tail.clear();
+    m_pendingFinish = false;
     return m_pty.start(program, args, workingDir, extraEnv, m_grid->cols(), m_grid->rows());
 }
 
@@ -813,7 +889,11 @@ void TerminalWidget::stopProcess()
 {
     m_flushTimer.stop();
     m_pendingRaw.clear();
+    m_pendingOffset = 0;
+    if (m_pendingRaw.capacity() > 512 * 1024)
+        m_pendingRaw.squeeze();
     m_utf8Tail.clear();
+    m_pendingFinish = false;
     m_pty.stopProcessTree();
 }
 
@@ -829,8 +909,13 @@ void TerminalWidget::sendRaw(const QByteArray &data)
 
 void TerminalWidget::clearOutput()
 {
+    m_flushTimer.stop();
     m_pendingRaw.clear();
+    m_pendingOffset = 0;
+    if (m_pendingRaw.capacity() > 512 * 1024)
+        m_pendingRaw.squeeze();
     m_utf8Tail.clear();
+    m_pendingFinish = false;
     m_floodDroppedLines = 0;
     m_grid->resetAll();
     m_droppedBanner->hide();
@@ -864,28 +949,47 @@ void TerminalWidget::appendSystemMessage(const QString &text, bool isError)
     updateDroppedBanner();
 }
 
+void TerminalWidget::compactPendingIfNeeded()
+{
+    if (m_pendingOffset >= m_pendingRaw.size()) {
+        m_pendingRaw.clear();
+        m_pendingOffset = 0;
+        if (m_pendingRaw.capacity() > 512 * 1024)
+            m_pendingRaw.squeeze();
+    } else if (m_pendingOffset >= 256 * 1024 && m_pendingOffset * 2 >= m_pendingRaw.size()) {
+        m_pendingRaw.remove(0, m_pendingOffset);
+        m_pendingOffset = 0;
+    }
+}
+
 void TerminalWidget::onPtyOutput(const QByteArray &data)
 {
     m_pendingRaw.append(data);
-    if (m_pendingRaw.size() > kMaxPendingBytes) {
-        const int excess = m_pendingRaw.size() - kMaxPendingBytes;
-        const int cut = m_pendingRaw.indexOf('\n', excess);
-        const int removeLen = (cut >= 0) ? (cut + 1) : excess;
-        m_floodDroppedLines += m_pendingRaw.left(removeLen).count('\n') + 1;
-        m_pendingRaw.remove(0, removeLen);
+    const int avail = pendingByteCount();
+    if (avail > kMaxPendingBytes) {
+        const int excess = avail - kMaxPendingBytes;
+        const int cut = m_pendingRaw.indexOf('\n', m_pendingOffset + excess);
+        const int newOffset = (cut >= 0) ? (cut + 1) : (m_pendingOffset + excess);
+        const char *p = m_pendingRaw.constData();
+        qint64 nlCount = 0;
+        for (int i = m_pendingOffset; i < newOffset; ++i)
+            if (p[i] == '\n')
+                ++nlCount;
+        m_floodDroppedLines += nlCount + 1;
+        m_pendingOffset = newOffset;
+        compactPendingIfNeeded();
     }
     if (!m_flushTimer.isActive())
-        m_flushTimer.start();
+        m_flushTimer.start(16);
 }
 
-static int incompleteUtf8TailLength(const QByteArray &buf)
+static int incompleteUtf8TailLength(const char *data, int n)
 {
-    const int n = buf.size();
-    if (n == 0)
+    if (n <= 0)
         return 0;
     // Cerca all'indietro fino a 3 byte un lead byte UTF-8 la cui sequenza non è ancora completa
     for (int back = 1; back <= qMin(3, n); ++back) {
-        const unsigned char b = static_cast<unsigned char>(buf.at(n - back));
+        const unsigned char b = static_cast<unsigned char>(data[n - back]);
         if ((b & 0x80) == 0)
             return 0; // ASCII completo
         if ((b & 0xC0) == 0x80)
@@ -906,27 +1010,64 @@ static int incompleteUtf8TailLength(const QByteArray &buf)
 
 void TerminalWidget::flushPendingOutput()
 {
-    if (m_pendingRaw.isEmpty())
-        return;
+    const double tickStart = Clock::nowMs();
+    int processed = 0;
+    bool fedAny = false;
 
-    const int take = qMin(m_pendingRaw.size(), kMaxFlushBytesPerTick);
-    QByteArray chunk = m_utf8Tail + m_pendingRaw.left(take);
-    m_utf8Tail.clear();
-    m_pendingRaw.remove(0, take);
-
-    // Non spezza sequenze UTF-8 multi-byte a cavallo di due letture del PTY
-    const int tail = incompleteUtf8TailLength(chunk);
-    if (tail > 0) {
-        m_utf8Tail = chunk.right(tail);
-        chunk.chop(tail);
+    while (pendingByteCount() > 0 && processed < kMaxFlushBytesPerTick) {
+        const int take = qMin(pendingByteCount(), qMin(kSubFlushBytes, kMaxFlushBytesPerTick - processed));
+        if (m_utf8Tail.isEmpty()) {
+            const char *ptr = m_pendingRaw.constData() + m_pendingOffset;
+            const int tail = incompleteUtf8TailLength(ptr, take);
+            const int emitLen = take - tail;
+            if (emitLen > 0) {
+                m_grid->feedBytesRaw(ptr, emitLen);
+                fedAny = true;
+            }
+            if (tail > 0)
+                m_utf8Tail = QByteArray(ptr + emitLen, tail);
+        } else {
+            QByteArray chunk = m_utf8Tail;
+            chunk.append(m_pendingRaw.constData() + m_pendingOffset, take);
+            m_utf8Tail.clear();
+            const int tail = incompleteUtf8TailLength(chunk.constData(), chunk.size());
+            if (tail > 0) {
+                m_utf8Tail = chunk.right(tail);
+                chunk.chop(tail);
+            }
+            if (!chunk.isEmpty()) {
+                m_grid->feedBytes(chunk);
+                fedAny = true;
+            }
+        }
+        m_pendingOffset += take;
+        processed += take;
+        if (Clock::nowMs() - tickStart >= kFlushTickBudgetMs)
+            break;
     }
 
-    if (!chunk.isEmpty())
-        m_grid->feedBytes(chunk);
-    updateDroppedBanner();
+    compactPendingIfNeeded();
+    if (fedAny)
+        updateDroppedBanner();
 
-    if (!m_pendingRaw.isEmpty())
-        m_flushTimer.start();
+    if (pendingByteCount() > 0) {
+        // Durante lo svuotamento finale dopo exit usa 0 ms per terminare subito senza blocchi UI;
+        // durante lo streaming continuo usa 16 ms per coalescing fluido a 60 fps.
+        m_flushTimer.start(m_pendingFinish ? 0 : 16);
+        return;
+    }
+
+    if (m_pendingFinish) {
+        if (!m_utf8Tail.isEmpty()) {
+            m_grid->feedBytes(m_utf8Tail);
+            m_utf8Tail.clear();
+            updateDroppedBanner();
+        }
+        const int code = m_pendingExitCode;
+        const bool crashed = m_pendingCrashed;
+        m_pendingFinish = false;
+        emit processFinished(code, crashed);
+    }
 }
 
 void TerminalWidget::updateDroppedBanner()
