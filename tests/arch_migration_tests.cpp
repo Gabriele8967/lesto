@@ -2640,6 +2640,91 @@ private slots:
         QCOMPARE(client.workTreeRoot(), QDir(repoLf).absolutePath());
         QVERIFY(client.lastStatus().files.first().relPath == QLatin1String("solo_lf.txt"));
     }
+
+    // G1 (py1.sh): `lesto programma.py` aperto da solo senza progetto -> F5 DEVE eseguire
+    // nella cartella del file (con o senza fiducia) e mostrare un errore chiaro se manca l'interprete!
+    void g1_standalonePythonFileF5RunsWithoutProject()
+    {
+        QTemporaryDir dir;
+        const QString soloDir = dir.path() + QStringLiteral("/solo");
+        QVERIFY(QDir().mkpath(soloDir));
+        const QString pyFile = soloDir + QStringLiteral("/programma.py");
+        writeBytes(pyFile, "import os\nprint('CIAO_SOLO', 6*7, os.getcwd())\n");
+
+        auto runStandalone = [&](bool trusted) {
+            MainWindow win;
+            win.resize(1000, 700);
+            win.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&win));
+            win.openFile(pyFile, trusted);
+            QVERIFY(spinUntil([&] {
+                return win.activeTab() && win.activeTab()->loadState == LoadState::Ready;
+            }, 5000));
+
+            QAction *runAct = nullptr;
+            for (QAction *a : win.findChildren<QAction *>()) {
+                if (a->shortcut() == QKeySequence(Qt::Key_F5)) {
+                    runAct = a;
+                    break;
+                }
+            }
+            QVERIFY(runAct != nullptr);
+            bool started = false;
+            bool finished = false;
+            int exitCode = -1;
+            QObject::connect(win.runController(), &RunController::runStarted, &win, [&] { started = true; });
+            QObject::connect(win.runController(), &RunController::runFinished, &win,
+                             [&](int code, bool) {
+                                 exitCode = code;
+                                 finished = true;
+                             });
+            runAct->trigger();
+            QVERIFY2(spinUntil([&] { return finished; }, 8000),
+                     "py1: F5 su file Python aperto da solo senza progetto non ha avviato l'esecuzione!");
+            QVERIFY(started);
+            QCOMPARE(exitCode, 0);
+            const QString out = win.bottomPanel()->runTerminal()->plainText();
+            QVERIFY2(out.contains(QStringLiteral("CIAO_SOLO 42")),
+                     qPrintable(QStringLiteral("Output atteso mancante: ") + out));
+            QVERIFY2(out.contains(QFileInfo(soloDir).canonicalFilePath()),
+                     qPrintable(QStringLiteral("cwd errata nell'output: ") + out));
+        };
+
+        // 1) Senza fiducia esplicita (`lesto programma.py`)
+        runStandalone(false);
+        // 2) Con fiducia esplicita (`lesto --trust programma.py`)
+        runStandalone(true);
+
+        // 3) Interprete mancante: deve produrre un messaggio chiaro di errore
+        const QString fakeFile = soloDir + QStringLiteral("/manca.py");
+        writeBytes(fakeFile, "print(1)\n");
+        const QString savedExec =
+            LanguageRegistry::instance().configuredTool(QStringLiteral("python"), QStringLiteral("compiler"));
+        LanguageRegistry::instance().setConfiguredTool(QStringLiteral("python"), QStringLiteral("compiler"),
+                                                       QStringLiteral("/nonexistent/python_lesto_test_42"));
+        auto restoreExec = qScopeGuard([&] {
+            LanguageRegistry::instance().setConfiguredTool(QStringLiteral("python"), QStringLiteral("compiler"),
+                                                           savedExec);
+        });
+        MainWindow winErr;
+        winErr.resize(1000, 700);
+        winErr.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&winErr));
+        winErr.openFile(fakeFile, false);
+        QVERIFY(spinUntil([&] { return winErr.activeTab() && winErr.activeTab()->loadState == LoadState::Ready; }, 5000));
+        QString errMsg;
+        QObject::connect(winErr.runController(), &RunController::runError, &winErr,
+                         [&](const QString &m) { errMsg = m; });
+        for (QAction *a : winErr.findChildren<QAction *>()) {
+            if (a->shortcut() == QKeySequence(Qt::Key_F5)) {
+                a->trigger();
+                break;
+            }
+        }
+        QVERIFY2(spinUntil([&] { return !errMsg.isEmpty(); }, 3000),
+                 "Con interprete mancante su file singolo F5 deve mostrare un messaggio chiaro!");
+        QVERIFY(errMsg.contains(QStringLiteral("Manca")));
+    }
 };
 
 int main(int argc, char **argv)

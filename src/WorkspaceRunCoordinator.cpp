@@ -310,7 +310,9 @@ void WorkspaceRunCoordinator::runDocument(DocumentRecord *doc,
     const bool hasProj = m_project && !m_project->isScratch();
 
     // N3: se la scheda è trattenuta da un altro progetto chiuso/non attivo, NON usare mai strumenti/radice di B!
-    if (!doc->ownerProjectDir.isEmpty() && !isDocOwnedByActiveProject(doc)) {
+    // Un file singolo aperto da solo o esterno al progetto attivo ha ownerProjectId == 0 ed esegue
+    // in modo isolato nella propria cartella senza ereditare strumenti del progetto.
+    if (doc->ownerProjectId != 0 && !isDocOwnedByActiveProject(doc)) {
         const QString msg = tr("«%1» appartiene al progetto «%2» (non attivo): riapri quel progetto per eseguirlo con i suoi strumenti.")
                                 .arg(doc->filePath.isEmpty() ? tr("Senza nome") : QFileInfo(doc->filePath).fileName(),
                                      QDir(doc->ownerProjectDir).dirName());

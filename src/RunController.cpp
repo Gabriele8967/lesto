@@ -346,6 +346,15 @@ RunPlan RunController::buildPlan(const RunRequest &req)
         plan.workingDir = effectiveDir;
     } else if (prof->id == QLatin1String("python")) {
         const QString py = detectPythonInterpreter(req.projectDir, prof->id);
+        const bool pyFound =
+            !py.isEmpty() && ((QFileInfo::exists(py) && QFileInfo(py).isExecutable()) ||
+                              !QStandardPaths::findExecutable(py).isEmpty());
+        if (!pyFound) {
+            plan.error =
+                tr("Manca %1 nel sistema. Usa Configura nella tendina del linguaggio per scegliere un eseguibile.")
+                    .arg(py.isEmpty() ? QStringLiteral("python3") : py);
+            return plan;
+        }
         QString entry = effectiveFile;
         if (hasProject && target.startsWith(QLatin1String("Punto d'ingresso: ")))
             entry = QDir(req.projectDir).filePath(target.mid(18).trimmed());
