@@ -97,6 +97,10 @@ struct DocumentRecord {
     // Stato persistenza autosalvataggio bozza (N7)
     bool draftPersistFailed = false;
     QString lastDraftError;
+    quint64 lastDraftSavedRev = ~0ULL;
+    QString lastDraftSavedPath;
+    QString lastDraftSavedLang;
+    quint64 draftEpoch = 0;
 
     bool userChoseLanguage = false;
     bool proposalDismissed = false;
@@ -247,6 +251,17 @@ private:
     void startAsyncRead(DocumentId id, const QString &projectDirForDetect, int targetLine, int targetCol);
     void onDiskFileChanged(const QString &path);
     void checkDraftDiskConflict(DocumentRecord *r);
+    void flushDraftsAsync();
+    void waitPendingDraftSaves();
+    void removeDraftSafe(DocumentRecord *r);
+    bool needsDraftSave(const DocumentRecord *r, bool forceChangedCheck) const;
+    bool buildDraftSnapshot(const DocumentRecord *r, RecoveredDraft &out) const;
+    void applyDraftPersistOutcome(DocumentId id,
+                                  quint64 epoch,
+                                  quint64 rev,
+                                  const QString &path,
+                                  const QString &lang,
+                                  bool ok);
 
     QString m_instanceId;
     DocumentId m_nextId = 1;
@@ -255,6 +270,9 @@ private:
     QVector<DocumentId> m_order;
     QFileSystemWatcher m_watcher;
     QThreadPool m_ioPool;
+    QThreadPool m_draftPool;
+    bool m_draftJobActive = false;
+    bool m_draftReschedulePending = false;
 
     QTimer m_draftTimer;
     QTimer m_draftMaxWaitTimer;

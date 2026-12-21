@@ -402,21 +402,22 @@ DocumentController::DocumentController(QString instanceId, QObject *parent)
     : QObject(parent), m_instanceId(std::move(instanceId))
 {
     m_ioPool.setMaxThreadCount(2);
+    m_draftPool.setMaxThreadCount(1);
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &DocumentController::onDiskFileChanged);
 
     m_draftTimer.setSingleShot(true);
     m_draftTimer.setInterval(800);
-    connect(&m_draftTimer, &QTimer::timeout, this, &DocumentController::flushDrafts);
+    connect(&m_draftTimer, &QTimer::timeout, this, &DocumentController::flushDraftsAsync);
 
     // #12: max-wait 5 s mai azzerato durante digitazione continua
     m_draftMaxWaitTimer.setSingleShot(true);
     m_draftMaxWaitTimer.setInterval(5000);
-    connect(&m_draftMaxWaitTimer, &QTimer::timeout, this, &DocumentController::flushDrafts);
+    connect(&m_draftMaxWaitTimer, &QTimer::timeout, this, &DocumentController::flushDraftsAsync);
 
     // N7: ritenta automaticamente il salvataggio delle bozze fallite ogni 5 s anche senza nuove battute
     m_draftRetryTimer.setSingleShot(false);
     m_draftRetryTimer.setInterval(5000);
-    connect(&m_draftRetryTimer, &QTimer::timeout, this, &DocumentController::flushDrafts);
+    connect(&m_draftRetryTimer, &QTimer::timeout, this, &DocumentController::flushDraftsAsync);
 }
 
 DocumentController::~DocumentController()
@@ -424,6 +425,7 @@ DocumentController::~DocumentController()
     m_draftTimer.stop();
     m_draftMaxWaitTimer.stop();
     m_draftRetryTimer.stop();
+    m_draftPool.waitForDone();
     m_ioPool.waitForDone();
     qDeleteAll(m_records);
     m_records.clear();
@@ -1292,7 +1294,7 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
 
     r->editor->setModified(false);
     // Nota: ordine argomenti corretto (instanceId, draftId)!
-    SessionManager::removeDraft(m_instanceId, r->draftId);
+    removeDraftSafe(r);
     watchFile(newCanon);
 
     res.ok = true;
@@ -1343,7 +1345,7 @@ bool DocumentController::reloadFromDisk(DocumentId id)
         r->editor->setCursorPosition(qMin(line, qMax(0, r->editor->lines() - 1)), col);
         m_suppressEditSignals = prevSup;
     }
-    SessionManager::removeDraft(m_instanceId, r->draftId);
+    removeDraftSafe(r);
     emit documentTitleChanged(id);
     return true;
 }
@@ -1384,7 +1386,7 @@ bool DocumentController::reopenWithEncoding(DocumentId id, TextEncoding enc, boo
         r->editor->setModified(false);
         m_suppressEditSignals = prevSup;
     }
-    SessionManager::removeDraft(m_instanceId, r->draftId);
+    removeDraftSafe(r);
     emit documentTitleChanged(id);
     return !dec.lossy;
 }
@@ -1493,7 +1495,9 @@ void DocumentController::closeDocument(DocumentId id, bool discardDraft)
     if (!oldPath.isEmpty())
         unwatchFile(oldPath);
     if (discardDraft && !r->draftId.isEmpty())
-        SessionManager::removeDraft(m_instanceId, r->draftId);
+        removeDraftSafe(r);
+    else
+        waitPendingDraftSaves();
 
     m_records.remove(id);
     m_order.removeAll(id);
@@ -1508,25 +1512,46 @@ void DocumentController::closeDocument(DocumentId id, bool discardDraft)
     delete r;
 }
 
-void DocumentController::scheduleDraftAutosave()
+void DocumentController::waitPendingDraftSaves()
 {
-    m_draftTimer.start();
-    // #12: avvia max-wait 5 s una sola volta finché non viene eseguito flushDrafts()
-    if (!m_draftMaxWaitTimer.isActive())
-        m_draftMaxWaitTimer.start();
+    if (m_draftJobActive) {
+        m_draftPool.waitForDone();
+        m_draftJobActive = false;
+    }
 }
 
-bool DocumentController::persistDraftFor(DocumentId id)
+void DocumentController::removeDraftSafe(DocumentRecord *r)
 {
-    DocumentRecord *r = record(id);
-    if (!r || r->kind != DocumentKind::Text || r->forceReadOnly || !r->editor)
-        return true;
-    if (!r->editor->isModified() && !r->hasRecoveredDraft && !(r->filePath.isEmpty() && r->editor->length() > 0))
-        return true;
+    if (!r)
+        return;
+    waitPendingDraftSaves();
+    ++r->draftEpoch;
+    r->lastDraftSavedRev = ~0ULL;
+    r->lastDraftSavedPath.clear();
+    r->lastDraftSavedLang.clear();
+    if (!r->draftId.isEmpty())
+        SessionManager::removeDraft(m_instanceId, r->draftId);
+}
 
+bool DocumentController::needsDraftSave(const DocumentRecord *r, bool checkChanged) const
+{
+    if (!r || r->kind != DocumentKind::Text || r->forceReadOnly || !r->editor)
+        return false;
+    if (!r->editor->isModified() && !r->hasRecoveredDraft && !(r->filePath.isEmpty() && r->editor->length() > 0))
+        return false;
+    if (!checkChanged || r->draftPersistFailed)
+        return true;
+    return r->editor->revision() != r->lastDraftSavedRev || r->filePath != r->lastDraftSavedPath ||
+           r->languageId != r->lastDraftSavedLang;
+}
+
+bool DocumentController::buildDraftSnapshot(const DocumentRecord *r, RecoveredDraft &d) const
+{
+    if (!r || !r->editor)
+        return false;
     int line = 0, col = 0;
     r->editor->getCursorPosition(&line, &col);
-    RecoveredDraft d;
+    d = RecoveredDraft{};
     d.instanceId = m_instanceId;
     d.draftId = r->draftId;
     d.originInstanceId = r->originInstanceId;
@@ -1551,29 +1576,158 @@ bool DocumentController::persistDraftFor(DocumentId id)
         d.baseDiskSize = r->baseDiskVersion.size;
         d.baseDiskMtimeNs = r->baseDiskVersion.mtimeNs;
     }
+    return true;
+}
 
-    const bool ok = SessionManager::saveDraft(d);
+void DocumentController::applyDraftPersistOutcome(DocumentId id,
+                                                  quint64 epoch,
+                                                  quint64 rev,
+                                                  const QString &path,
+                                                  const QString &lang,
+                                                  bool ok)
+{
+    DocumentRecord *r = record(id);
+    if (!r || r->draftEpoch != epoch)
+        return;
     if (!ok) {
         r->draftPersistFailed = true;
         r->lastDraftError = tr("Impossibile salvare la bozza di recupero su disco: verifica spazio o permessi.");
         emit draftPersistenceFailed(id, r->lastDraftError);
         if (!m_draftRetryTimer.isActive())
             m_draftRetryTimer.start();
-        return false;
+        return;
     }
-
+    r->lastDraftSavedRev = rev;
+    r->lastDraftSavedPath = path;
+    r->lastDraftSavedLang = lang;
     if (r->draftPersistFailed) {
         r->draftPersistFailed = false;
         r->lastDraftError.clear();
         emit draftPersistenceRecovered(id);
     }
-    return true;
+}
+
+void DocumentController::scheduleDraftAutosave()
+{
+    m_draftTimer.start();
+    // #12: avvia max-wait 5 s una sola volta finché non viene eseguito flushDraftsAsync()
+    if (!m_draftMaxWaitTimer.isActive())
+        m_draftMaxWaitTimer.start();
+}
+
+void DocumentController::flushDraftsAsync()
+{
+    m_draftTimer.stop();
+    m_draftMaxWaitTimer.stop();
+    if (m_draftJobActive) {
+        m_draftReschedulePending = true;
+        return;
+    }
+
+    struct PendingTask {
+        DocumentId id = 0;
+        quint64 epoch = 0;
+        quint64 rev = 0;
+        QString path;
+        QString lang;
+        RecoveredDraft draft;
+    };
+    QVector<PendingTask> tasks;
+    for (DocumentId id : m_order) {
+        DocumentRecord *r = record(id);
+        if (!needsDraftSave(r, true))
+            continue;
+        PendingTask t;
+        t.id = id;
+        t.epoch = r->draftEpoch;
+        t.rev = r->editor->revision();
+        t.path = r->filePath;
+        t.lang = r->languageId;
+        if (buildDraftSnapshot(r, t.draft))
+            tasks.push_back(std::move(t));
+    }
+    if (tasks.isEmpty()) {
+        bool anyFailed = false;
+        for (DocumentId id : m_order)
+            if (const DocumentRecord *r = record(id); r && r->draftPersistFailed)
+                anyFailed = true;
+        if (!anyFailed)
+            m_draftRetryTimer.stop();
+        return;
+    }
+
+    m_draftJobActive = true;
+    m_draftReschedulePending = false;
+    QPointer<DocumentController> guard(this);
+    m_draftPool.start([guard, tasks = std::move(tasks)]() mutable {
+        struct Outcome {
+            DocumentId id = 0;
+            quint64 epoch = 0;
+            quint64 rev = 0;
+            QString path;
+            QString lang;
+            bool ok = false;
+        };
+        QVector<Outcome> outcomes;
+        outcomes.reserve(tasks.size());
+        for (const PendingTask &t : tasks) {
+            const bool ok = SessionManager::saveDraft(t.draft);
+            outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, ok});
+        }
+        QMetaObject::invokeMethod(
+            guard,
+            [guard, outcomes = std::move(outcomes)] {
+                if (!guard)
+                    return;
+                guard->m_draftJobActive = false;
+                bool allOk = true;
+                for (const Outcome &o : outcomes) {
+                    if (!o.ok)
+                        allOk = false;
+                    guard->applyDraftPersistOutcome(o.id, o.epoch, o.rev, o.path, o.lang, o.ok);
+                }
+                if (allOk) {
+                    bool anyStillFailed = false;
+                    for (DocumentId id : guard->m_order)
+                        if (const DocumentRecord *r = guard->record(id); r && r->draftPersistFailed)
+                            anyStillFailed = true;
+                    if (!anyStillFailed)
+                        guard->m_draftRetryTimer.stop();
+                } else if (!guard->m_draftRetryTimer.isActive()) {
+                    guard->m_draftRetryTimer.start();
+                }
+                if (guard->m_draftReschedulePending) {
+                    guard->m_draftReschedulePending = false;
+                    guard->scheduleDraftAutosave();
+                }
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+bool DocumentController::persistDraftFor(DocumentId id)
+{
+    waitPendingDraftSaves();
+    DocumentRecord *r = record(id);
+    if (!needsDraftSave(r, false))
+        return true;
+    RecoveredDraft d;
+    if (!buildDraftSnapshot(r, d))
+        return true;
+    const quint64 epoch = r->draftEpoch;
+    const quint64 rev = r->editor->revision();
+    const QString path = r->filePath;
+    const QString lang = r->languageId;
+    const bool ok = SessionManager::saveDraft(d);
+    applyDraftPersistOutcome(id, epoch, rev, path, lang, ok);
+    return ok;
 }
 
 bool DocumentController::flushDrafts()
 {
     m_draftTimer.stop();
     m_draftMaxWaitTimer.stop();
+    waitPendingDraftSaves();
     bool allOk = true;
     for (DocumentId id : m_order) {
         if (!persistDraftFor(id))
