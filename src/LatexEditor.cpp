@@ -11,7 +11,11 @@
 #include <Qsci/qscicommand.h>
 #include <Qsci/qscicommandset.h>
 
+#include <QAccessible>
+#include <QAccessibleWidget>
+#include <QCoreApplication>
 #include <QFontDatabase>
+#include <QHash>
 #include <QJsonObject>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -19,6 +23,7 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QSettings>
+#include <QTimer>
 #include <QToolTip>
 
 #include <algorithm>
@@ -55,6 +60,35 @@ QString snippetPreview(const QString &snippet)
 bool isIdentChar(QChar c)
 {
     return c.isLetterOrNumber() || c == '_';
+}
+
+// QScintilla's built-in QsciAccessibleScintillaBase calls SCI_COUNTCHARACTERS(0, pos)
+// in O(N) on every SCN_UPDATEUI / paintEvent (~37 ms/frame near EOF of a 10 MB file).
+// Providing a lightweight O(1) QAccessibleWidget for LatexEditor avoids that scan while
+// keeping the widget accessible with EditableText role.
+QAccessibleInterface *fastLatexEditorAccessibleFactory(const QString &classname, QObject *object)
+{
+    if (classname == QLatin1String("LatexEditor") && object && object->isWidgetType())
+        return new QAccessibleWidget(static_cast<QWidget *>(object), QAccessible::EditableText);
+    return nullptr;
+}
+
+struct WordWrapPrefsCache {
+    QString scope;
+    QHash<QString, bool> pending;
+    QTimer *flushTimer = nullptr;
+    bool quitHooked = false;
+};
+
+WordWrapPrefsCache &wordWrapPrefs()
+{
+    static WordWrapPrefsCache c;
+    return c;
+}
+
+QString currentSettingsScope()
+{
+    return QCoreApplication::organizationName() + QLatin1Char('\x1f') + QCoreApplication::applicationName();
 }
 } // namespace
 
@@ -101,6 +135,12 @@ void CompletionPopup::paintEvent(QPaintEvent *e)
 
 LatexEditor::LatexEditor(QWidget *parent) : QsciScintilla(parent)
 {
+    static const bool a11yInstalled = [] {
+        QAccessible::installFactory(fastLatexEditorAccessibleFactory);
+        return true;
+    }();
+    Q_UNUSED(a11yInstalled);
+
     setUtf8(true);
     m_monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     m_monoFont.setPointSize(11);
@@ -284,17 +324,63 @@ bool LatexEditor::defaultWordWrapForLanguage(const QString &langId)
 
 bool LatexEditor::savedWordWrapForLanguage(const QString &langId)
 {
-    const QString key = QStringLiteral("editor/wordWrap/%1").arg(langId.isEmpty() ? QStringLiteral("text") : langId);
+    const QString normLang = langId.isEmpty() ? QStringLiteral("text") : langId;
+    WordWrapPrefsCache &c = wordWrapPrefs();
+    const QString scope = currentSettingsScope();
+    if (c.scope == scope) {
+        auto it = c.pending.constFind(normLang);
+        if (it != c.pending.constEnd())
+            return *it;
+    }
+    const QString key = QStringLiteral("editor/wordWrap/%1").arg(normLang);
     QSettings s;
     if (s.contains(key))
         return s.value(key).toBool();
     return defaultWordWrapForLanguage(langId);
 }
 
+void LatexEditor::flushSavedWordWrapPreferences()
+{
+    WordWrapPrefsCache &c = wordWrapPrefs();
+    if (c.flushTimer)
+        c.flushTimer->stop();
+    if (c.pending.isEmpty())
+        return;
+    if (c.scope == currentSettingsScope()) {
+        QSettings s;
+        for (auto it = c.pending.constBegin(); it != c.pending.constEnd(); ++it)
+            s.setValue(QStringLiteral("editor/wordWrap/%1").arg(it.key()), it.value());
+    }
+    c.pending.clear();
+}
+
 void LatexEditor::setSavedWordWrapForLanguage(const QString &langId, bool enabled)
 {
-    const QString key = QStringLiteral("editor/wordWrap/%1").arg(langId.isEmpty() ? QStringLiteral("text") : langId);
-    QSettings().setValue(key, enabled);
+    const QString normLang = langId.isEmpty() ? QStringLiteral("text") : langId;
+    WordWrapPrefsCache &c = wordWrapPrefs();
+    const QString scope = currentSettingsScope();
+    if (c.scope != scope) {
+        c.pending.clear();
+        c.scope = scope;
+    }
+    c.pending.insert(normLang, enabled);
+
+    QCoreApplication *app = QCoreApplication::instance();
+    if (!app) {
+        flushSavedWordWrapPreferences();
+        return;
+    }
+    if (!c.flushTimer) {
+        c.flushTimer = new QTimer(app);
+        c.flushTimer->setSingleShot(true);
+        c.flushTimer->setInterval(400);
+        QObject::connect(c.flushTimer, &QTimer::timeout, [] { LatexEditor::flushSavedWordWrapPreferences(); });
+    }
+    if (!c.quitHooked) {
+        c.quitHooked = true;
+        QObject::connect(app, &QCoreApplication::aboutToQuit, [] { LatexEditor::flushSavedWordWrapPreferences(); });
+    }
+    c.flushTimer->start();
 }
 
 void LatexEditor::setWordWrapEnabled(bool enabled)
@@ -517,8 +603,8 @@ QStringList LatexEditor::localDocumentWords() const
         static const QRegularExpression wordRe(QStringLiteral("\\b[A-Za-z_][A-Za-z0-9_]{2,}\\b"));
         QSet<QString> seen;
         QStringList out;
-        // Limita la scansione ai primi 200 KB per restare istantaneo anche su file grandi.
-        const QString src = text().left(200000);
+        // Limita la scansione ai primi 200 KB senza copiare l'intero buffer (evita allocazioni su file 10 MB).
+        const QString src = range(0, 200000);
         for (auto it = wordRe.globalMatch(src); it.hasNext();) {
             const QString w = it.next().captured(0);
             if (!seen.contains(w)) {
@@ -727,20 +813,27 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
         // N11 (c4.sh): se la riga corrente è una parola chiave di rientro completa (es. "fi", "done", "end", "else"),
         // allineala al blocco di apertura prima di calcolare il ritorno a capo (tutto in 1 solo annullamento).
         if (!prof->indent.decreaseOnKeywords.isEmpty()) {
-            QStringList prevLines;
-            const int prevStart = qMax(0, line0 - 200);
-            prevLines.reserve(line0 - prevStart);
-            for (int ln = prevStart; ln < line0; ++ln)
-                prevLines.push_back(readLineClean(ln));
-            const AutoIndent::DedentEdit kd =
-                AutoIndent::computeNewlineKeywordDedent(lineStr, prevLines, *prof, m_indentStyle);
-            if (kd.kind == AutoIndent::DedentEdit::ReplaceLinePrefix) {
-                const int oldPrefixBytes = lineStr.left(kd.replaceEndCol).toUtf8().size();
-                replaceRange(lineStart, lineStart + oldPrefixBytes, kd.replacement);
-                const int deltaBytes = kd.replacement.toUtf8().size() - oldPrefixBytes;
-                pos = qMax(lineStart, pos + deltaBytes);
-                lineStr = readLineClean(line0);
-                charCol = range(lineStart, pos).size();
+            const QString baseInd = AutoIndent::leadingWhitespace(lineStr);
+            const QString rest = lineStr.mid(baseInd.size());
+            int wEnd = 0;
+            while (wEnd < rest.size() && (rest.at(wEnd).isLetterOrNumber() || rest.at(wEnd) == '_'))
+                ++wEnd;
+            if (wEnd > 0 && prof->indent.decreaseOnKeywords.contains(rest.left(wEnd))) {
+                QStringList prevLines;
+                const int prevStart = qMax(0, line0 - 200);
+                prevLines.reserve(line0 - prevStart);
+                for (int ln = prevStart; ln < line0; ++ln)
+                    prevLines.push_back(readLineClean(ln));
+                const AutoIndent::DedentEdit kd =
+                    AutoIndent::computeNewlineKeywordDedent(lineStr, prevLines, *prof, m_indentStyle);
+                if (kd.kind == AutoIndent::DedentEdit::ReplaceLinePrefix) {
+                    const int oldPrefixBytes = lineStr.left(kd.replaceEndCol).toUtf8().size();
+                    replaceRange(lineStart, lineStart + oldPrefixBytes, kd.replacement);
+                    const int deltaBytes = kd.replacement.toUtf8().size() - oldPrefixBytes;
+                    pos = qMax(lineStart, pos + deltaBytes);
+                    lineStr = readLineClean(line0);
+                    charCol = range(lineStart, pos).size();
+                }
             }
         }
 
@@ -785,52 +878,80 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
         const int charCol = range(lineStart, pos).size();
 
         // 1) Rientro automatico (}, ), ], else/elif/except/fi/done/end, \end{}, </tag>)
+        // Controlla prima con costo O(1) se il carattere può davvero attivare un rientro elettrico
+        // prima di leggere le 200 righe precedenti da Scintilla!
         if (!hasSel && typed.size() == 1) {
-            const QString nextLineStr = (line0 + 1 < lines()) ? readLineClean(line0 + 1) : QString();
-            bool balancedAhead = false;
-            if (m_autoCloseEnabled && prof->indent.decreaseOnChars.contains(typed) &&
-                nextLineStr.trimmed() == typed) {
-                const QChar closeCh = typed.at(0);
-                const QChar openCh = (closeCh == '}') ? '{' : (closeCh == ']') ? '[' : '(';
-                int openCnt = 0, closeCnt = 0;
-                const int scanLines = qMin(lines(), 4000);
-                for (int ln = 0; ln < scanLines; ++ln) {
-                    const QString clean = AutoIndent::stripStringsAndComments(readLineClean(ln), *prof);
-                    for (QChar c : clean) {
-                        if (c == openCh) ++openCnt;
-                        else if (c == closeCh) ++closeCnt;
+            const QChar tc = typed.at(0);
+            const bool isCloseCh = prof->indent.decreaseOnChars.contains(typed);
+            const bool maybeLatexEnd = prof->indent.latexEnvs && tc == '}';
+            const bool maybeHtmlEnd = prof->indent.htmlXmlTags && tc == '>';
+            const bool maybeKwDelim =
+                !prof->indent.decreaseOnKeywords.isEmpty() &&
+                (tc == ' ' || tc == ':' || tc == ';' || tc == '(' || tc == ')' || tc == '#' || tc == '\t');
+            if (isCloseCh || maybeLatexEnd || maybeHtmlEnd || maybeKwDelim) {
+                const QString nextLineStr = (isCloseCh && line0 + 1 < lines()) ? readLineClean(line0 + 1) : QString();
+                bool balancedAhead = false;
+                if (m_autoCloseEnabled && isCloseCh && nextLineStr.trimmed() == typed) {
+                    const QChar closeCh = tc;
+                    const QChar openCh = (closeCh == '}') ? '{' : (closeCh == ']') ? '[' : '(';
+                    int openCnt = 0, closeCnt = 0;
+                    const int scanLines = qMin(lines(), 4000);
+                    for (int ln = 0; ln < scanLines; ++ln) {
+                        const QString clean = AutoIndent::stripStringsAndComments(readLineClean(ln), *prof);
+                        for (QChar c : clean) {
+                            if (c == openCh) ++openCnt;
+                            else if (c == closeCh) ++closeCnt;
+                        }
+                    }
+                    balancedAhead = (openCnt <= closeCnt);
+                }
+
+                // Legge le 200 righe precedenti solo quando serve davvero per trovare il blocco di apertura
+                bool needPrevLines = false;
+                if (maybeLatexEnd || maybeHtmlEnd) {
+                    const QString trimmed = lineStr.left(charCol).trimmed();
+                    needPrevLines = (maybeLatexEnd && trimmed.startsWith(QLatin1String("\\end{"))) ||
+                                    (maybeHtmlEnd && trimmed.startsWith(QLatin1String("</")));
+                } else if (maybeKwDelim) {
+                    const QString baseInd = AutoIndent::leadingWhitespace(lineStr);
+                    if (!baseInd.isEmpty() && charCol > baseInd.size()) {
+                        const QString wordBefore = lineStr.mid(baseInd.size(), charCol - baseInd.size());
+                        needPrevLines = prof->indent.decreaseOnKeywords.contains(wordBefore);
                     }
                 }
-                balancedAhead = (openCnt <= closeCnt);
-            }
-            QStringList prevLines;
-            const int prevStart = qMax(0, line0 - 200);
-            prevLines.reserve(line0 - prevStart);
-            for (int ln = prevStart; ln < line0; ++ln)
-                prevLines.push_back(readLineClean(ln));
-            const AutoIndent::DedentEdit de = AutoIndent::computeElectricDedent(
-                lineStr, charCol, nextLineStr, typed, *prof, m_indentStyle, balancedAhead, prevLines);
-            if (de.kind == AutoIndent::DedentEdit::SkipToNextLineEnd) {
-                const int nextLineStart = int(sci(SCI_POSITIONFROMLINE, line0 + 1));
-                const int nextLineEnd = int(sci(SCI_GETLINEENDPOSITION, line0 + 1));
-                beginUndoAction();
-                // Rimuove la riga vuota corrente (fino all'inizio della riga successiva) e posiziona il cursore dopo la parentesi
-                replaceRange(lineStart, nextLineStart, {});
-                const int removed = nextLineStart - lineStart;
-                sci(SCI_GOTOPOS, nextLineEnd - removed);
-                endUndoAction();
-                updatePopup(false);
-                return;
-            }
-            if (de.kind == AutoIndent::DedentEdit::ReplaceLinePrefix) {
-                const int fromByte = lineStart + int(lineStr.left(de.replaceStartCol).toUtf8().size());
-                const int toByte = lineStart + int(lineStr.left(de.replaceEndCol).toUtf8().size());
-                beginUndoAction();
-                replaceRange(fromByte, toByte, de.replacement);
-                sci(SCI_GOTOPOS, fromByte + int(de.replacement.toUtf8().size()));
-                endUndoAction();
-                updatePopup(false);
-                return;
+
+                QStringList prevLines;
+                if (needPrevLines) {
+                    const int prevStart = qMax(0, line0 - 200);
+                    prevLines.reserve(line0 - prevStart);
+                    for (int ln = prevStart; ln < line0; ++ln)
+                        prevLines.push_back(readLineClean(ln));
+                }
+
+                const AutoIndent::DedentEdit de = AutoIndent::computeElectricDedent(
+                    lineStr, charCol, nextLineStr, typed, *prof, m_indentStyle, balancedAhead, prevLines);
+                if (de.kind == AutoIndent::DedentEdit::SkipToNextLineEnd) {
+                    const int nextLineStart = int(sci(SCI_POSITIONFROMLINE, line0 + 1));
+                    const int nextLineEnd = int(sci(SCI_GETLINEENDPOSITION, line0 + 1));
+                    beginUndoAction();
+                    // Rimuove la riga vuota corrente (fino all'inizio della riga successiva) e posiziona il cursore dopo la parentesi
+                    replaceRange(lineStart, nextLineStart, {});
+                    const int removed = nextLineStart - lineStart;
+                    sci(SCI_GOTOPOS, nextLineEnd - removed);
+                    endUndoAction();
+                    updatePopup(false);
+                    return;
+                }
+                if (de.kind == AutoIndent::DedentEdit::ReplaceLinePrefix) {
+                    const int fromByte = lineStart + int(lineStr.left(de.replaceStartCol).toUtf8().size());
+                    const int toByte = lineStart + int(lineStr.left(de.replaceEndCol).toUtf8().size());
+                    beginUndoAction();
+                    replaceRange(fromByte, toByte, de.replacement);
+                    sci(SCI_GOTOPOS, fromByte + int(de.replacement.toUtf8().size()));
+                    endUndoAction();
+                    updatePopup(false);
+                    return;
+                }
             }
         }
 

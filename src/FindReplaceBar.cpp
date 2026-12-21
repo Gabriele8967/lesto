@@ -773,6 +773,7 @@ void FindReplaceBar::attachEditor(LatexEditor *editor)
     }
 
     m_editor = editor;
+    clearTextSnapshotCache();
     m_matches.clear();
     m_totalCount = 0;
     m_currentIndex = -1;
@@ -781,6 +782,7 @@ void FindReplaceBar::attachEditor(LatexEditor *editor)
     if (m_editor) {
         m_editor->installEventFilter(this);
         m_textConn = connect(m_editor, &LatexEditor::revisionChanged, this, [this](quint64) {
+            clearTextSnapshotCache();
             if (isVisible() && !m_findEdit->text().isEmpty())
                 m_editReSearchTimer.start();
         });
@@ -834,6 +836,7 @@ void FindReplaceBar::closeBar()
 {
     cancelPendingSearch();
     m_editReSearchTimer.stop();
+    clearTextSnapshotCache();
     if (m_editor)
         m_editor->clearFindHighlights();
     m_matches.clear();
@@ -873,6 +876,33 @@ void FindReplaceBar::cancelPendingSearch()
     m_searchRunning = false;
 }
 
+QByteArray FindReplaceBar::editorUtf8Snapshot()
+{
+    if (!m_editor)
+        return {};
+    const quint64 rev = m_editor->revision();
+    if (m_cachedTextEditor == m_editor && m_cachedTextRev == rev && !m_cachedTextUtf8.isEmpty())
+        return m_cachedTextUtf8;
+    QByteArray utf8 = m_editor->utf8Text();
+    // Mantiene la cache solo per file grandi (>= 64 KB) mentre la barra è aperta; rilasciata a chiusura/modifica.
+    if (utf8.size() >= 65536 && isVisible()) {
+        m_cachedTextEditor = m_editor;
+        m_cachedTextRev = rev;
+        m_cachedTextUtf8 = utf8;
+    } else {
+        clearTextSnapshotCache();
+    }
+    return utf8;
+}
+
+void FindReplaceBar::clearTextSnapshotCache()
+{
+    m_cachedTextEditor = nullptr;
+    m_cachedTextRev = ~0ULL;
+    m_cachedTextUtf8.clear();
+    m_cachedTextUtf8.squeeze();
+}
+
 void FindReplaceBar::startAsyncSearch(bool jumpToNearest)
 {
     cancelPendingSearch();
@@ -898,7 +928,7 @@ void FindReplaceBar::startAsyncSearch(bool jumpToNearest)
     m_cancelFlag = cancel;
     m_searchRunning = true;
 
-    const QByteArray textUtf8 = m_editor->utf8Text();
+    const QByteArray textUtf8 = editorUtf8Snapshot();
     const QByteArray queryUtf8 = qStr.toUtf8();
     const EditorSearchOptions opts = currentOptions();
     const auto selRange = m_editor->selectionByteRange();

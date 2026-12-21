@@ -57,6 +57,7 @@ public:
     static bool defaultWordWrapForLanguage(const QString &langId);
     static bool savedWordWrapForLanguage(const QString &langId);
     static void setSavedWordWrapForLanguage(const QString &langId, bool enabled);
+    static void flushSavedWordWrapPreferences();
     void setWordWrapEnabled(bool enabled);
     bool wordWrapEnabled() const { return m_wordWrapEnabled; }
 

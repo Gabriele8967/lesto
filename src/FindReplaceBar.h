@@ -125,6 +125,8 @@ private:
     void updateReadOnlyState();
     EditorSearchOptions currentOptions() const;
     int findNearestMatchIndex(int bytePos, bool forward) const;
+    QByteArray editorUtf8Snapshot();
+    void clearTextSnapshotCache();
 
     QPointer<LatexEditor> m_editor;
     QWidget *m_replaceRow = nullptr;
@@ -159,6 +161,12 @@ private:
     QTimer m_editReSearchTimer;
     QMetaObject::Connection m_textConn;
     QMetaObject::Connection m_viewportConn;
+
+    // Cache temporanea dello snapshot UTF-8 per la sola revisione attiva mentre la barra è aperta
+    // (azzerata subito alla chiusura o alla modifica: zero memoria trattenuta, zero copie ripetute su 10 MB).
+    QPointer<LatexEditor> m_cachedTextEditor;
+    quint64 m_cachedTextRev = ~0ULL;
+    QByteArray m_cachedTextUtf8;
 };
 
 // Dialogo leggero "Vai alla riga" (Ctrl+G), supporta "riga" e "riga:colonna".

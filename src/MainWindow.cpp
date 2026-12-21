@@ -1501,6 +1501,7 @@ void MainWindow::closeEvent(QCloseEvent *e)
             SessionManager::removeDraft(m_instanceId, d->draftId);
     }
     persistSession();
+    LatexEditor::flushSavedWordWrapPreferences();
     m_runCoord->stopExecution();
     m_runCoord->shutdownAllLsp();
     m_latex->preview()->setEnabled(false);
