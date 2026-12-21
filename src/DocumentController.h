@@ -118,6 +118,7 @@ struct DocumentRecord {
     QString lastDraftSavedPath;
     QString lastDraftSavedLang;
     quint64 draftEpoch = 0;
+    quint64 lastPersistedDraftGen = 0;
 
     bool userChoseLanguage = false;
     bool proposalDismissed = false;
@@ -292,7 +293,8 @@ private:
                                   quint64 rev,
                                   const QString &path,
                                   const QString &lang,
-                                  bool ok);
+                                  bool ok,
+                                  quint64 savedGen = 0);
 
     QString m_instanceId;
     DocumentId m_nextId = 1;

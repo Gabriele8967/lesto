@@ -1584,7 +1584,7 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
     res.latestDisk = r->diskVersion;
     emit documentTitleChanged(id);
     emit documentFormatChanged(id);
-    if (!prevFilePath.isEmpty() && prevFilePath != newCanon)
+    if (prevFilePath != newCanon)
         emit documentRenamed(id, prevFilePath, newCanon);
     emit documentSaved(id, newCanon);
     if (r->externalConflict)
@@ -1766,12 +1766,14 @@ bool DocumentController::onPathRenamed(const QString &oldPath, const QString &ne
         }
 
         // #13: aggiorna immediatamente metadati bozza; se saveDraft fallisce, registra mappa fallback
-        // legata a (istanza, bozza, generazione) e verificata su disco!
+        // legata alla generazione REALE persistita nei metadati su disco (che loadDraftFromMeta legge)!
         if (r->editor && (r->editor->isModified() || r->hasRecoveredDraft)) {
+            const quint64 prevGen = r->lastPersistedDraftGen;
             if (!persistDraftFor(id)) {
-                SessionManager::recordRenameFallback(m_instanceId, r->draftId, r->draftEpoch, prevPath, updated);
-            } else {
-                SessionManager::retireRenameFallback(m_instanceId, r->draftId, r->draftEpoch);
+                if (prevGen > 0)
+                    SessionManager::recordRenameFallback(m_instanceId, r->draftId, prevGen, prevPath, updated);
+            } else if (prevGen > 0) {
+                SessionManager::retireRenameFallback(m_instanceId, r->draftId, prevGen);
             }
         }
 
@@ -1848,6 +1850,7 @@ void DocumentController::removeDraftSafe(DocumentRecord *r)
     if (m_inFlightDraftIds.contains(r->id))
         waitPendingDraftSaves();
     ++r->draftEpoch;
+    r->lastPersistedDraftGen = 0;
     r->lastDraftSavedRev = ~0ULL;
     r->lastDraftSavedPath.clear();
     r->lastDraftSavedLang.clear();
@@ -1941,7 +1944,8 @@ void DocumentController::applyDraftPersistOutcome(DocumentId id,
                                                   quint64 rev,
                                                   const QString &path,
                                                   const QString &lang,
-                                                  bool ok)
+                                                  bool ok,
+                                                  quint64 savedGen)
 {
     DocumentRecord *r = record(id);
     if (!r || r->draftEpoch != epoch)
@@ -1953,6 +1957,11 @@ void DocumentController::applyDraftPersistOutcome(DocumentId id,
         if (!m_draftRetryTimer.isActive())
             m_draftRetryTimer.start();
         return;
+    }
+    if (savedGen > 0) {
+        if (r->lastPersistedDraftGen > 0 && r->lastPersistedDraftGen != savedGen)
+            SessionManager::retireRenameFallback(m_instanceId, r->draftId, r->lastPersistedDraftGen);
+        r->lastPersistedDraftGen = savedGen;
     }
     r->lastDraftSavedRev = rev;
     r->lastDraftSavedPath = path;
@@ -2030,6 +2039,7 @@ void DocumentController::flushDraftsAsync()
             QString lang;
             bool ok = false;
             bool skipped = false;
+            quint64 savedGen = 0;
         };
         QVector<Outcome> outcomes;
         outcomes.reserve(tasks.size());
@@ -2041,17 +2051,18 @@ void DocumentController::flushDraftsAsync()
         };
         for (const PendingTask &t : tasks) {
             if (isCancelled(t.draft.draftId)) {
-                outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, true, true});
+                outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, true, true, 0});
                 continue;
             }
             if (workerDelayMs > 0)
                 QThread::msleep(static_cast<unsigned long>(workerDelayMs));
             if (isCancelled(t.draft.draftId)) {
-                outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, true, true});
+                outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, true, true, 0});
                 continue;
             }
-            const bool ok = SessionManager::saveDraft(t.draft);
-            outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, ok, false});
+            quint64 savedGen = 0;
+            const bool ok = SessionManager::saveDraft(t.draft, &savedGen);
+            outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, ok, false, savedGen});
         }
         QMetaObject::invokeMethod(
             guard,
@@ -2077,7 +2088,7 @@ void DocumentController::flushDraftsAsync()
                         continue;
                     if (!o.ok)
                         allOk = false;
-                    guard->applyDraftPersistOutcome(o.id, o.epoch, o.rev, o.path, o.lang, o.ok);
+                    guard->applyDraftPersistOutcome(o.id, o.epoch, o.rev, o.path, o.lang, o.ok, o.savedGen);
                 }
                 if (allOk) {
                     bool anyStillFailed = false;
@@ -2111,8 +2122,9 @@ bool DocumentController::persistDraftFor(DocumentId id)
     const quint64 rev = r->editor->revision();
     const QString path = r->filePath;
     const QString lang = r->languageId;
-    const bool ok = SessionManager::saveDraft(d);
-    applyDraftPersistOutcome(id, epoch, rev, path, lang, ok);
+    quint64 savedGen = 0;
+    const bool ok = SessionManager::saveDraft(d, &savedGen);
+    applyDraftPersistOutcome(id, epoch, rev, path, lang, ok, savedGen);
     return ok;
 }
 

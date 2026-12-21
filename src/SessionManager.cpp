@@ -475,7 +475,7 @@ static bool loadDraftFromMeta(
     return true;
 }
 
-bool SessionManager::saveDraft(const RecoveredDraft &draft)
+bool SessionManager::saveDraft(const RecoveredDraft &draft, quint64 *savedGenOut)
 {
     if (draft.draftId.isEmpty())
         return false;
@@ -553,6 +553,8 @@ bool SessionManager::saveDraft(const RecoveredDraft &draft)
         if (fi.fileName() != contentFileName && fi.fileName() != (genPrefix + QStringLiteral(".meta.json")))
             QFile::remove(fi.absoluteFilePath());
     }
+    if (savedGenOut)
+        *savedGenOut = nextGen;
     return true;
 }
 

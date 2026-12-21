@@ -94,7 +94,7 @@ public:
 
     // Recupero bozze: ogni istanza salva nella propria sottocartella recovery/<instanceId>/.
     // Scrittura generazionale verificata (contenuto + sha256 + metadati): restituisce true solo se verificata.
-    static bool saveDraft(const RecoveredDraft &draft);
+    static bool saveDraft(const RecoveredDraft &draft, quint64 *savedGenOut = nullptr);
     static void removeDraft(const QString &instanceId, const QString &draftId);
     // Rimuove solo le bozze dell'istanza specificata (mai quelle non ancora recuperate di altre istanze).
     static void clearInstanceDrafts(const QString &instanceId);

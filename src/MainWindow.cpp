@@ -161,6 +161,7 @@ void MainWindow::wireCoordinators()
                 DocumentRecord *d = m_docs->record(id);
                 if (!d)
                     return;
+                const QString oldOwnerDir = d->ownerProjectDir;
                 // Aggiorna proprietà rispetto al progetto attivo se il file è stato salvato/spostato altrove (#20)
                 if (!newPath.isEmpty() && !m_project->isScratch()) {
                     if (ProjectContext::isPathInsideDir(newPath, projectDir())) {
@@ -170,13 +171,18 @@ void MainWindow::wireCoordinators()
                         d->ownerProjectId = 0;
                         d->ownerProjectDir = ProjectContext::canonicalizeDir(QFileInfo(newPath).absolutePath());
                     }
+                } else if (!newPath.isEmpty()) {
+                    d->ownerProjectId = 0;
+                    d->ownerProjectDir = ProjectContext::canonicalizeDir(QFileInfo(newPath).absolutePath());
                 }
-                if (!oldPath.isEmpty() && oldPath != newPath && d->editor) {
+                if (oldPath != newPath && d->editor) {
                     if (d->editor->isLatex()) {
                         if (id == m_tabs->activeDocId())
                             m_latex->configureProjectForDoc(d, false);
                     } else {
-                        m_runCoord->notifyLspDidClose(oldPath, d->languageId, d->ownerProjectDir);
+                        // #13: chiude il vecchio URI usando la VECCHIA directory proprietaria!
+                        if (!oldPath.isEmpty())
+                            m_runCoord->notifyLspDidClose(oldPath, d->languageId, oldOwnerDir);
                         m_runCoord->ensureLspForDoc(d);
                     }
                 }

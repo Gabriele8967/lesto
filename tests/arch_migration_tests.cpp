@@ -30,6 +30,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QPdfDocument>
 #include <QProcess>
 #include <QSettings>
 #include <QStandardPaths>
@@ -1664,7 +1665,9 @@ private slots:
         QCOMPARE(readBytes(file), QByteArray("contenuto_originale_11\n"));
     }
 
-    // #13: Se saveDraft fallisce durante la rinomina di un file sporco, registra mappa fallback + stato errore!
+    // #13: Dopo un autosalvataggio reale (generazione 1 su disco), se saveDraft fallisce durante la rinomina
+    // di un file sporco, registra mappa fallback con la generazione REALE dei metadati così il recupero
+    // da disco (loadRecoverableDrafts) apre il file col NUOVO percorso `newCanon`, non `oldCanon`!
     void draft13_renameWithUnwritableStateRecordsFallbackAndError()
     {
         if (::geteuid() == 0)
@@ -1675,36 +1678,57 @@ private slots:
         const QString newFile = proj.path() + "/sporco_b.py";
         writeBytes(oldFile, "x = 1\n");
 
-        MainWindow win;
-        win.resize(1000, 700);
-        win.show();
-        QVERIFY(QTest::qWaitForWindowExposed(&win));
-        win.openFile(oldFile, true, false);
-        QVERIFY(spinUntil([&] { return win.fileLoaded(); }, 3000));
-        win.editor()->setText("x = 2 # sporco\n");
+        QString instId;
+        QString draftId;
+        quint64 savedGen = 0;
+        QString oldCanon;
+        QString newCanon;
+        {
+            MainWindow win;
+            win.resize(1000, 700);
+            win.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&win));
+            win.openFile(oldFile, true, false);
+            QVERIFY(spinUntil([&] { return win.fileLoaded(); }, 3000));
+            win.editor()->insert(QStringLiteral("# sporco_13\n"));
+            // Persiste la bozza reale (generazione 1 su disco) PRIMA del chmod 0500!
+            QVERIFY(win.documentController()->flushDrafts());
+            savedGen = win.activeTab()->lastPersistedDraftGen;
+            QVERIFY2(savedGen >= 1, "La bozza persistita deve registrare la generazione >= 1!");
 
-        const QString oldCanon = QFileInfo(oldFile).canonicalFilePath();
-        const QString instDir = SessionManager::recoveryDir() + '/' + win.instanceId();
-        QDir().mkpath(instDir);
-        QCOMPARE(::chmod(instDir.toLocal8Bit().constData(), 0500), 0);
+            instId = win.instanceId();
+            draftId = win.activeTab()->draftId;
+            oldCanon = QFileInfo(oldFile).canonicalFilePath();
+            const QString instDir = SessionManager::recoveryDir() + '/' + instId;
+            QCOMPARE(::chmod(instDir.toLocal8Bit().constData(), 0500), 0);
 
-        QVERIFY(QFile::rename(oldFile, newFile));
-        const QString newCanon = QFileInfo(newFile).canonicalFilePath();
-        QVERIFY(win.documentController()->onPathRenamed(oldFile, newFile));
+            QVERIFY(QFile::rename(oldFile, newFile));
+            newCanon = QFileInfo(newFile).canonicalFilePath();
+            QVERIFY(win.documentController()->onPathRenamed(oldFile, newFile));
 
-        ::chmod(instDir.toLocal8Bit().constData(), 0700);
-        QVERIFY2(win.activeTab()->draftPersistFailed,
-                 "Il fallimento di saveDraft durante rename non è stato registrato su draftPersistFailed!");
-        QCOMPARE(SessionManager::resolveRenameFallback(win.instanceId(), win.activeTab()->draftId,
-                                                       win.activeTab()->draftEpoch, oldCanon),
-                 newCanon);
+            ::chmod(instDir.toLocal8Bit().constData(), 0700);
+            QVERIFY2(win.activeTab()->draftPersistFailed,
+                     "Il fallimento di saveDraft durante rename non è stato registrato su draftPersistFailed!");
+            // Simula crash prima del retry: deregistra l'istanza senza rimuovere la bozza su disco!
+            SessionManager::unregisterInstance(instId);
+        }
+
+        // Verifica REALE del lettore di produzione (loadRecoverableDrafts legge metaGen == 1 dal .meta.json!)
+        const auto recovered = SessionManager::loadRecoverableDrafts(QStringLiteral("inst-next-boot-13"));
+        bool foundWithNewPath = false;
+        for (const auto &d : recovered) {
+            if (d.draftId == draftId) {
+                QCOMPARE(d.generation, savedGen);
+                QCOMPARE(d.filePath, newCanon);
+                foundWithNewPath = true;
+            }
+        }
+        QVERIFY2(foundWithNewPath,
+                 "#13: loadRecoverableDrafts non ha risolto la rinomina usando la generazione reale nei metadati!");
         // Un altro file/bozza ricreato come `oldCanon` NON deve ereditare il vecchio fallback (#13)!
-        QVERIFY(SessionManager::resolveRenameFallback(win.instanceId(), QStringLiteral("altro-draft-id"), 0, oldCanon)
+        QVERIFY(SessionManager::resolveRenameFallback(instId, QStringLiteral("altro-draft-id"), savedGen, oldCanon)
                     .isEmpty());
-        SessionManager::retireRenameFallback(win.instanceId(), win.activeTab()->draftId, win.activeTab()->draftEpoch);
-        QVERIFY(SessionManager::resolveRenameFallback(win.instanceId(), win.activeTab()->draftId,
-                                                      win.activeTab()->draftEpoch, oldCanon)
-                    .isEmpty());
+        SessionManager::retireRenameFallback(instId, draftId, savedGen);
         SessionManager::clearAllDrafts();
     }
 
@@ -2518,12 +2542,21 @@ private slots:
 
         QVERIFY2(spinUntil([&] { return QFileInfo::exists(exportedPdf); }, 25000),
                  "L'esportazione PDF N5 non è stata completata!");
-        // Verifica che il PDF esportato contenga VERSECONDA (non il vecchio Full di F5!)
+        // Verifica REALE leggendo il testo del PDF esportato su disco: DEVE contenere VERSECONDA e NON VERPRIMA!
         QVERIFY(win.lastResult().requestId != 0);
         QVERIFY(win.lastResult().ok);
+        QPdfDocument pdfDoc;
+        QCOMPARE(pdfDoc.load(exportedPdf), QPdfDocument::Error::None);
+        QVERIFY(pdfDoc.pageCount() >= 1);
+        const QString pdfText = pdfDoc.getAllText(0).text();
+        QVERIFY2(pdfText.contains(QStringLiteral("VERSECONDA")),
+                 qPrintable(QStringLiteral("Il PDF esportato non contiene VERSECONDA! Testo letto: ") + pdfText));
+        QVERIFY2(!pdfText.contains(QStringLiteral("VERPRIMA")),
+                 qPrintable(QStringLiteral("Il PDF esportato contiene ancora VERPRIMA! Testo letto: ") + pdfText));
     }
 
-    // E5 (#20): Salva con nome di un capitolo LaTeX in un altro progetto deve ricalcolare il target!
+    // E5 (#20): Salva con nome di un capitolo LaTeX in un altro progetto E primo salvataggio di un foglio
+    // senza nome nel progetto devono entrambi riconfigurare subito il target LaTeX attivo!
     void e5_saveAsLatexReconfiguresTarget20()
     {
         QTemporaryDir projA, projB;
@@ -2545,12 +2578,23 @@ private slots:
         QVERIFY(spinUntil([&] { return win.editor() && win.fileLoaded(); }, 4000));
         QCOMPARE(win.currentLatexMainRelPath(), QStringLiteral("mainA.tex"));
 
-        // Salva con nome in projB/cap1.tex -> il target deve aggiornarsi a mainB.tex in projB!
+        // 1) Salva con nome in projB/cap1.tex -> il target deve aggiornarsi a mainB.tex in projB!
         const auto res = win.saveTabDirect(win.activeTabIndex(), capB, std::nullopt, true);
         QVERIFY(res.ok);
         QCOMPARE(win.currentLatexMainRelPath(), QStringLiteral("mainB.tex"));
         QCOMPARE(QFileInfo(win.preview()->projectDir()).canonicalFilePath(),
                  QFileInfo(projB.path()).canonicalFilePath());
+
+        // 2) Primo salvataggio di un foglio LaTeX SENZA NOME dentro projA -> esce subito dallo scratch!
+        win.newUntitledTab(QStringLiteral("latex"));
+        win.editor()->insert(QStringLiteral("\\documentclass{article}\\begin{document}NUOVO_20\\end{document}\n"));
+        const QString firstSaved = projA.path() + QStringLiteral("/primo_salvataggio.tex");
+        const auto resFirst = win.saveTabDirect(win.activeTabIndex(), firstSaved, std::nullopt, true);
+        QVERIFY(resFirst.ok);
+        QCOMPARE(QFileInfo(win.preview()->projectDir()).canonicalFilePath(),
+                 QFileInfo(projA.path()).canonicalFilePath());
+        QVERIFY2(win.activeTab()->ownerProjectId == win.projectContext()->id(),
+                 "#20: il foglio senza nome salvato dentro projA deve appartenere a projA!");
     }
 
     // E6 (#15): Anche se .git/config cambia pushurl fra la conferma e l'avvio di git push,
