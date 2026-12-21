@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
+#include <QUuid>
 
 GitClient::GitClient(QObject *parent) : QObject(parent)
 {
@@ -114,7 +115,10 @@ void GitClient::scheduleRefresh(int delayMs)
     m_refreshTimer.start(delayMs);
 }
 
-void GitClient::runGitAsync(const QString &cwd, const QStringList &args, DoneCallback cb)
+void GitClient::runGitAsync(const QString &cwd,
+                            const QStringList &args,
+                            DoneCallback cb,
+                            const QList<QPair<QString, QString>> &extraConfig)
 {
     if (m_gitExe.isEmpty()) {
         cb({false, 127, {}, tr("Git non trovato nel sistema.")});
@@ -132,6 +136,18 @@ void GitClient::runGitAsync(const QString &cwd, const QStringList &args, DoneCal
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
     env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+    if (!extraConfig.isEmpty()) {
+        bool okCount = false;
+        int baseIdx = env.value(QStringLiteral("GIT_CONFIG_COUNT")).toInt(&okCount);
+        if (!okCount || baseIdx < 0)
+            baseIdx = 0;
+        for (const auto &kv : extraConfig) {
+            env.insert(QStringLiteral("GIT_CONFIG_KEY_%1").arg(baseIdx), kv.first);
+            env.insert(QStringLiteral("GIT_CONFIG_VALUE_%1").arg(baseIdx), kv.second);
+            ++baseIdx;
+        }
+        env.insert(QStringLiteral("GIT_CONFIG_COUNT"), QString::number(baseIdx));
+    }
     p->setProcessEnvironment(env);
 
     connect(p, &QProcess::finished, this, [p, cb = std::move(cb)](int code, QProcess::ExitStatus st) {
@@ -694,6 +710,8 @@ void GitClient::pushResolved(const GitPushTarget &target)
 
         struct PushBatchState {
             QStringList urls;
+            QString pushedSha;
+            QString shaRefspec;
             int nextIndex = 0;
             QStringList succeededUrls;
             QStringList failedDetails;
@@ -720,31 +738,53 @@ void GitClient::pushResolved(const GitPushTarget &target)
                 done();
                 return;
             }
-            // Tutte le URL confermate sono riuscite: aggiorna il ref remoto locale e l'upstream separatamente
-            auto finalizeSuccess = [this, gen, done]() {
+            // Tutte le URL confermate sono riuscite: aggiorna il ref remoto locale all'esatto commit pushato
+            // (mai rileggendo il ramo locale, che può essere avanzato nel frattempo!) e controlla gli errori.
+            auto finalize = [this, gen, done](bool ok, const QString &msg) {
                 if (gen == m_repoGen) {
-                    emit pushFinished(true, tr("Pubblicazione riuscita."));
+                    emit pushFinished(ok, msg);
                     refreshStatusNow();
                 }
                 done();
             };
-            runGitAsync(wt, {QStringLiteral("update-ref"),
-                             QStringLiteral("refs/remotes/%1/%2").arg(remote, remBranch),
-                             QStringLiteral("refs/heads/%1").arg(localBranch)},
-                        [this, gen, wt, remote, localBranch, remBranch, setUp, finalizeSuccess](const GitCommandResult &) {
-                            if (gen != m_repoGen || !setUp) {
-                                finalizeSuccess();
+            runGitAsync(
+                wt,
+                {QStringLiteral("update-ref"), QStringLiteral("refs/remotes/%1/%2").arg(remote, remBranch),
+                 st->pushedSha},
+                [this, gen, wt, remote, localBranch, remBranch, setUp, finalize](const GitCommandResult &ur) {
+                    if (gen != m_repoGen) {
+                        finalize(false, QString());
+                        return;
+                    }
+                    if (!ur.ok) {
+                        const QString detail = (ur.stderrText + '\n' + ur.stdoutText).trimmed();
+                        finalize(false, tr("Pubblicato sul remoto, ma impossibile aggiornare il riferimento locale: %1")
+                                            .arg(detail));
+                        return;
+                    }
+                    if (!setUp) {
+                        finalize(true, tr("Pubblicazione riuscita."));
+                        return;
+                    }
+                    runGitAsync(
+                        wt,
+                        {QStringLiteral("branch"), QStringLiteral("--set-upstream-to=%1/%2").arg(remote, remBranch),
+                         localBranch},
+                        [finalize](const GitCommandResult &br) {
+                            if (!br.ok) {
+                                const QString detail = (br.stderrText + '\n' + br.stdoutText).trimmed();
+                                finalize(false,
+                                         tr("Pubblicato sul remoto, ma impossibile impostare il ramo di tracciamento: %1")
+                                             .arg(detail));
                                 return;
                             }
-                            runGitAsync(wt, {QStringLiteral("branch"),
-                                             QStringLiteral("--set-upstream-to=%1/%2").arg(remote, remBranch),
-                                             localBranch},
-                                        [finalizeSuccess](const GitCommandResult &) { finalizeSuccess(); });
+                            finalize(true, tr("Pubblicazione riuscita."));
                         });
+                });
         };
 
         auto step = std::make_shared<std::function<void()>>();
-        *step = [this, gen, wt, refspec, st, finishBatch, step]() {
+        *step = [this, gen, wt, st, finishBatch, step]() {
             if (gen != m_repoGen) {
                 finishBatch();
                 return;
@@ -754,7 +794,16 @@ void GitClient::pushResolved(const GitPushTarget &target)
                 return;
             }
             const QString url = st->urls.at(st->nextIndex++);
-            runGitAsync(wt, {QStringLiteral("push"), QStringLiteral("--"), url, refspec},
+            // #15: blocca QUALSIASI regola url.*.insteadOf / url.*.pushInsteadOf aggiunta dopo la conferma
+            // vincolando un prefisso nonce irripetibile all'URL esatta confermata (Git applica la riscrittura
+            // una sola volta sul prefisso più lungo, conservando credenziali, SSH e configurazione HTTP).
+            const QString nonce =
+                QStringLiteral("lesto-pinned-%1://").arg(QUuid::createUuid().toString(QUuid::Id128));
+            const QList<QPair<QString, QString>> pinCfg{
+                {QStringLiteral("url.%1.pushInsteadOf").arg(url), nonce},
+                {QStringLiteral("url.%1.insteadOf").arg(url), nonce},
+            };
+            runGitAsync(wt, {QStringLiteral("push"), QStringLiteral("--"), nonce, st->shaRefspec},
                         [st, url, step](const GitCommandResult &r) {
                             if (r.ok) {
                                 st->succeededUrls << url;
@@ -763,9 +812,31 @@ void GitClient::pushResolved(const GitPushTarget &target)
                                 st->failedDetails << QStringLiteral("%1: %2").arg(url, detail);
                             }
                             (*step)();
-                        });
+                        },
+                        pinCfg);
         };
-        (*step)();
+
+        // Cattura l'OID esatto del commit UNA volta prima di spingere verso una o più URL
+        runGitAsync(wt, {QStringLiteral("rev-parse"), QStringLiteral("--verify"),
+                         QStringLiteral("refs/heads/%1^{commit}").arg(localBranch)},
+                    [this, gen, remBranch, st, step, done](const GitCommandResult &rr) {
+                        if (gen != m_repoGen) {
+                            done();
+                            return;
+                        }
+                        const QString sha = rr.stdoutText.trimmed();
+                        if (!rr.ok || sha.isEmpty()) {
+                            const QString detail = (rr.stderrText + '\n' + rr.stdoutText).trimmed();
+                            emit pushFinished(false,
+                                              tr("Impossibile risolvere il commit locale da pubblicare: %1").arg(detail));
+                            refreshStatusNow();
+                            done();
+                            return;
+                        }
+                        st->pushedSha = sha;
+                        st->shaRefspec = QStringLiteral("%1:refs/heads/%2").arg(sha, remBranch);
+                        (*step)();
+                    });
     });
 }
 

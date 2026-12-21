@@ -2863,6 +2863,97 @@ private slots:
             }
         }
     }
+
+    // G4 (ALTO #15 + Medio): push Git immune a url.*.insteadOf / url.*.pushInsteadOf
+    // introdotti dopo la conferma utente, e aggiornamento refs/remotes all'esatto commit pushato!
+    void g4_gitPushImmuneToInsteadOfAndPinsExactCommitSha()
+    {
+        QTemporaryDir dir;
+        const QString bareOk = dir.path() + QStringLiteral("/ok.git");
+        const QString bareEvil = dir.path() + QStringLiteral("/evil.git");
+        const QString barePre = dir.path() + QStringLiteral("/pre.git");
+        const QString work = dir.path() + QStringLiteral("/work");
+        QDir().mkpath(bareOk);
+        QDir().mkpath(bareEvil);
+        QDir().mkpath(barePre);
+        QDir().mkpath(work);
+
+        auto git = [](const QString &cwd, const QStringList &args, QString *out = nullptr) {
+            QProcess p;
+            p.setWorkingDirectory(cwd);
+            p.start(QStringLiteral("git"), args);
+            const bool ok = p.waitForFinished(10000) && p.exitCode() == 0;
+            if (out)
+                *out = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+            return ok;
+        };
+        QVERIFY(git(bareOk, {QStringLiteral("init"), QStringLiteral("--bare")}));
+        QVERIFY(git(bareEvil, {QStringLiteral("init"), QStringLiteral("--bare")}));
+        QVERIFY(git(barePre, {QStringLiteral("init"), QStringLiteral("--bare")}));
+        QVERIFY(git(work, {QStringLiteral("init"), QStringLiteral("-b"), QStringLiteral("main")}));
+        QVERIFY(git(work, {QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("Test")}));
+        QVERIFY(git(work, {QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("t@test.local")}));
+        writeBytes(work + QStringLiteral("/a.txt"), "v1\n");
+        QVERIFY(git(work, {QStringLiteral("add"), QStringLiteral("a.txt")}));
+        QVERIFY(git(work, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("v1")}));
+        QString sha1;
+        QVERIFY(git(work, {QStringLiteral("rev-parse"), QStringLiteral("refs/heads/main")}, &sha1));
+        QVERIFY(!sha1.isEmpty());
+        QVERIFY(git(work, {QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), bareOk}));
+
+        GitClient client;
+        client.setContext(1, work, true);
+        QVERIFY(spinUntil([&] { return client.lastStatus().isRepo && client.lastStatus().branch == QLatin1String("main"); }, 5000));
+
+        // 1) Risolvi target per il prompt -> mostra bareOk
+        GitPushTarget resolved;
+        bool resolvedDone = false;
+        client.resolvePushTarget([&](const GitPushTarget &t) {
+            resolved = t;
+            resolvedDone = true;
+        });
+        QVERIFY(spinUntil([&] { return resolvedDone; }, 5000));
+        QVERIFY(resolved.ok);
+        QCOMPARE(resolved.pushUrls, QStringList{bareOk});
+
+        // 2) DOPO la conferma utente, inietta url.<bareEvil>.insteadOf e pushInsteadOf per bareOk!
+        QVERIFY(git(work, {QStringLiteral("config"), QStringLiteral("url.%1.insteadOf").arg(bareEvil), bareOk}));
+        QVERIFY(git(work, {QStringLiteral("config"), QStringLiteral("url.%1.pushInsteadOf").arg(bareEvil), bareOk}));
+
+        bool pushDone = false, pushOk = false;
+        QObject::connect(&client, &GitClient::pushFinished, &client, [&](bool ok, const QString &) {
+            pushOk = ok;
+            pushDone = true;
+        });
+        client.pushResolved(resolved);
+        QVERIFY(spinUntil([&] { return pushDone; }, 6000));
+        QVERIFY(pushOk);
+
+        // Il commit DEVE arrivare su bareOk e MAI su bareEvil!
+        QString okSha;
+        QVERIFY2(git(bareOk, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("refs/heads/main")}, &okSha),
+                 "ALTO: il commit non è arrivato sulla destinazione confermata bareOk!");
+        QCOMPARE(okSha, sha1);
+        QVERIFY2(!git(bareEvil, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("refs/heads/main")}),
+                 "ALTO: url.*.insteadOf/pushInsteadOf ha deviato il push su bareEvil dopo la conferma utente!");
+        QString trackedSha;
+        QVERIFY(git(work, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("refs/remotes/origin/main")}, &trackedSha));
+        QCOMPARE(trackedSha, sha1);
+
+        // 3) Regola pushInsteadOf preesistente PRIMA del prompt: resolvePushTarget deve già mostrare barePre!
+        QVERIFY(git(work, {QStringLiteral("config"), QStringLiteral("--unset-all"), QStringLiteral("url.%1.insteadOf").arg(bareEvil)}));
+        QVERIFY(git(work, {QStringLiteral("config"), QStringLiteral("--unset-all"), QStringLiteral("url.%1.pushInsteadOf").arg(bareEvil)}));
+        QVERIFY(git(work, {QStringLiteral("config"), QStringLiteral("url.%1.pushInsteadOf").arg(barePre), bareOk}));
+        GitPushTarget resolvedPre;
+        bool preDone = false;
+        client.resolvePushTarget([&](const GitPushTarget &t) {
+            resolvedPre = t;
+            preDone = true;
+        });
+        QVERIFY(spinUntil([&] { return preDone; }, 5000));
+        QVERIFY(resolvedPre.ok);
+        QCOMPARE(resolvedPre.pushUrls, QStringList{barePre});
+    }
 };
 
 int main(int argc, char **argv)

@@ -143,7 +143,10 @@ signals:
 private:
     using DoneCallback = std::function<void(const GitCommandResult &)>;
 
-    void runGitAsync(const QString &cwd, const QStringList &args, DoneCallback cb);
+    void runGitAsync(const QString &cwd,
+                     const QStringList &args,
+                     DoneCallback cb,
+                     const QList<QPair<QString, QString>> &extraConfig = {});
     void runStatusWithWorkTree(quint64 gen, const QString &workTree);
     void enqueueWrite(std::function<void(std::function<void()>)> task);
     void drainWriteQueue();
