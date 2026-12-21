@@ -141,6 +141,118 @@ QString toDisplayText(const DecodedText &dec)
     return (dec.eol == EolStyle::Mixed) ? dec.text : normalizeEolToLf(dec.text);
 }
 
+// Percorso veloce a zero copie UTF-16 per file UTF-8 validi senza NUL:
+// valida RFC-3629 e rileva EOL in una singola scansione sui byte grezzi.
+bool tryFastUtf8Decode(const QByteArray &raw,
+                       std::optional<TextEncoding> forcedEncoding,
+                       DecodedText &metaOut,
+                       QByteArray &utf8DisplayOut)
+{
+    if (forcedEncoding.has_value() && *forcedEncoding != TextEncoding::Utf8)
+        return false;
+
+    const int total = raw.size();
+    const auto *p = reinterpret_cast<const unsigned char *>(raw.constData());
+    int start = 0;
+    bool hasBom = false;
+
+    if (total >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) {
+        hasBom = true;
+        start = 3;
+    } else if (!forcedEncoding.has_value() && total >= 2 &&
+               ((p[0] == 0xFF && p[1] == 0xFE) || (p[0] == 0xFE && p[1] == 0xFF))) {
+        return false; // UTF-16 BOM
+    }
+
+    int crlf = 0, lf = 0, cr = 0;
+    int i = start;
+    while (i < total) {
+        const unsigned char b = p[i];
+        if (b < 0x80) {
+            if (b == 0)
+                return false; // NUL: usa percorso decodeBytes per sostituzione sicura
+            if (b == '\r') {
+                if (i + 1 < total && p[i + 1] == '\n') {
+                    ++crlf;
+                    i += 2;
+                    continue;
+                }
+                ++cr;
+            } else if (b == '\n') {
+                ++lf;
+            }
+            ++i;
+            continue;
+        }
+        if (b >= 0xC2 && b <= 0xDF) {
+            if (i + 1 >= total || (p[i + 1] & 0xC0) != 0x80)
+                return false;
+            i += 2;
+        } else if (b == 0xE0) {
+            if (i + 2 >= total || p[i + 1] < 0xA0 || p[i + 1] > 0xBF || (p[i + 2] & 0xC0) != 0x80)
+                return false;
+            i += 3;
+        } else if ((b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF)) {
+            if (i + 2 >= total || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80)
+                return false;
+            i += 3;
+        } else if (b == 0xED) {
+            if (i + 2 >= total || p[i + 1] < 0x80 || p[i + 1] > 0x9F || (p[i + 2] & 0xC0) != 0x80)
+                return false;
+            i += 3;
+        } else if (b == 0xF0) {
+            if (i + 3 >= total || p[i + 1] < 0x90 || p[i + 1] > 0xBF ||
+                (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80)
+                return false;
+            i += 4;
+        } else if (b >= 0xF1 && b <= 0xF3) {
+            if (i + 3 >= total || (p[i + 1] & 0xC0) != 0x80 ||
+                (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80)
+                return false;
+            i += 4;
+        } else if (b == 0xF4) {
+            if (i + 3 >= total || p[i + 1] < 0x80 || p[i + 1] > 0x8F ||
+                (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80)
+                return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+
+    const int kinds = (crlf > 0 ? 1 : 0) + (lf > 0 ? 1 : 0) + (cr > 0 ? 1 : 0);
+    EolStyle eol = EolStyle::LF;
+    if (kinds > 1)
+        eol = EolStyle::Mixed;
+    else if (crlf > 0)
+        eol = EolStyle::CRLF;
+    else if (cr > 0)
+        eol = EolStyle::CR;
+
+    metaOut = DecodedText{};
+    metaOut.encoding = TextEncoding::Utf8;
+    metaOut.hasBom = hasBom;
+    metaOut.eol = eol;
+    metaOut.lossy = false;
+
+    if (eol == EolStyle::LF || eol == EolStyle::Mixed) {
+        utf8DisplayOut = hasBom ? raw.mid(3) : raw;
+    } else {
+        utf8DisplayOut.clear();
+        utf8DisplayOut.reserve(total - start);
+        for (int k = start; k < total; ++k) {
+            if (p[k] == '\r') {
+                if (k + 1 < total && p[k + 1] == '\n')
+                    ++k;
+                utf8DisplayOut.append('\n');
+            } else {
+                utf8DisplayOut.append(char(p[k]));
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 // ------------------------------------------------------------------ DiskVersion
@@ -723,6 +835,8 @@ void DocumentController::startAsyncRead(DocumentId id,
         QString readError;
         DiskVersion disk;
         DecodedText decoded;
+        bool fastUtf8 = false;
+        QByteArray utf8Display;
         QString detectedLangId;
         IndentStyle indentStyle;
     };
@@ -757,8 +871,8 @@ void DocumentController::startAsyncRead(DocumentId id,
             return;
         }
 
-        // Registra sempre la versione attuale sul disco
-        r->diskVersion = out.disk;
+        // Registra sempre i metadati della versione attuale sul disco (senza trattenere rawBytes in RAM)
+        r->diskVersion = out.disk.metadataOnly();
 
         if (!out.detectedLangId.isEmpty() && out.detectedLangId != r->languageId && !r->userChoseLanguage) {
             r->languageId = out.detectedLangId;
@@ -790,7 +904,7 @@ void DocumentController::startAsyncRead(DocumentId id,
         }
 
         // Lettura ordinaria dal disco: questa è la versione di base pulita del documento
-        r->baseDiskVersion = out.disk;
+        r->baseDiskVersion = out.disk.metadataOnly();
         r->hasBaseDiskVersion = true;
         r->needsBaseVerification = false;
         r->externalConflict = false;
@@ -803,7 +917,7 @@ void DocumentController::startAsyncRead(DocumentId id,
         if (out.decoded.lossy && !r->forceReadOnly) {
             // I4 (#8): byte non UTF-8 validi -> sola lettura + banner scelta codifica!
             r->loadState = LoadState::Ready;
-            r->editor->setText(toDisplayText(out.decoded));
+            r->editor->setUtf8Text(toDisplayText(out.decoded).toUtf8());
             r->editor->setModified(false);
             r->editor->setReadOnly(true);
             watchFile(expectedPath);
@@ -819,11 +933,15 @@ void DocumentController::startAsyncRead(DocumentId id,
         if (r->forceReadOnly) {
             // File binario aperto esplicitamente come testo in sola lettura (mai modificabile né salvabile):
             // sostituisce eventuali byte NUL (che troncherebbero SCI_SETTEXT) con il simbolo visibile ␀.
-            QString safeText = toDisplayText(out.decoded);
-            safeText.replace(QChar(0), QChar(0x2400));
             r->decodeLossy = false;
             r->editor->setReadOnly(true);
-            r->editor->setText(safeText);
+            if (out.fastUtf8) {
+                r->editor->setUtf8Text(out.utf8Display);
+            } else {
+                QString safeText = toDisplayText(out.decoded);
+                safeText.replace(QChar(0), QChar(0x2400));
+                r->editor->setUtf8Text(safeText.toUtf8());
+            }
             r->editor->setModified(false);
             r->editor->setCursorPosition(0, 0);
             r->loadState = LoadState::Ready;
@@ -834,7 +952,10 @@ void DocumentController::startAsyncRead(DocumentId id,
         }
 
         r->editor->setReadOnly(false);
-        r->editor->setText(toDisplayText(out.decoded));
+        if (out.fastUtf8)
+            r->editor->setUtf8Text(out.utf8Display);
+        else
+            r->editor->setUtf8Text(toDisplayText(out.decoded).toUtf8());
         r->editor->setModified(false);
         if (targetLine > 0)
             r->editor->goToLine(targetLine, targetCol);
@@ -855,7 +976,9 @@ void DocumentController::startAsyncRead(DocumentId id,
         out.readOk = DiskVersion::readFromFile(expectedPath, out.disk, &out.readError);
         if (!out.readOk)
             return out;
-        out.decoded = decodeBytes(out.disk.rawBytes, hintEnc);
+        out.fastUtf8 = tryFastUtf8Decode(out.disk.rawBytes, hintEnc, out.decoded, out.utf8Display);
+        if (!out.fastUtf8)
+            out.decoded = decodeBytes(out.disk.rawBytes, hintEnc);
         if (profilesSnapshot) {
             out.detectedLangId = LanguageDetector::detectForFile(expectedPath, out.disk.rawBytes, projectDirForDetect, *profilesSnapshot);
             const LanguageProfile *p = LanguageRegistry::findInSnapshot(*profilesSnapshot, out.detectedLangId);
@@ -863,6 +986,8 @@ void DocumentController::startAsyncRead(DocumentId id,
         } else {
             out.detectedLangId = QStringLiteral("text");
         }
+        // Rilascia subito i byte grezzi dal DiskVersion: i metadati (stat + SHA-256) bastano per i controlli futuri.
+        out.disk.rawBytes.clear();
         return out;
     }));
 }
@@ -1015,7 +1140,7 @@ int DocumentController::recoverDrafts(const QString &projectFilter,
         {
             const bool prevSup = m_suppressEditSignals;
             m_suppressEditSignals = true;
-            rec->editor->setText(QString::fromUtf8(d.content));
+            rec->editor->setUtf8Text(d.content, /*markModified=*/true);
             rec->editor->setModified(true);
             rec->editor->setCursorPosition(qMax(0, d.cursorLine), qMax(0, d.cursorCol));
             m_suppressEditSignals = prevSup;
@@ -1243,10 +1368,10 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
             const bool matchesConfirmed =
                 confirmedDiskOverwrite.has_value() && curDisk.sameContentAndStat(*confirmedDiskOverwrite);
             if (!matchesConfirmed) {
-                r->diskVersion = curDisk;
+                r->diskVersion = curDisk.metadataOnly();
                 r->externalConflict = true;
                 res.needsConflictPrompt = true;
-                res.latestDisk = curDisk;
+                res.latestDisk = r->diskVersion;
                 return res;
             }
         }
@@ -1287,8 +1412,8 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
 
     DiskVersion writtenDisk;
     if (DiskVersion::readFromFile(newCanon, writtenDisk)) {
-        r->diskVersion = writtenDisk;
-        r->baseDiskVersion = writtenDisk;
+        r->diskVersion = writtenDisk.metadataOnly();
+        r->baseDiskVersion = r->diskVersion;
         r->hasBaseDiskVersion = true;
     }
 
@@ -1319,11 +1444,15 @@ bool DocumentController::reloadFromDisk(DocumentId id)
     const auto forcedEnc = (r->encoding == TextEncoding::Windows1252 || r->encoding == TextEncoding::Latin1)
                                ? std::optional<TextEncoding>(r->encoding)
                                : std::nullopt;
-    const DecodedText dec = decodeBytes(disk.rawBytes, forcedEnc);
+    DecodedText dec;
+    QByteArray fastUtf8Buf;
+    const bool fastUtf8 = tryFastUtf8Decode(disk.rawBytes, forcedEnc, dec, fastUtf8Buf);
+    if (!fastUtf8)
+        dec = decodeBytes(disk.rawBytes, forcedEnc);
     int line = 0, col = 0;
     r->editor->getCursorPosition(&line, &col);
-    r->diskVersion = disk;
-    r->baseDiskVersion = disk;
+    r->diskVersion = disk.metadataOnly();
+    r->baseDiskVersion = r->diskVersion;
     r->hasBaseDiskVersion = true;
     r->needsBaseVerification = false;
     r->encoding = dec.encoding;
@@ -1340,7 +1469,10 @@ bool DocumentController::reloadFromDisk(DocumentId id)
     {
         const bool prevSup = m_suppressEditSignals;
         m_suppressEditSignals = true;
-        r->editor->setText(toDisplayText(dec));
+        if (fastUtf8)
+            r->editor->setUtf8Text(fastUtf8Buf);
+        else
+            r->editor->setUtf8Text(toDisplayText(dec).toUtf8());
         r->editor->setModified(false);
         r->editor->setCursorPosition(qMin(line, qMax(0, r->editor->lines() - 1)), col);
         m_suppressEditSignals = prevSup;
@@ -1365,9 +1497,13 @@ bool DocumentController::reopenWithEncoding(DocumentId id, TextEncoding enc, boo
         emit documentLoadFailed(id, err);
         return false;
     }
-    const DecodedText dec = decodeBytes(disk.rawBytes, enc);
-    r->diskVersion = disk;
-    r->baseDiskVersion = disk;
+    DecodedText dec;
+    QByteArray fastUtf8Buf;
+    const bool fastUtf8 = tryFastUtf8Decode(disk.rawBytes, enc, dec, fastUtf8Buf);
+    if (!fastUtf8)
+        dec = decodeBytes(disk.rawBytes, enc);
+    r->diskVersion = disk.metadataOnly();
+    r->baseDiskVersion = r->diskVersion;
     r->hasBaseDiskVersion = true;
     r->needsBaseVerification = false;
     r->encoding = dec.encoding;
@@ -1382,7 +1518,10 @@ bool DocumentController::reopenWithEncoding(DocumentId id, TextEncoding enc, boo
     {
         const bool prevSup = m_suppressEditSignals;
         m_suppressEditSignals = true;
-        r->editor->setText(toDisplayText(dec));
+        if (fastUtf8)
+            r->editor->setUtf8Text(fastUtf8Buf);
+        else
+            r->editor->setUtf8Text(toDisplayText(dec).toUtf8());
         r->editor->setModified(false);
         m_suppressEditSignals = prevSup;
     }
@@ -1776,9 +1915,13 @@ void DocumentController::onDiskFileChanged(const QString &path)
         const auto forcedEnc = (r->encoding == TextEncoding::Windows1252 || r->encoding == TextEncoding::Latin1)
                                    ? std::optional<TextEncoding>(r->encoding)
                                    : std::nullopt;
-        const DecodedText dec = decodeBytes(curDisk.rawBytes, forcedEnc);
-        r->diskVersion = curDisk;
-        r->baseDiskVersion = curDisk;
+        DecodedText dec;
+        QByteArray fastUtf8Buf;
+        const bool fastUtf8 = tryFastUtf8Decode(curDisk.rawBytes, forcedEnc, dec, fastUtf8Buf);
+        if (!fastUtf8)
+            dec = decodeBytes(curDisk.rawBytes, forcedEnc);
+        r->diskVersion = curDisk.metadataOnly();
+        r->baseDiskVersion = r->diskVersion;
         r->hasBaseDiskVersion = true;
         r->encoding = dec.encoding;
         r->hasBom = dec.hasBom;
@@ -1789,7 +1932,10 @@ void DocumentController::onDiskFileChanged(const QString &path)
         {
             const bool prevSup = m_suppressEditSignals;
             m_suppressEditSignals = true;
-            r->editor->setText(toDisplayText(dec));
+            if (fastUtf8)
+                r->editor->setUtf8Text(fastUtf8Buf);
+            else
+                r->editor->setUtf8Text(toDisplayText(dec).toUtf8());
             r->editor->setModified(false);
             r->editor->setCursorPosition(qMin(line, qMax(0, r->editor->lines() - 1)), col);
             m_suppressEditSignals = prevSup;
@@ -1800,9 +1946,9 @@ void DocumentController::onDiskFileChanged(const QString &path)
         return;
     }
 
-    r->diskVersion = curDisk;
+    r->diskVersion = curDisk.metadataOnly();
     r->externalConflict = true;
-    emit documentConflict(id, curDisk);
+    emit documentConflict(id, r->diskVersion);
 }
 
 void DocumentController::closeCleanDocumentsOfOtherProjects(ProjectId keepProjectId)

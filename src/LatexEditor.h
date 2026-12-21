@@ -71,6 +71,7 @@ public:
 
     quint64 revision() const { return m_rev; }
     QByteArray utf8Text() const;
+    void setUtf8Text(const QByteArray &utf8, bool markModified = false);
 
     // Chiavi bibliografiche e etichette di progetto (caricate dal chiamante in background).
     void setBibKeys(const QStringList &keys) { m_bibKeys = keys; }
@@ -152,7 +153,7 @@ private:
     QString lineBeforeCursor() const;
     QString lineIndent() const;
     QString wordPrefixBeforeCursor() const;
-    QStringList localDocumentWords() const;
+    QStringList localDocumentWords(bool forceRefresh = false) const;
 
     void onModified(int pos, int type, const char *, int length, int, int, int, int, int, int);
     void onUpdateUi(int updated);
@@ -188,6 +189,8 @@ private:
     quint64 m_labelsRev = ~0ull;
     QStringList m_docWords;
     quint64 m_docWordsRev = ~0ull;
+    double m_docWordsAtMs = -1e9;
+    int m_docWordsCenterPos = -1;
 
     CompletionPopup *m_popup = nullptr;
     LatexContext::Completion m_ctx;

@@ -1398,6 +1398,8 @@ QString LanguageRegistry::resolveExecutable(const QString &langId, const QString
         else
             result = QStandardPaths::findExecutable(defaultProgram);
     }
+    if (m_exeCache.size() >= 256)
+        m_exeCache.clear();
     m_exeCache.insert(cacheKey, result);
     return result;
 }

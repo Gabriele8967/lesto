@@ -54,6 +54,7 @@ private:
     bool m_isAssembly = false;
     bool m_isPhp = false;
     bool m_hasDollarVars = false;
+    QByteArray m_lineBuf;
 };
 
 namespace CodeLexer {

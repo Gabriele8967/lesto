@@ -162,7 +162,7 @@ private:
     void compareExternalChange(DocumentId id);
     void onRunOrCompile();
     void refreshStatus();
-    void setTrusted(bool trusted);
+    void setTrusted(bool trusted, bool refreshProjectTools = true);
     bool askProjectTrustInteractive();
 
     QString m_instanceId;

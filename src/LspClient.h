@@ -81,6 +81,9 @@ private:
     void handleResponse(int id, const QJsonValue &result);
     void handleNotification(const QString &method, const QJsonObject &params);
     void sendTexLabNoAutoBuildConfig();
+    void cacheDocument(const QString &absPath, const QByteArray &utf8Text);
+    void uncacheDocument(const QString &absPath);
+    void clearDocumentCache();
 
     QString m_langId;
     QString m_rootDir;
@@ -91,7 +94,9 @@ private:
     bool m_initialized = false;
     LspPositionCodec::Encoding m_encoding = LspPositionCodec::Encoding::Utf16;
     QHash<int, PendingRequest> m_pending;
-    QHash<QString, QByteArray> m_docCache; // absPath -> ultimo testo UTF-8 (per convertire diagnostica)
+    QHash<QString, QByteArray> m_docCache; // absPath -> ultimo testo UTF-8 (limitato a 8 MiB totali / 2 MiB per file)
+    QStringList m_docCacheOrder;
+    qint64 m_docCacheBytes = 0;
     struct QueuedOpen {
         QString absPath;
         QString lspLangId;

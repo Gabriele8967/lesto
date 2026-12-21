@@ -83,6 +83,8 @@ bool LspClient::start(const QString &program, const QStringList &args)
     connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
         if (err == QProcess::FailedToStart) {
             m_initialized = false;
+            clearDocumentCache();
+            m_queuedOpens.clear();
             if (m_proc) {
                 m_proc->deleteLater();
                 m_proc = nullptr;
@@ -92,6 +94,8 @@ bool LspClient::start(const QString &program, const QStringList &args)
     });
     connect(m_proc, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) {
         m_initialized = false;
+        clearDocumentCache();
+        m_queuedOpens.clear();
         emit serverExited(code);
     });
 
@@ -148,6 +152,10 @@ bool LspClient::start(const QString &program, const QStringList &args)
 
 void LspClient::shutdown()
 {
+    clearDocumentCache();
+    m_queuedOpens.clear();
+    m_readBuf.clear();
+    m_readBuf.squeeze();
     if (!m_proc)
         return;
     QProcess *p = m_proc;
@@ -495,9 +503,48 @@ void LspClient::handleNotification(const QString &method, const QJsonObject &par
     emit diagnosticsReady(absPath, diags);
 }
 
+void LspClient::cacheDocument(const QString &absPath, const QByteArray &utf8Text)
+{
+    static constexpr qint64 kMaxFileBytes = 2 * 1024 * 1024;
+    static constexpr qint64 kMaxTotalBytes = 8 * 1024 * 1024;
+
+    uncacheDocument(absPath);
+    if (utf8Text.size() > kMaxFileBytes)
+        return;
+
+    while (!m_docCacheOrder.isEmpty() && m_docCacheBytes + utf8Text.size() > kMaxTotalBytes) {
+        const QString oldest = m_docCacheOrder.takeFirst();
+        const auto it = m_docCache.find(oldest);
+        if (it != m_docCache.end()) {
+            m_docCacheBytes -= it.value().size();
+            m_docCache.erase(it);
+        }
+    }
+    m_docCache.insert(absPath, utf8Text);
+    m_docCacheOrder.append(absPath);
+    m_docCacheBytes += utf8Text.size();
+}
+
+void LspClient::uncacheDocument(const QString &absPath)
+{
+    const auto it = m_docCache.find(absPath);
+    if (it != m_docCache.end()) {
+        m_docCacheBytes -= it.value().size();
+        m_docCache.erase(it);
+        m_docCacheOrder.removeAll(absPath);
+    }
+}
+
+void LspClient::clearDocumentCache()
+{
+    m_docCache.clear();
+    m_docCacheOrder.clear();
+    m_docCacheBytes = 0;
+}
+
 void LspClient::didOpen(const QString &absPath, const QString &lspLangId, quint64 rev, const QByteArray &utf8Text)
 {
-    m_docCache.insert(absPath, utf8Text);
+    cacheDocument(absPath, utf8Text);
     if (!m_initialized) {
         m_queuedOpens.push_back({absPath, lspLangId, rev, utf8Text});
         return;
@@ -513,7 +560,7 @@ void LspClient::didOpen(const QString &absPath, const QString &lspLangId, quint6
 
 void LspClient::didChange(const QString &absPath, quint64 rev, const QByteArray &utf8Text)
 {
-    m_docCache.insert(absPath, utf8Text);
+    cacheDocument(absPath, utf8Text);
     if (!m_initialized)
         return;
     sendNotification(
@@ -537,7 +584,7 @@ void LspClient::didSave(const QString &absPath)
 
 void LspClient::didClose(const QString &absPath)
 {
-    m_docCache.remove(absPath);
+    uncacheDocument(absPath);
     if (!m_initialized)
         return;
     sendNotification(QStringLiteral("textDocument/didClose"),

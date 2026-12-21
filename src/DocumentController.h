@@ -40,6 +40,17 @@ struct DiskVersion {
     {
         return valid() && o.valid() && size == o.size && mtimeNs == o.mtimeNs && sha256 == o.sha256;
     }
+    // Restituisce solo i metadati (senza trattenere in RAM i byte grezzi di file grandi).
+    DiskVersion metadataOnly() const
+    {
+        DiskVersion m;
+        m.dev = dev;
+        m.ino = ino;
+        m.size = size;
+        m.mtimeNs = mtimeNs;
+        m.sha256 = sha256;
+        return m;
+    }
 
     static bool readFromFile(const QString &absPath, DiskVersion &out, QString *errorOut = nullptr);
 };

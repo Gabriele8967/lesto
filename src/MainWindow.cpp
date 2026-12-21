@@ -749,7 +749,7 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
     updateProjectMenu();
     updateTopBar();
     updateBannersForDoc(activeTab());
-    setTrusted(m_project->isTrusted());
+    setTrusted(m_project->isTrusted(), false);
     m_pdf->enforceSmallScreenRule();
     emit projectOpened(canon);
 }
@@ -1083,7 +1083,7 @@ void MainWindow::onRunOrCompile()
         d, [this] { return askProjectTrustInteractive(); }, [this] { return saveTab(activeTabIndex(), false); });
 }
 
-void MainWindow::setTrusted(bool trusted)
+void MainWindow::setTrusted(bool trusted, bool refreshProjectTools)
 {
     if (trusted && !m_project->isScratch())
         m_project->grantTrust(true);
@@ -1095,10 +1095,12 @@ void MainWindow::setTrusted(bool trusted)
     m_latex->preview()->setEnabled(isTrusted || sampleOrScratchLatex);
     m_banners->setTrustBannerVisible(!m_project->isScratch() && !isTrusted && !(cur && cur->isBuiltinSample));
     if (isTrusted && !m_project->isScratch()) {
-        const QString dir = m_project->canonicalRoot();
-        m_sidebar->gitPanel()->setProjectContext(m_project->id(), dir, true);
-        LanguageRegistry::instance().reloadUserProfiles(dir + QStringLiteral("/.lesto/languages"));
-        m_runCoord->refreshCMakeTargetsAsync();
+        if (refreshProjectTools) {
+            const QString dir = m_project->canonicalRoot();
+            m_sidebar->gitPanel()->setProjectContext(m_project->id(), dir, true);
+            LanguageRegistry::instance().reloadUserProfiles(dir + QStringLiteral("/.lesto/languages"));
+            m_runCoord->refreshCMakeTargetsAsync();
+        }
         if (DocumentRecord *d = activeTab(); d && d->loadState == LoadState::Ready && d->editor && d->editor->isLatex())
             m_latex->configureProjectForDoc(d, false);
     }

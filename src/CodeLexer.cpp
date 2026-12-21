@@ -143,8 +143,11 @@ void GenericCodeLexer::styleText(int start, int end)
             continue;
         }
 
-        const QByteArray data = editor()->text(lineStart, lineEnd).toUtf8();
-        const int len = data.size();
+        if (m_lineBuf.size() < n + 1)
+            m_lineBuf.resize(n + 1);
+        editor()->SendScintilla(QsciScintillaBase::SCI_GETTEXTRANGE, long(lineStart), long(lineEnd), m_lineBuf.data());
+        const QByteArray data = QByteArray::fromRawData(m_lineBuf.constData(), n);
+        const int len = n;
         startStyling(lineStart);
 
         bool atLineCodeStart = true;
@@ -244,8 +247,16 @@ void GenericCodeLexer::styleText(int start, int end)
             const unsigned char c = static_cast<unsigned char>(data.at(i));
 
             if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                setStyling(1, Default);
-                ++i;
+                int j = i + 1;
+                while (j < len) {
+                    const unsigned char w = static_cast<unsigned char>(data.at(j));
+                    if (w == ' ' || w == '\t' || w == '\r' || w == '\n')
+                        ++j;
+                    else
+                        break;
+                }
+                setStyling(j - i, Default);
+                i = j;
                 continue;
             }
 
@@ -597,7 +608,7 @@ void GenericCodeLexer::styleText(int start, int end)
                 while (j < len && (isIdentCont(static_cast<unsigned char>(data.at(j))) ||
                                    (m_hasDollarVars && data.at(j) == '-')))
                     ++j;
-                const QByteArray rawWord = data.mid(i, j - i);
+                const QByteArray rawWord = QByteArray::fromRawData(data.constData() + i, j - i);
                 const QByteArray lookup = m_caseInsensitive ? rawWord.toLower() : rawWord;
                 int style = Default;
 
@@ -637,6 +648,11 @@ void GenericCodeLexer::styleText(int start, int end)
         }
 
         editor()->SendScintilla(QsciScintillaBase::SCI_SETLINESTATE, line, state);
+    }
+
+    if (m_lineBuf.capacity() > 65536) {
+        m_lineBuf.clear();
+        m_lineBuf.squeeze();
     }
 }
 

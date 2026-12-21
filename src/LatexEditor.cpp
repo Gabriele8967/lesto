@@ -34,6 +34,11 @@ constexpr int kFindAllIndicator = 10;
 constexpr int kFindCurrentIndicator = 11;
 constexpr int kErrorMarker = 1;
 constexpr int kWarningMarker = 2;
+constexpr int kMaxLatencySamples = 4096;
+constexpr int kMaxLineAutoIndentBytes = 8192;
+constexpr int kMaxLineBeforeCursorBytes = 512;
+constexpr int kDocWordsWindowRadiusBytes = 32768;
+constexpr double kDocWordsThrottleMs = 500.0;
 
 QString snippetPreview(const QString &snippet)
 {
@@ -106,6 +111,9 @@ void CompletionPopup::paintEvent(QPaintEvent *e)
     if (m_editor->m_completionKeyTime >= 0) {
         const double ms = Clock::nowMs() - m_editor->m_completionKeyTime;
         m_editor->m_completionKeyTime = -1;
+        if (m_editor->m_completionLatencies.size() >= kMaxLatencySamples)
+            m_editor->m_completionLatencies.erase(m_editor->m_completionLatencies.begin(),
+                                                  m_editor->m_completionLatencies.begin() + kMaxLatencySamples / 2);
         m_editor->m_completionLatencies.push_back(ms);
         TimingLog::instance().record("completion", {{"ms", ms}, {"items", count()}, {"tag", m_editor->m_latencyTag}});
     }
@@ -474,6 +482,31 @@ QByteArray LatexEditor::utf8Text() const
     return buf;
 }
 
+void LatexEditor::setUtf8Text(const QByteArray &utf8, bool markModified)
+{
+    if (utf8.contains('\0')) {
+        setText(QString::fromUtf8(utf8));
+        return;
+    }
+    const bool wasRo = isReadOnly();
+    if (wasRo)
+        sci(SCI_SETREADONLY, 0);
+    if (!markModified) {
+        sci(SCI_SETUNDOCOLLECTION, 0);
+        SendScintilla(SCI_SETTEXT, static_cast<unsigned long>(0), utf8.constData());
+        sci(SCI_EMPTYUNDOBUFFER);
+        sci(SCI_SETUNDOCOLLECTION, 1);
+        sci(SCI_SETSAVEPOINT);
+    } else {
+        // QsciScintilla::setModified(true) è no-op: lascia attiva la raccolta undo su SCI_SETTEXT
+        // così Scintilla emette SCN_SAVEPOINTLEFT e isModified() resta true per le bozze recuperate.
+        sci(SCI_SETUNDOCOLLECTION, 1);
+        SendScintilla(SCI_SETTEXT, static_cast<unsigned long>(0), utf8.constData());
+    }
+    if (wasRo)
+        sci(SCI_SETREADONLY, 1);
+}
+
 int LatexEditor::cursorPosition() const
 {
     return int(sci(SCI_GETCURRENTPOS));
@@ -509,7 +542,14 @@ QString LatexEditor::lineBeforeCursor() const
     const int pos = cursorPosition();
     const int line = int(sci(SCI_LINEFROMPOSITION, pos));
     const int start = int(sci(SCI_POSITIONFROMLINE, line));
-    return range(start, pos);
+    // Limita a 512 byte prima del cursore: evita copie O(100 KB) su righe minificate ad ogni tasto.
+    int clampedStart = qMax(start, pos - kMaxLineBeforeCursorBytes);
+    if (clampedStart > start) {
+        // Allinea al confine UTF-8 successivo se abbiamo tagliato a metà di una sequenza multi-byte
+        while (clampedStart < pos && (int(sci(SCI_GETCHARAT, clampedStart)) & 0xC0) == 0x80)
+            ++clampedStart;
+    }
+    return range(clampedStart, pos);
 }
 
 QString LatexEditor::lineIndent() const
@@ -530,25 +570,60 @@ QString LatexEditor::wordPrefixBeforeCursor() const
     return before.mid(i);
 }
 
-QStringList LatexEditor::localDocumentWords() const
+QStringList LatexEditor::localDocumentWords(bool forceRefresh) const
 {
-    if (m_docWordsRev != m_rev) {
-        static const QRegularExpression wordRe(QStringLiteral("\\b[A-Za-z_][A-Za-z0-9_]{2,}\\b"));
-        QSet<QString> seen;
+    const int curPos = cursorPosition();
+    const double now = Clock::nowMs();
+    const bool movedFar = (m_docWordsCenterPos < 0) || (qAbs(curPos - m_docWordsCenterPos) > kDocWordsWindowRadiusBytes / 2);
+    const bool staleTime = (now - m_docWordsAtMs) >= kDocWordsThrottleMs;
+    if (m_docWordsRev != m_rev && (forceRefresh || movedFar || staleTime || m_docWords.isEmpty())) {
+        const int docLen = int(sci(SCI_GETLENGTH));
+        const int winStart = qMax(0, curPos - kDocWordsWindowRadiusBytes);
+        const int winEnd = qMin(docLen, curPos + kDocWordsWindowRadiusBytes);
+        const int winLen = winEnd - winStart;
+
+        QByteArray buf;
+        if (winLen > 0) {
+            buf.resize(winLen + 1);
+            SendScintilla(SCI_GETTEXTRANGE, long(winStart), long(winEnd), buf.data());
+            buf.resize(winLen);
+        }
+
+        // Scanner diretto senza QRegularExpression su finestra ±32 KB attorno al cursore: < 0,2 ms!
+        QSet<QByteArray> seen;
+        seen.reserve(512);
         QStringList out;
-        // Limita la scansione ai primi 200 KB senza copiare l'intero buffer (evita allocazioni su file 10 MB).
-        const QString src = range(0, 200000);
-        for (auto it = wordRe.globalMatch(src); it.hasNext();) {
-            const QString w = it.next().captured(0);
-            if (!seen.contains(w)) {
-                seen.insert(w);
-                out << w;
-                if (out.size() >= 600)
-                    break;
+        out.reserve(400);
+        const char *p = buf.constData();
+        int i = 0;
+        while (i < winLen && out.size() < 400) {
+            const unsigned char c = static_cast<unsigned char>(p[i]);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+                const int s = i++;
+                while (i < winLen) {
+                    const unsigned char ch = static_cast<unsigned char>(p[i]);
+                    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
+                        ++i;
+                    else
+                        break;
+                }
+                const int wlen = i - s;
+                if (wlen >= 3 && wlen <= 64) {
+                    const QByteArray tok(p + s, wlen);
+                    if (!seen.contains(tok)) {
+                        seen.insert(tok);
+                        out << QString::fromLatin1(tok);
+                    }
+                }
+            } else {
+                ++i;
             }
         }
-        const_cast<LatexEditor *>(this)->m_docWords = out;
-        const_cast<LatexEditor *>(this)->m_docWordsRev = m_rev;
+        auto *mut = const_cast<LatexEditor *>(this);
+        mut->m_docWords = std::move(out);
+        mut->m_docWordsRev = m_rev;
+        mut->m_docWordsAtMs = now;
+        mut->m_docWordsCenterPos = curPos;
     }
     return m_docWords;
 }
@@ -807,8 +882,10 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
         const int pos = cursorPosition();
         const int line0 = int(sci(SCI_LINEFROMPOSITION, pos));
         const int lineStart = int(sci(SCI_POSITIONFROMLINE, line0));
-        const QString lineStr = readLineClean(line0);
-        const int charCol = range(lineStart, pos).size();
+        const int lineEnd = int(sci(SCI_GETLINEENDPOSITION, line0));
+        if (lineEnd - lineStart <= kMaxLineAutoIndentBytes) {
+            const QString lineStr = range(lineStart, lineEnd);
+            const int charCol = range(lineStart, pos).size();
 
         // 1) Rientro automatico (}, ), ], else/elif/except/fi/done/end, \end{}, </tag>)
         // Controlla prima con costo O(1) se il carattere può davvero attivare un rientro elettrico
@@ -919,6 +996,7 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
                 return;
             }
         }
+        }
     }
 
     QsciScintilla::keyPressEvent(e);
@@ -936,6 +1014,8 @@ void LatexEditor::paintEvent(QPaintEvent *e)
     if (m_keyTime >= 0) {
         const double ms = Clock::nowMs() - m_keyTime;
         m_keyTime = -1;
+        if (m_keyLatencies.size() >= kMaxLatencySamples)
+            m_keyLatencies.erase(m_keyLatencies.begin(), m_keyLatencies.begin() + kMaxLatencySamples / 2);
         m_keyLatencies.push_back(ms);
         TimingLog::instance().record("keystroke", {{"ms", ms}, {"tag", m_latencyTag}});
     }
@@ -1338,6 +1418,13 @@ void LatexEditor::updatePopup(bool explicitTrigger)
 
 void LatexEditor::updateCodePopup(bool explicitTrigger)
 {
+    // In modalità testo semplice non apre automaticamente il popup di identificatori mentre si scrive
+    // (resta disponibile con Ctrl+Spazio esplicito).
+    if (!explicitTrigger && m_langId == QLatin1String("text")) {
+        hidePopup();
+        return;
+    }
+
     m_codePrefix = wordPrefixBeforeCursor();
     const QString before = lineBeforeCursor();
     const bool memberTrigger = before.endsWith('.') || before.endsWith("::") || before.endsWith("->");
@@ -1373,7 +1460,7 @@ void LatexEditor::updateCodePopup(bool explicitTrigger)
             for (const QString &t : prof->types)
                 consider(t, tr("tipo"));
         }
-        for (const QString &w : localDocumentWords())
+        for (const QString &w : localDocumentWords(explicitTrigger))
             consider(w, tr("locale"));
     }
 
