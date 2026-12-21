@@ -15,6 +15,7 @@ public:
         std::function<bool(const QString &)> saveAsConfirmOverwrite;
         std::function<bool()> confirmEncodingDiscard;
         std::function<int(const QString &, const QString &)> conflictAction; // 0=Annulla, 1=Ricarica, 2=Sovrascrivi
+        std::function<int(DocumentId, const QString &)> closeConfirmChoice;  // 0=Annulla, 1=Salva, 2=Scarta
     };
 
     static bool saveInteractive(QWidget *parent, DocumentController *docs, DocumentId id,
@@ -29,7 +30,7 @@ public:
 
     static bool confirmCloseDocument(QWidget *parent, DocumentController *docs, DocumentId id,
                                      const QString &displayName, const std::function<bool(DocumentId)> &saveCb,
-                                     bool beforeQuit = false);
+                                     bool beforeQuit = false, const Hooks &hooks = {});
 
     static bool askProjectTrust(QWidget *parent, const QString &projectDir);
 };

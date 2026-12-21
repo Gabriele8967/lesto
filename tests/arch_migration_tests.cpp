@@ -2725,6 +2725,144 @@ private slots:
                  "Con interprete mancante su file singolo F5 deve mostrare un messaggio chiaro!");
         QVERIFY(errMsg.contains(QStringLiteral("Manca")));
     }
+
+    // G2 (CRITICO + ALTO):
+    // (a) Chiusura annullata (Scarta A, Annulla B): A rimane aperto e modificato e DEVE conservare la bozza su disco!
+    // (b) Caso inverso: durante l'uscita confermata (Scarta), un worker lento NON può riscrivere la bozza dopo la rimozione!
+    void g2_exitCancelKeepsDraftAndWorkerCannotResurrectDiscardedDraft()
+    {
+        QTemporaryDir proj;
+        const QString fileA = proj.path() + QStringLiteral("/a.txt");
+        const QString fileB = proj.path() + QStringLiteral("/b.txt");
+        writeBytes(fileA, "origA\n");
+        writeBytes(fileB, "origB\n");
+
+        auto hasPersistedDraft = [](const QString &instId, const QString &draftId, const QByteArray &needle = {}) {
+            const QDir dir(SessionManager::recoveryDir() + QLatin1Char('/') + instId);
+            const auto metas = dir.entryInfoList({draftId + QStringLiteral("*.meta.json")}, QDir::Files);
+            if (metas.isEmpty())
+                return false;
+            if (needle.isEmpty())
+                return true;
+            for (const QFileInfo &mi : metas) {
+                QFile cf(mi.absoluteFilePath().left(mi.absoluteFilePath().size() - 10) + QStringLiteral(".content"));
+                if (cf.open(QIODevice::ReadOnly) && cf.readAll().contains(needle))
+                    return true;
+            }
+            return false;
+        };
+
+        // --- Parte A: Scarta A, Annulla B -> bozza di A DEVE sopravvivere su disco ---
+        {
+            MainWindow win;
+            win.resize(900, 650);
+            win.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&win));
+            win.openFolder(proj.path(), true);
+            win.documentController()->setDraftAutosaveIntervalsForTest(120, 500, 500);
+
+            win.openFile(fileA, true);
+            QVERIFY(spinUntil([&] {
+                DocumentId id = win.documentController()->findByCanonicalPath(fileA);
+                return id != 0 && win.documentController()->record(id)->loadState == LoadState::Ready;
+            }, 4000));
+            const DocumentId idA = win.documentController()->findByCanonicalPath(fileA);
+            win.documentController()->record(idA)->editor->insert(QStringLiteral("TESTO_A_NON_SALVATO "));
+
+            win.openFile(fileB, true);
+            QVERIFY(spinUntil([&] {
+                DocumentId id = win.documentController()->findByCanonicalPath(fileB);
+                return id != 0 && win.documentController()->record(id)->loadState == LoadState::Ready;
+            }, 4000));
+            const DocumentId idB = win.documentController()->findByCanonicalPath(fileB);
+            win.documentController()->record(idB)->editor->insert(QStringLiteral("TESTO_B_NON_SALVATO "));
+
+            const QString instId = win.documentController()->instanceId();
+            const QString draftA = win.documentController()->record(idA)->draftId;
+            const QString draftB = win.documentController()->record(idB)->draftId;
+
+            // Attendi che entrambe le bozze siano persistite dal worker
+            QVERIFY(spinUntil([&] {
+                return hasPersistedDraft(instId, draftA, "TESTO_A_NON_SALVATO") &&
+                       hasPersistedDraft(instId, draftB, "TESTO_B_NON_SALVATO");
+            }, 4000));
+
+            // Chiudi finestra: Scarta (2) su A, Annulla (0) su B
+            win.setCloseConfirmHookForTest([&](DocumentId docId, const QString &) {
+                if (docId == idA)
+                    return 2; // Scarta A
+                return 0;     // Annulla B
+            });
+            QVERIFY(!win.close()); // Chiusura annullata!
+            QVERIFY(win.isVisible());
+
+            // Modifica solo B e attendi un nuovo autosalvataggio: A NON deve aver perso la bozza!
+            win.documentController()->record(idB)->editor->insert(QStringLiteral("MOD2 "));
+            QTest::qWait(350);
+
+            QVERIFY2(hasPersistedDraft(instId, draftA, "TESTO_A_NON_SALVATO"),
+                     "CRITICO: Scarta A + Annulla B ha cancellato la bozza di A rimasto aperto!");
+
+            // Pulizia ordinata della finestra (Scarta entrambi)
+            win.setCloseConfirmHookForTest([](DocumentId, const QString &) { return 2; });
+            QVERIFY(win.close());
+        }
+
+        // --- Parte B: worker lento in corso durante uscita confermata -> bozza scartata NON ricompare ---
+        {
+            QString instId;
+            QString draftA;
+            {
+                MainWindow win;
+                win.resize(900, 650);
+                win.show();
+                QVERIFY(QTest::qWaitForWindowExposed(&win));
+                win.openFolder(proj.path(), true);
+                win.documentController()->setDraftAutosaveIntervalsForTest(60, 200, 500);
+                win.documentController()->setDraftWorkerDelayForTest(250);
+
+                win.openFile(fileA, true);
+                QVERIFY(spinUntil([&] {
+                    DocumentId id = win.documentController()->findByCanonicalPath(fileA);
+                    return id != 0 && win.documentController()->record(id)->loadState == LoadState::Ready;
+                }, 4000));
+                const DocumentId idA = win.documentController()->findByCanonicalPath(fileA);
+                instId = win.documentController()->instanceId();
+                draftA = win.documentController()->record(idA)->draftId;
+
+                // Avvia il worker asincrono con delay 250 ms
+                win.documentController()->record(idA)->editor->insert(QStringLiteral("BOZZA_DA_SCARTARE_RACE "));
+                QTest::qWait(110); // worker ora in esecuzione dentro il delay!
+
+                // Medio: chiudere una scheda pulita (B) mentre A è nel worker lento NON deve attendere il worker!
+                win.openFile(fileB, true);
+                QVERIFY(spinUntil([&] {
+                    DocumentId id = win.documentController()->findByCanonicalPath(fileB);
+                    return id != 0 && win.documentController()->record(id)->loadState == LoadState::Ready;
+                }, 4000));
+                const DocumentId idB = win.documentController()->findByCanonicalPath(fileB);
+                QElapsedTimer closeCleanTimer;
+                closeCleanTimer.start();
+                win.documentController()->closeDocument(idB, false);
+                QVERIFY2(closeCleanTimer.elapsed() < 80,
+                         qPrintable(QStringLiteral("Chiudere una scheda pulita ha atteso il worker bozze: %1 ms")
+                                        .arg(closeCleanTimer.elapsed())));
+
+                // Chiudi subito scegliendo Scarta (2) mentre il worker è in volo!
+                win.setCloseConfirmHookForTest([](DocumentId, const QString &) { return 2; });
+                QVERIFY(win.close());
+                // Verifica dopo che il worker avrebbe terminato: la bozza scartata NON deve ricomparire!
+                QTest::qWait(320);
+                QVERIFY2(!hasPersistedDraft(instId, draftA),
+                         "ALTO: il worker asincrono ha riscritto la bozza scartata DOPO closeEvent/removeDraft!");
+            }
+            // Anche dopo la distruzione, nessuna bozza orfana deve restare recuperabile
+            const auto orphans = SessionManager::loadRecoverableDrafts(QStringLiteral("inst-next-probe"));
+            for (const auto &d : orphans) {
+                QVERIFY2(d.draftId != draftA, "Bozza scartata riapparsa come orfana al riavvio!");
+            }
+        }
+    }
 };
 
 int main(int argc, char **argv)

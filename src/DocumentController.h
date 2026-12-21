@@ -7,13 +7,16 @@
 #include <QDateTime>
 #include <QFileSystemWatcher>
 #include <QHash>
+#include <QMutex>
 #include <QObject>
 #include <QPointer>
+#include <QSet>
 #include <QString>
 #include <QThreadPool>
 #include <QTimer>
 #include <QVector>
 
+#include <memory>
 #include <optional>
 
 class LatexEditor;
@@ -204,6 +207,7 @@ public:
     void promotePreview(DocumentId id);
     void setLanguage(DocumentId id, const QString &langId, bool userChosen = true);
     void setDraftAutosaveIntervalsForTest(int debounceMs, int maxWaitMs, int retryMs);
+    void setDraftWorkerDelayForTest(int ms) { m_draftWorkerDelayMs = ms; }
     void setAfterSaveCommitHookForTest(std::function<void(const QString &)> hook)
     {
         m_afterSaveCommitHookForTest = std::move(hook);
@@ -245,6 +249,8 @@ public:
     void scheduleDraftAutosave();
     bool flushDrafts();
     bool persistDraftFor(DocumentId id);
+    // Chiusura finestra confermata per tutte le schede: sincronizza il worker e rimuove le bozze scartate.
+    void finalizeDraftsForExit(const QVector<DocumentId> &discardedIds);
 
     // Decodifica la versione su disco per il dialogo di confronto rispettando la codifica del documento.
     QString decodeDiskBytesForDiff(DocumentId id, const QByteArray &raw) const;
@@ -295,13 +301,23 @@ private:
     QVector<DocumentId> m_order;
     QFileSystemWatcher m_watcher;
     QThreadPool m_ioPool;
+    struct DraftCancelState {
+        QMutex mu;
+        QSet<QString> cancelledDraftIds;
+        bool abortAll = false;
+    };
+
     QThreadPool m_draftPool;
     bool m_draftJobActive = false;
     bool m_draftReschedulePending = false;
+    QSet<DocumentId> m_inFlightDraftIds;
+    QSet<QString> m_deferredDraftRemovals;
+    std::shared_ptr<DraftCancelState> m_draftCancelState;
 
     QTimer m_draftTimer;
     QTimer m_draftMaxWaitTimer;
     QTimer m_draftRetryTimer;
     bool m_suppressEditSignals = false;
+    int m_draftWorkerDelayMs = 0;
     std::function<void(const QString &)> m_afterSaveCommitHookForTest;
 };

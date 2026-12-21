@@ -517,6 +517,8 @@ DocumentController::DocumentController(QString instanceId, QObject *parent)
     m_draftPool.setMaxThreadCount(1);
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &DocumentController::onDiskFileChanged);
 
+    m_draftCancelState = std::make_shared<DraftCancelState>();
+
     m_draftTimer.setSingleShot(true);
     m_draftTimer.setInterval(800);
     connect(&m_draftTimer, &QTimer::timeout, this, &DocumentController::flushDraftsAsync);
@@ -537,7 +539,16 @@ DocumentController::~DocumentController()
     m_draftTimer.stop();
     m_draftMaxWaitTimer.stop();
     m_draftRetryTimer.stop();
+    if (m_draftCancelState) {
+        QMutexLocker lk(&m_draftCancelState->mu);
+        m_draftCancelState->abortAll = true;
+    }
     m_draftPool.waitForDone();
+    m_draftJobActive = false;
+    m_inFlightDraftIds.clear();
+    for (const QString &draftId : std::as_const(m_deferredDraftRemovals))
+        SessionManager::removeDraft(m_instanceId, draftId);
+    m_deferredDraftRemovals.clear();
     m_ioPool.waitForDone();
     qDeleteAll(m_records);
     m_records.clear();
@@ -1795,10 +1806,18 @@ void DocumentController::closeDocument(DocumentId id, bool discardDraft)
 
     if (!oldPath.isEmpty())
         unwatchFile(oldPath);
-    if (discardDraft && !r->draftId.isEmpty())
-        removeDraftSafe(r);
-    else
-        waitPendingDraftSaves();
+    if (discardDraft && !r->draftId.isEmpty()) {
+        ++r->draftEpoch;
+        if (m_inFlightDraftIds.contains(id)) {
+            if (m_draftCancelState) {
+                QMutexLocker lk(&m_draftCancelState->mu);
+                m_draftCancelState->cancelledDraftIds.insert(r->draftId);
+            }
+            m_deferredDraftRemovals.insert(r->draftId);
+        } else {
+            SessionManager::removeDraft(m_instanceId, r->draftId);
+        }
+    }
 
     m_records.remove(id);
     m_order.removeAll(id);
@@ -1818,6 +1837,7 @@ void DocumentController::waitPendingDraftSaves()
     if (m_draftJobActive) {
         m_draftPool.waitForDone();
         m_draftJobActive = false;
+        m_inFlightDraftIds.clear();
     }
 }
 
@@ -1825,13 +1845,49 @@ void DocumentController::removeDraftSafe(DocumentRecord *r)
 {
     if (!r)
         return;
-    waitPendingDraftSaves();
+    if (m_inFlightDraftIds.contains(r->id))
+        waitPendingDraftSaves();
     ++r->draftEpoch;
     r->lastDraftSavedRev = ~0ULL;
     r->lastDraftSavedPath.clear();
     r->lastDraftSavedLang.clear();
     if (!r->draftId.isEmpty())
         SessionManager::removeDraft(m_instanceId, r->draftId);
+}
+
+void DocumentController::finalizeDraftsForExit(const QVector<DocumentId> &discardedIds)
+{
+    m_draftTimer.stop();
+    m_draftMaxWaitTimer.stop();
+    m_draftRetryTimer.stop();
+    m_draftReschedulePending = false;
+
+    QStringList toRemove;
+    for (DocumentId id : discardedIds) {
+        if (DocumentRecord *r = record(id)) {
+            ++r->draftEpoch;
+            if (!r->draftId.isEmpty())
+                toRemove.push_back(r->draftId);
+        }
+    }
+    if (m_draftCancelState) {
+        QMutexLocker lk(&m_draftCancelState->mu);
+        m_draftCancelState->abortAll = true;
+        for (const QString &draftId : std::as_const(toRemove))
+            m_draftCancelState->cancelledDraftIds.insert(draftId);
+    }
+    // Sincronizza con qualunque worker attivo PRIMA di eliminare le bozze e deregistrare l'istanza!
+    waitPendingDraftSaves();
+
+    for (const QString &draftId : std::as_const(toRemove))
+        SessionManager::removeDraft(m_instanceId, draftId);
+    for (const QString &draftId : std::as_const(m_deferredDraftRemovals))
+        SessionManager::removeDraft(m_instanceId, draftId);
+    m_deferredDraftRemovals.clear();
+    if (m_draftCancelState) {
+        QMutexLocker lk(&m_draftCancelState->mu);
+        m_draftCancelState->cancelledDraftIds.clear();
+    }
 }
 
 bool DocumentController::needsDraftSave(const DocumentRecord *r, bool checkChanged) const
@@ -1959,8 +2015,13 @@ void DocumentController::flushDraftsAsync()
 
     m_draftJobActive = true;
     m_draftReschedulePending = false;
+    m_inFlightDraftIds.clear();
+    for (const PendingTask &t : std::as_const(tasks))
+        m_inFlightDraftIds.insert(t.id);
+    const int workerDelayMs = m_draftWorkerDelayMs;
+    const auto cancelState = m_draftCancelState;
     QPointer<DocumentController> guard(this);
-    m_draftPool.start([guard, tasks = std::move(tasks)]() mutable {
+    m_draftPool.start([guard, workerDelayMs, cancelState, tasks = std::move(tasks)]() mutable {
         struct Outcome {
             DocumentId id = 0;
             quint64 epoch = 0;
@@ -1968,12 +2029,29 @@ void DocumentController::flushDraftsAsync()
             QString path;
             QString lang;
             bool ok = false;
+            bool skipped = false;
         };
         QVector<Outcome> outcomes;
         outcomes.reserve(tasks.size());
+        auto isCancelled = [&](const QString &draftId) {
+            if (!cancelState)
+                return false;
+            QMutexLocker lk(&cancelState->mu);
+            return cancelState->abortAll || cancelState->cancelledDraftIds.contains(draftId);
+        };
         for (const PendingTask &t : tasks) {
+            if (isCancelled(t.draft.draftId)) {
+                outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, true, true});
+                continue;
+            }
+            if (workerDelayMs > 0)
+                QThread::msleep(static_cast<unsigned long>(workerDelayMs));
+            if (isCancelled(t.draft.draftId)) {
+                outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, true, true});
+                continue;
+            }
             const bool ok = SessionManager::saveDraft(t.draft);
-            outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, ok});
+            outcomes.push_back({t.id, t.epoch, t.rev, t.path, t.lang, ok, false});
         }
         QMetaObject::invokeMethod(
             guard,
@@ -1981,8 +2059,22 @@ void DocumentController::flushDraftsAsync()
                 if (!guard)
                     return;
                 guard->m_draftJobActive = false;
+                guard->m_inFlightDraftIds.clear();
+                if (!guard->m_deferredDraftRemovals.isEmpty()) {
+                    const auto toDel = guard->m_deferredDraftRemovals;
+                    guard->m_deferredDraftRemovals.clear();
+                    for (const QString &draftId : toDel) {
+                        SessionManager::removeDraft(guard->m_instanceId, draftId);
+                        if (guard->m_draftCancelState) {
+                            QMutexLocker lk(&guard->m_draftCancelState->mu);
+                            guard->m_draftCancelState->cancelledDraftIds.remove(draftId);
+                        }
+                    }
+                }
                 bool allOk = true;
                 for (const Outcome &o : outcomes) {
+                    if (o.skipped)
+                        continue;
                     if (!o.ok)
                         allOk = false;
                     guard->applyDraftPersistOutcome(o.id, o.epoch, o.rev, o.path, o.lang, o.ok);

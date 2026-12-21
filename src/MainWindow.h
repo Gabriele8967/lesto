@@ -103,6 +103,7 @@ public:
                                std::function<bool(const QString &)> confirmOverwrite);
     void setEncodingDiscardConfirmHookForTest(std::function<bool()> confirm);
     void setConflictActionHookForTest(std::function<int(const QString &diskText, const QString &bufText)> hook);
+    void setCloseConfirmHookForTest(std::function<int(DocumentId, const QString &)> hook);
     void applyTheme();
 
     LatexEditor *editor() const;

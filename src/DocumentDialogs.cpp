@@ -193,13 +193,21 @@ bool DocumentDialogs::reopenWithEncodingInteractive(QWidget *parent, DocumentCon
 
 bool DocumentDialogs::confirmCloseDocument(QWidget *parent, DocumentController *docs, DocumentId id,
                                            const QString &displayName, const std::function<bool(DocumentId)> &saveCb,
-                                           bool beforeQuit)
+                                           bool beforeQuit, const Hooks &hooks)
 {
     DocumentRecord *d = docs ? docs->record(id) : nullptr;
     if (!d || !d->editor || !d->editor->isModified())
         return true;
 
     const QString name = d->filePath.isEmpty() ? displayName : QFileInfo(d->filePath).fileName();
+    if (hooks.closeConfirmChoice) {
+        const int c = hooks.closeConfirmChoice(id, name);
+        if (c == 0)
+            return false;
+        if (c == 1)
+            return saveCb && saveCb(id);
+        return true;
+    }
     const QString prompt = beforeQuit ? QObject::tr("Salvare le modifiche a %1 prima di uscire?").arg(name)
                                       : QObject::tr("Salvare le modifiche a %1?").arg(name);
     const auto ans = ItalianDialogs::askSaveDiscardCancel(parent, QObject::tr("Modifiche non salvate"), prompt);

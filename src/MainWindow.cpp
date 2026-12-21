@@ -1274,6 +1274,7 @@ void MainWindow::setSaveAsHooksForTest(std::function<QString(const QString &)> p
 { m_dialogHooks.saveAsPick = std::move(pickPath); m_dialogHooks.saveAsConfirmOverwrite = std::move(confirmOverwrite); }
 void MainWindow::setEncodingDiscardConfirmHookForTest(std::function<bool()> confirm) { m_dialogHooks.confirmEncodingDiscard = std::move(confirm); }
 void MainWindow::setConflictActionHookForTest(std::function<int(const QString &, const QString &)> hook) { m_dialogHooks.conflictAction = std::move(hook); }
+void MainWindow::setCloseConfirmHookForTest(std::function<int(DocumentId, const QString &)> hook) { m_dialogHooks.closeConfirmChoice = std::move(hook); }
 void MainWindow::setSimulatedDelay(int ms) { m_latex->setSimulatedDelay(ms); }
 void MainWindow::setExportPathForTest(const QString &path) { m_latex->setExportPathForTest(path); }
 void MainWindow::exportPdf() { m_latex->exportPdf(); }
@@ -1283,6 +1284,7 @@ void MainWindow::setRememberedLatexMain(const QString &chapterRelPath, const QSt
 
 void MainWindow::closeEvent(QCloseEvent *e)
 {
+    QVector<DocumentId> discardedIds;
     for (int i = 0; i < m_tabs->count(); ++i) {
         const DocumentId id = m_tabs->docIdAt(i);
         DocumentRecord *d = m_docs->record(id);
@@ -1291,13 +1293,17 @@ void MainWindow::closeEvent(QCloseEvent *e)
         m_tabs->setCurrentIndex(i);
         if (!DocumentDialogs::confirmCloseDocument(
                 this, m_docs, id, m_tabs->tabText(i),
-                [this](DocumentId docId) { return saveTab(m_tabs->visualIndexOfDoc(docId), false); }, true)) {
+                [this](DocumentId docId) { return saveTab(m_tabs->visualIndexOfDoc(docId), false); }, true,
+                m_dialogHooks)) {
             e->ignore();
             return;
         }
         if (d->editor && d->editor->isModified())
-            SessionManager::removeDraft(m_instanceId, d->draftId);
+            discardedIds.push_back(id);
     }
+    // Solo dopo conferma su TUTTE le schede: sincronizza il worker e rimuove le bozze scartate
+    // PRIMA di deregistrare l'istanza.
+    m_docs->finalizeDraftsForExit(discardedIds);
     persistSession();
     WordWrapCoordinator::flushPreferences();
     m_runCoord->stopExecution();
