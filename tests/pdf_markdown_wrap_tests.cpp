@@ -534,6 +534,127 @@ private slots:
         QVERIFY(!cpp2->wordWrapEnabled());
         QVERIFY(!LatexEditor::savedWordWrapForLanguage(QStringLiteral("cpp")));
     }
+
+    // 4. E1 (x3.sh + binario con NUL dopo 8 KB + reload su disco):
+    //    - .md / .cpp che cita "%PDF-1.7" si apre come testo modificabile (non PDF corrotto!)
+    //    - firma %PDF- vale solo a offset 0 e solo per file senza estensione testuale nota
+    //    - file binario con NUL dopo 8 KB (e reload che trasforma testo in binario) non è mai testo salvabile
+    void x3_markdownWithPdfSignatureAndBinaryNulAfter8KB()
+    {
+        QTemporaryDir proj;
+
+        // 4a) x3.sh: Markdown che menziona "%PDF-1.7"
+        const QString mdPath = proj.path() + QStringLiteral("/formati.md");
+        writeFile(mdPath, "# Formati\n\nUn PDF inizia con la firma %PDF-1.7 nei primi byte.\n");
+
+        const QString cppPath = proj.path() + QStringLiteral("/doc.cpp");
+        writeFile(cppPath, "// Esempio firma %PDF-1.4\nint main() { return 0; }\n");
+
+        // File senza estensione testuale nota con %PDF-1.7 NON a offset 0 -> resta testo!
+        const QString datNotStart = proj.path() + QStringLiteral("/appunti.dat");
+        writeFile(datNotStart, "Nota informativa: i file PDF usano %PDF-1.7 all'inizio.\n");
+
+        // File senza estensione testuale nota che inizia a offset 0 con %PDF-1.7 ma corrotto -> PDF con ripiego testo
+        const QString datFakePdf = proj.path() + QStringLiteral("/finto.dat");
+        writeFile(datFakePdf, "%PDF-1.7 questo non è davvero un PDF valido\nseconda riga\n");
+
+        // File con 12 KB ASCII + byte NUL dopo 8 KB -> deve diventare binario non salvabile!
+        const QString lateNulPath = proj.path() + QStringLiteral("/late_nul.txt");
+        QByteArray lateNul(12000, 'A');
+        lateNul.append('\0');
+        lateNul.append("PAYLOAD_DOPO_NUL_12KB");
+        writeFile(lateNulPath, lateNul);
+
+        // File inizialmente testo che diventa binario su disco dopo apertura
+        const QString morphPath = proj.path() + QStringLiteral("/diventa_bin.txt");
+        writeFile(morphPath, "ciao testo pulito\n");
+
+        MainWindow win;
+        win.resize(1280, 820);
+        showAndActivate(win);
+        win.openFolder(proj.path(), true);
+
+        // x3.sh: formati.md deve aprirsi come Markdown modificabile, NON PDF!
+        win.openFile(mdPath, true, false);
+        QVERIFY2(spinUntil([&] {
+            return win.activeTab() && win.activeTab()->kind == DocumentKind::Text && win.editor() != nullptr &&
+                   win.fileLoaded();
+        }, 4000),
+                 "x3.sh: formati.md è stato classificato erroneamente come PDF invece di Markdown!");
+        QCOMPARE(win.activeTab()->languageId, QStringLiteral("markdown"));
+        QVERIFY(!win.editor()->isReadOnly());
+        QVERIFY(win.editor()->text().contains(QStringLiteral("%PDF-1.7")));
+        win.editor()->setFocus();
+        QTest::keyClicks(win.editor(), QStringLiteral("OK "));
+        QVERIFY(win.editor()->text().startsWith(QStringLiteral("OK ")));
+        QVERIFY(win.saveTab(win.activeTabIndex(), false));
+
+        // doc.cpp con %PDF-1.4 nei commenti -> C++ modificabile
+        win.openFile(cppPath, true, false);
+        QVERIFY(spinUntil([&] {
+            return win.activeTab() && win.activeTab()->kind == DocumentKind::Text && win.editor() != nullptr &&
+                   win.fileLoaded();
+        }, 4000));
+        QCOMPARE(win.activeTab()->languageId, QStringLiteral("cpp"));
+        QVERIFY(!win.editor()->isReadOnly());
+
+        // appunti.dat con %PDF-1.7 a metà riga (non offset 0) -> testo modificabile
+        win.openFile(datNotStart, true, false);
+        QVERIFY(spinUntil([&] {
+            return win.activeTab() && win.activeTab()->kind == DocumentKind::Text && win.editor() != nullptr &&
+                   win.fileLoaded();
+        }, 4000));
+        QVERIFY(!win.editor()->isReadOnly());
+
+        // finto.dat inizia a offset 0 con %PDF-1.7 ma corrotto -> PDF con ripiego sicuro a testo sola lettura
+        win.openFile(datFakePdf, true, false);
+        QVERIFY(win.activeTab() && win.activeTab()->kind == DocumentKind::Pdf);
+        PdfDocumentTab *fakePdfTab = win.activePdfTab();
+        QVERIFY(fakePdfTab != nullptr);
+        QVERIFY(spinUntil([&] { return !fakePdfTab->lastError().isEmpty(); }, 5000));
+        QPushButton *fallbackBtn = fakePdfTab->openAsTextFallbackButton();
+        QVERIFY2(fallbackBtn != nullptr && fallbackBtn->isVisible(),
+                 "Un PDF rilevato per contenuto e non valido deve offrire il ripiego sicuro come testo!");
+        fallbackBtn->click();
+        QVERIFY(spinUntil([&] {
+            return win.activeTab() && win.activeTab()->kind == DocumentKind::Text && win.editor() != nullptr &&
+                   win.fileLoaded();
+        }, 4000));
+        QVERIFY(win.editor()->isReadOnly());
+        QVERIFY(win.editor()->text().contains(QStringLiteral("seconda riga")));
+        QVERIFY(!win.saveTab(win.activeTabIndex(), false));
+
+        // Binario con NUL dopo 8 KB -> MAI aperto come testo modificabile/salvabile!
+        win.openFile(lateNulPath, true, false);
+        QVERIFY2(spinUntil([&] {
+            return win.activeTab() && win.activeTab()->kind == DocumentKind::Binary && win.editor() == nullptr;
+        }, 5000),
+                 "Un file binario con NUL dopo 8 KB non deve aprirsi come testo salvabile!");
+        QVERIFY(!win.saveTab(win.activeTabIndex(), false));
+        auto *binPlaceholder = qobject_cast<BinaryFilePlaceholder *>(win.activeTab()->customWidget.data());
+        QVERIFY(binPlaceholder != nullptr);
+        binPlaceholder->openAsTextButton()->click();
+        QVERIFY(spinUntil([&] { return win.editor() != nullptr && win.fileLoaded(); }, 5000));
+        QVERIFY(win.editor()->isReadOnly());
+        QVERIFY(win.editor()->text().contains(QChar(0x2400)));
+        QVERIFY(win.editor()->text().contains(QStringLiteral("PAYLOAD_DOPO_NUL_12KB")));
+        QVERIFY(!win.saveTab(win.activeTabIndex(), false));
+
+        // File inizialmente testo che diventa binario su disco -> al reload diventa sola lettura e non salvabile!
+        win.openFile(morphPath, true, false);
+        QVERIFY(spinUntil([&] { return win.editor() != nullptr && win.fileLoaded(); }, 4000));
+        QVERIFY(!win.editor()->isReadOnly());
+        QByteArray binMorph(10000, 'B');
+        binMorph.append('\0');
+        binMorph.append("DIVENTATO_BINARIO");
+        writeFile(morphPath, binMorph);
+        QVERIFY(spinUntil([&] {
+            return win.activeTab() &&
+                   (win.activeTab()->kind == DocumentKind::Binary ||
+                    (win.activeTab()->forceReadOnly && win.editor() && win.editor()->isReadOnly()));
+        }, 5000));
+        QVERIFY(!win.saveTab(win.activeTabIndex(), false));
+    }
 };
 
 QTEST_MAIN(PdfMarkdownWrapTests)

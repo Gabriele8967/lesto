@@ -36,8 +36,8 @@ QString humanFileSize(qint64 bytes)
 
 // ------------------------------------------------------------------ PdfDocumentTab
 
-PdfDocumentTab::PdfDocumentTab(const QString &filePath, QWidget *parent)
-    : QWidget(parent), m_filePath(filePath)
+PdfDocumentTab::PdfDocumentTab(const QString &filePath, bool detectedByContent, QWidget *parent)
+    : QWidget(parent), m_filePath(filePath), m_detectedByContent(detectedByContent)
 {
     setObjectName(QStringLiteral("PdfDocumentTab"));
     auto *root = new QVBoxLayout(this);
@@ -194,6 +194,22 @@ PdfDocumentTab::PdfDocumentTab(const QString &filePath, QWidget *parent)
     m_passwordBar->hide();
     root->addWidget(m_passwordBar);
 
+    // 3b) Banner errore persistente (reload fallito sopra vecchia revisione o PDF rilevato per contenuto non valido)
+    m_errorBar = new QWidget;
+    m_errorBar->setObjectName(QStringLiteral("PdfErrorBar"));
+    auto *eb = new QHBoxLayout(m_errorBar);
+    eb->setContentsMargins(10, 6, 10, 6);
+    eb->setSpacing(8);
+    m_errorLabel = new QLabel;
+    m_errorLabel->setWordWrap(true);
+    eb->addWidget(m_errorLabel, 1);
+    m_openAsTextBtn = new QPushButton(tr("Apri come testo (sola lettura)"));
+    m_openAsTextBtn->hide();
+    connect(m_openAsTextBtn, &QPushButton::clicked, this, &PdfDocumentTab::openAsReadOnlyTextRequested);
+    eb->addWidget(m_openAsTextBtn);
+    m_errorBar->hide();
+    root->addWidget(m_errorBar);
+
     // 4) Vista PDF (riusa PdfView!)
     m_pdf = new PdfView;
     m_pdf->setTextSelectionEnabled(true);
@@ -213,20 +229,33 @@ PdfDocumentTab::PdfDocumentTab(const QString &filePath, QWidget *parent)
         emit viewStateChanged();
     });
     connect(m_pdf, &PdfView::searchResultsChanged, this, &PdfDocumentTab::updateSearchCount);
-    connect(m_pdf, &PdfView::passwordRequired, this, [this](quint64) {
+    connect(m_pdf, &PdfView::passwordRequired, this, [this](quint64 rev) {
         m_passwordLabel->setText(m_password.isEmpty() ? tr("Questo PDF è protetto da password:")
                                                       : tr("Password errata. Riprova:"));
         m_passwordBar->show();
         m_passwordInput->setFocus();
         m_passwordInput->selectAll();
+        emit loadErrorOccurred(rev, m_passwordLabel->text(), true);
     });
-    connect(m_pdf, &PdfView::loadFailed, this, [this](quint64, const QString &err) {
+    connect(m_pdf, &PdfView::loadFailed, this, [this](quint64 rev, const QString &err) {
         m_lastError = err;
         m_pdf->setPlaceholder(err);
+        if (!m_passwordBar->isVisible()) {
+            const QString fname = QFileInfo(m_filePath).fileName();
+            m_errorLabel->setText(
+                m_pdf->hasDocument()
+                    ? tr("Impossibile aggiornare «%1»: %2 (mostrata la versione precedente).").arg(fname, err)
+                    : tr("Impossibile aprire «%1» come PDF: %2").arg(fname, err));
+            m_openAsTextBtn->setVisible(m_detectedByContent && !m_pdf->hasDocument());
+            m_errorBar->show();
+        }
+        emit loadErrorOccurred(rev, err, m_passwordBar->isVisible());
     });
     connect(m_pdf, &PdfView::revisionShown, this, [this](quint64, double, double) {
         m_lastError.clear();
         m_passwordBar->hide();
+        m_errorBar->hide();
+        m_openAsTextBtn->hide();
         updatePageControls(m_pdf->currentPage(), m_pdf->pageCount());
         updateZoomLabel(m_pdf->zoomFactor());
     });
@@ -425,6 +454,8 @@ void PdfDocumentTab::applyTheme()
                       "QWidget#PdfToolbar, QWidget#PdfSearchBar { background: %1; border-bottom: 1px solid %2; }"
                       "QWidget#PdfPasswordBar { background: %9; border-bottom: 1px solid %10; }"
                       "QWidget#PdfPasswordBar QLabel { color: %11; font-weight: 600; }"
+                      "QWidget#PdfErrorBar { background: %12; border-bottom: 1px solid %13; }"
+                      "QWidget#PdfErrorBar QLabel { color: %14; font-weight: 600; }"
                       "QWidget#PdfDocumentTab QLabel { color: %3; }"
                       "QWidget#PdfDocumentTab QLineEdit, QWidget#PdfDocumentTab QSpinBox { background: %4; color: %3;"
                       "  border: 1px solid %2; border-radius: 3px; padding: 2px 6px; }"
@@ -437,7 +468,8 @@ void PdfDocumentTab::applyTheme()
                       "QWidget#PdfDocumentTab QPushButton:hover { background: %8; }")
                       .arg(p.panelBg.name(), p.border.name(), p.fg.name(), p.surfaceBg.name(), p.hoverBg.name(),
                            p.accentBg.name(), p.accentFg.name(), p.accentHover.name(), p.infoBannerBg.name(),
-                           p.infoBannerBorder.name(), p.infoBannerFg.name()));
+                           p.infoBannerBorder.name(), p.infoBannerFg.name(), p.diffDelBg.name(),
+                           p.errorFg.name(), p.diffDelFg.name()));
     if (m_pdf)
         m_pdf->applyTheme();
 }

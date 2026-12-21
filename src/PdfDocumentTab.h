@@ -19,7 +19,7 @@ class QToolButton;
 class PdfDocumentTab : public QWidget {
     Q_OBJECT
 public:
-    explicit PdfDocumentTab(const QString &filePath, QWidget *parent = nullptr);
+    explicit PdfDocumentTab(const QString &filePath, bool detectedByContent = false, QWidget *parent = nullptr);
 
     QString filePath() const { return m_filePath; }
     void setFilePath(const QString &newPath);
@@ -50,9 +50,13 @@ public:
     QSpinBox *pageSpin() const { return m_pageSpin; }
     QString lastError() const { return m_lastError; }
     bool isPasswordPromptVisible() const;
+    QWidget *errorBannerWidget() const { return m_errorBar; }
+    QPushButton *openAsTextFallbackButton() const { return m_openAsTextBtn; }
 
 signals:
     void viewStateChanged();
+    void openAsReadOnlyTextRequested();
+    void loadErrorOccurred(quint64 rev, const QString &error, bool passwordRequired);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -65,6 +69,7 @@ private:
     void onPasswordSubmit();
 
     QString m_filePath;
+    bool m_detectedByContent = false;
     QString m_password;
     QString m_lastError;
     quint64 m_rev = 0;
@@ -91,6 +96,10 @@ private:
     QLabel *m_passwordLabel = nullptr;
     QLineEdit *m_passwordInput = nullptr;
     QPushButton *m_passwordBtn = nullptr;
+
+    QWidget *m_errorBar = nullptr;
+    QLabel *m_errorLabel = nullptr;
+    QPushButton *m_openAsTextBtn = nullptr;
 
     PdfView *m_pdf = nullptr;
     QFileSystemWatcher m_watcher;

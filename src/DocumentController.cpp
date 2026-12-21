@@ -634,8 +634,67 @@ QWidget *DocumentRecord::tabWidget() const
     return editor ? static_cast<QWidget *>(editor.data()) : customWidget.data();
 }
 
-DocumentKind DocumentController::detectFileKind(const QString &absPath, qint64 *sizeOut)
+bool DocumentController::isKnownTextFileName(const QString &absPath)
 {
+    const QFileInfo fi(absPath);
+    const QString ext = fi.suffix().toLower();
+    if (!ext.isEmpty()) {
+        static const QSet<QString> plainTextExts{
+            QStringLiteral("txt"),  QStringLiteral("text"), QStringLiteral("log"),   QStringLiteral("csv"),
+            QStringLiteral("tsv"),  QStringLiteral("nfo"),  QStringLiteral("cfg"),   QStringLiteral("conf"),
+            QStringLiteral("diff"), QStringLiteral("patch"),QStringLiteral("env"),   QStringLiteral("rst"),
+            QStringLiteral("adoc"), QStringLiteral("org"),  QStringLiteral("tex"),   QStringLiteral("bib"),
+            QStringLiteral("sty"),  QStringLiteral("cls"),  QStringLiteral("dtx"),   QStringLiteral("ins"),
+            QStringLiteral("md"),   QStringLiteral("markdown"), QStringLiteral("mdx"),
+        };
+        if (plainTextExts.contains(ext))
+            return true;
+    }
+    const QString nameLower = fi.fileName().toLower();
+    static const QSet<QString> plainTextNames{
+        QStringLiteral(".gitignore"),     QStringLiteral(".gitattributes"), QStringLiteral(".editorconfig"),
+        QStringLiteral(".env"),           QStringLiteral("readme"),         QStringLiteral("license"),
+        QStringLiteral("copying"),        QStringLiteral("changelog"),      QStringLiteral("authors"),
+    };
+    if (plainTextNames.contains(nameLower))
+        return true;
+
+    const LanguageProfile *prof = LanguageRegistry::instance().detectForFile(absPath);
+    return prof && prof->id != QLatin1String("text");
+}
+
+bool DocumentController::hasBinaryContent(const QByteArray &rawBytes)
+{
+    if (rawBytes.isEmpty())
+        return false;
+    // UTF-16 con BOM valido è testo, NON binario (contiene byte 0x00 per i caratteri ASCII).
+    if (rawBytes.size() >= 2) {
+        const unsigned char b0 = static_cast<unsigned char>(rawBytes[0]);
+        const unsigned char b1 = static_cast<unsigned char>(rawBytes[1]);
+        if ((b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF))
+            return false;
+    }
+    // Scansione SIMD (memchr) su TUTTI i byte del buffer: anche un NUL oltre gli 8 KB è binario!
+    if (rawBytes.indexOf('\0') >= 0)
+        return true;
+
+    // Rapporto elevato di byte di controllo non stampabili nei primi 8 KB
+    const int sampleLen = qMin(rawBytes.size(), 8192);
+    int ctrlCount = 0;
+    for (int i = 0; i < sampleLen; ++i) {
+        const unsigned char c = static_cast<unsigned char>(rawBytes[i]);
+        if (c < 0x09 || (c >= 0x0E && c <= 0x1F) || c == 0x7F)
+            ++ctrlCount;
+    }
+    return sampleLen >= 32 && ctrlCount * 10 > sampleLen * 3;
+}
+
+DocumentKind DocumentController::detectFileKind(const QString &absPath,
+                                                qint64 *sizeOut,
+                                                bool *detectedPdfByContentOut)
+{
+    if (detectedPdfByContentOut)
+        *detectedPdfByContentOut = false;
     const QFileInfo fi(absPath);
     if (sizeOut)
         *sizeOut = fi.exists() ? fi.size() : -1;
@@ -649,33 +708,18 @@ DocumentKind DocumentController::detectFileKind(const QString &absPath, qint64 *
     const QByteArray head = f.read(8192);
     f.close();
 
-    // 1) PDF riconosciuto dal contenuto ("%PDF-" nei primi 1024 byte, Spec PDF §7.5.1),
-    //    oppure estensione .pdf (così i PDF corrotti/troncati mostrano comunque il messaggio chiaro del visualizzatore).
-    const QByteArray prefix1k = head.left(1024);
-    if (prefix1k.contains("%PDF-") || hasPdfExt)
+    // 1) Estensione .pdf -> sempre visualizzatore PDF (mostra errore chiaro anche per PDF corrotti).
+    if (hasPdfExt)
         return DocumentKind::Pdf;
 
-    if (head.isEmpty())
-        return DocumentKind::Text;
-
-    // 2) UTF-16 con BOM valido è un file di testo, NON binario!
-    if (head.size() >= 2) {
-        const unsigned char b0 = static_cast<unsigned char>(head[0]);
-        const unsigned char b1 = static_cast<unsigned char>(head[1]);
-        if ((b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF))
-            return DocumentKind::Text;
+    // 2) Firma "%PDF-" valida SOLO a offset 0 e SOLO se il file NON ha un'estensione testuale nota (x3.sh).
+    if (!isKnownTextFileName(absPath) && head.startsWith("%PDF-")) {
+        if (detectedPdfByContentOut)
+            *detectedPdfByContentOut = true;
+        return DocumentKind::Pdf;
     }
 
-    // 3) Presenza di byte NUL o alta percentuale di byte di controllo non stampabili -> binario
-    int ctrlCount = 0;
-    for (int i = 0; i < head.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(head[i]);
-        if (c == 0x00)
-            return DocumentKind::Binary;
-        if (c < 0x09 || (c >= 0x0E && c <= 0x1F) || c == 0x7F)
-            ++ctrlCount;
-    }
-    if (head.size() >= 32 && ctrlCount * 10 > head.size() * 3)
+    if (hasBinaryContent(head))
         return DocumentKind::Binary;
 
     return DocumentKind::Text;
@@ -713,7 +757,8 @@ DocumentId DocumentController::openFile(ProjectId ownerProjectId,
     }
 
     qint64 detectedSize = -1;
-    const DocumentKind kind = detectFileKind(canon, &detectedSize);
+    bool detectedPdfByContent = false;
+    const DocumentKind kind = detectFileKind(canon, &detectedSize, &detectedPdfByContent);
 
     // File PDF o binari: scheda dedicata (mai caricati come testo modificabile, nessuna bozza!)
     if (kind == DocumentKind::Pdf || kind == DocumentKind::Binary) {
@@ -735,12 +780,14 @@ DocumentId DocumentController::openFile(ProjectId ownerProjectId,
         rec->loadState = LoadState::Ready;
         rec->languageId = (kind == DocumentKind::Pdf) ? QStringLiteral("pdf") : QStringLiteral("binary");
 
+        const DocumentId docId = rec->id;
         if (kind == DocumentKind::Pdf) {
-            auto *pdfTab = new PdfDocumentTab(canon);
+            auto *pdfTab = new PdfDocumentTab(canon, detectedPdfByContent);
+            connect(pdfTab, &PdfDocumentTab::openAsReadOnlyTextRequested, this,
+                    [this, docId] { openBinaryAsReadOnlyText(docId); });
             rec->customWidget = pdfTab;
         } else {
             auto *binW = new BinaryFilePlaceholder(canon, detectedSize);
-            const DocumentId docId = rec->id;
             connect(binW, &BinaryFilePlaceholder::openAsReadOnlyTextRequested, this,
                     [this, docId] { openBinaryAsReadOnlyText(docId); });
             rec->customWidget = binW;
@@ -833,6 +880,7 @@ void DocumentController::startAsyncRead(DocumentId id,
     struct AsyncReadOut {
         bool readOk = false;
         QString readError;
+        bool isBinaryFull = false;
         DiskVersion disk;
         DecodedText decoded;
         bool fastUtf8 = false;
@@ -873,6 +921,14 @@ void DocumentController::startAsyncRead(DocumentId id,
 
         // Registra sempre i metadati della versione attuale sul disco (senza trattenere rawBytes in RAM)
         r->diskVersion = out.disk.metadataOnly();
+
+        // Conferma classificazione binaria sui byte COMPLETI (anche NUL dopo 8 KB):
+        // un binario non deve mai diventare testo modificabile/salvabile!
+        if (out.isBinaryFull && !r->forceReadOnly && !r->hasRecoveredDraft) {
+            convertTextTabToBinary(id, out.disk.size);
+            emit documentLoadCompleted(id);
+            return;
+        }
 
         if (!out.detectedLangId.isEmpty() && out.detectedLangId != r->languageId && !r->userChoseLanguage) {
             r->languageId = out.detectedLangId;
@@ -976,6 +1032,7 @@ void DocumentController::startAsyncRead(DocumentId id,
         out.readOk = DiskVersion::readFromFile(expectedPath, out.disk, &out.readError);
         if (!out.readOk)
             return out;
+        out.isBinaryFull = hasBinaryContent(out.disk.rawBytes);
         out.fastUtf8 = tryFastUtf8Decode(out.disk.rawBytes, hintEnc, out.decoded, out.utf8Display);
         if (!out.fastUtf8)
             out.decoded = decodeBytes(out.disk.rawBytes, hintEnc);
@@ -1236,10 +1293,46 @@ void DocumentController::promotePreview(DocumentId id)
     }
 }
 
+void DocumentController::convertTextTabToBinary(DocumentId id, qint64 fileSizeBytes)
+{
+    DocumentRecord *r = record(id);
+    if (!r || r->kind != DocumentKind::Text)
+        return;
+
+    QWidget *oldWidget = r->editor.data();
+    if (!r->filePath.isEmpty())
+        unwatchFile(r->filePath);
+    if (oldWidget)
+        m_widgetToId.remove(oldWidget);
+
+    auto *binW = new BinaryFilePlaceholder(r->filePath, fileSizeBytes);
+    connect(binW, &BinaryFilePlaceholder::openAsReadOnlyTextRequested, this,
+            [this, id] { openBinaryAsReadOnlyText(id); });
+
+    r->editor = nullptr;
+    r->customWidget = binW;
+    r->kind = DocumentKind::Binary;
+    r->forceReadOnly = true;
+    r->languageId = QStringLiteral("binary");
+    r->loadState = LoadState::Ready;
+    r->decodeLossy = false;
+    r->externalConflict = false;
+    r->hasRecoveredDraft = false;
+    ++r->loadGen;
+    m_widgetToId.insert(binW, id);
+
+    removeDraftSafe(r);
+    emit documentWidgetReplaced(id, oldWidget, binW);
+    if (oldWidget)
+        oldWidget->deleteLater();
+    emit documentTitleChanged(id);
+    emit documentReady(id, 0, 0);
+}
+
 bool DocumentController::openBinaryAsReadOnlyText(DocumentId id)
 {
     DocumentRecord *r = record(id);
-    if (!r || r->kind != DocumentKind::Binary || r->filePath.isEmpty())
+    if (!r || (r->kind != DocumentKind::Binary && r->kind != DocumentKind::Pdf) || r->filePath.isEmpty())
         return false;
 
     QWidget *oldWidget = r->customWidget.data();
@@ -1440,6 +1533,10 @@ bool DocumentController::reloadFromDisk(DocumentId id)
     if (!DiskVersion::readFromFile(r->filePath, disk, &err)) {
         emit documentLoadFailed(id, err);
         return false;
+    }
+    if (hasBinaryContent(disk.rawBytes) && !r->forceReadOnly) {
+        convertTextTabToBinary(id, disk.size);
+        return true;
     }
     const auto forcedEnc = (r->encoding == TextEncoding::Windows1252 || r->encoding == TextEncoding::Latin1)
                                ? std::optional<TextEncoding>(r->encoding)
@@ -1909,6 +2006,24 @@ void DocumentController::onDiskFileChanged(const QString &path)
         return;
 
     if (!r->editor->isModified() && !r->hasRecoveredDraft) {
+        // Riclassifica anche su reload: un file diventato binario su disco non deve mai diventare testo salvabile!
+        if (hasBinaryContent(curDisk.rawBytes)) {
+            if (!r->forceReadOnly) {
+                convertTextTabToBinary(id, curDisk.size);
+                return;
+            }
+            QString safeText = toDisplayText(decodeBytes(curDisk.rawBytes));
+            safeText.replace(QChar(0), QChar(0x2400));
+            const bool prevSup = m_suppressEditSignals;
+            m_suppressEditSignals = true;
+            r->diskVersion = curDisk.metadataOnly();
+            r->editor->setReadOnly(true);
+            r->editor->setUtf8Text(safeText.toUtf8());
+            r->editor->setModified(false);
+            m_suppressEditSignals = prevSup;
+            emit documentTitleChanged(id);
+            return;
+        }
         // Nessuna modifica locale: ricarica pulitamente preservando codifica, EOL e cursore
         int line = 0, col = 0;
         r->editor->getCursorPosition(&line, &col);

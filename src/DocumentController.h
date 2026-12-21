@@ -154,8 +154,13 @@ public:
     static QString eolToName(EolStyle eol);
     static std::optional<EolStyle> eolFromName(const QString &name);
     static QString appendDefaultExtensionIfMissing(const QString &path, const QString &languageId);
-    // Riconosce PDF (da magic "%PDF-" o estensione .pdf) e altri file binari leggendo solo i primi 8 KB.
-    static DocumentKind detectFileKind(const QString &absPath, qint64 *sizeOut = nullptr);
+    // Riconosce PDF (estensione .pdf oppure magic "%PDF-" a offset 0 su file senza estensione testuale nota)
+    // e altri file binari leggendo i primi 8 KB (poi confermati sull'intero contenuto nel worker).
+    static DocumentKind detectFileKind(const QString &absPath,
+                                       qint64 *sizeOut = nullptr,
+                                       bool *detectedPdfByContentOut = nullptr);
+    static bool hasBinaryContent(const QByteArray &rawBytes);
+    static bool isKnownTextFileName(const QString &absPath);
 
     // Converte una scheda binaria in vista testo in sola lettura (mai salvabile, nessuna bozza).
     bool openBinaryAsReadOnlyText(DocumentId id);
@@ -259,6 +264,7 @@ signals:
 
 private:
     void wireEditor(DocumentRecord *rec);
+    void convertTextTabToBinary(DocumentId id, qint64 fileSizeBytes);
     void startAsyncRead(DocumentId id, const QString &projectDirForDetect, int targetLine, int targetCol);
     void onDiskFileChanged(const QString &path);
     void checkDraftDiskConflict(DocumentRecord *r);
