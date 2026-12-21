@@ -6,6 +6,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QFileInfo>
+#include <QIcon>
 #include <QLibraryInfo>
 #include <QLocale>
 #include <QProcess>
@@ -19,6 +20,10 @@ int main(int argc, char **argv)
     QApplication::setApplicationName(QStringLiteral("Lesto"));
     QApplication::setOrganizationName(QStringLiteral("Lesto"));
     QApplication::setApplicationVersion(QStringLiteral("0.2.0"));
+    // Collega le finestre al file lesto.desktop (icona e raggruppamento corretti nella barra, anche su Wayland)
+    // e usa l'icona installata nel tema, con quella incorporata come ripiego quando Lesto non è installato.
+    QGuiApplication::setDesktopFileName(QStringLiteral("lesto"));
+    QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("lesto"), QIcon(QStringLiteral(":/app/lesto.svg"))));
 
     // Carica le traduzioni italiane standard di Qt (dialoghi, QFileDialog, QMessageBox, QDialogButtonBox)
     QTranslator qtTranslator;

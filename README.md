@@ -1,3 +1,5 @@
+<img src="resources/app/lesto.svg" alt="Icona di Lesto" width="96" align="right">
+
 # Lesto — IDE per codice e LaTeX
 
 **Lesto** è un ambiente di sviluppo per Linux, leggero e rapidissimo, pensato per programmare ogni giorno
@@ -59,7 +61,17 @@ Oppure solo per il tuo utente, senza `sudo` (in `~/.local`):
 cmake --install build --prefix ~/.local
 ```
 
-**4. Avvia**
+**4. Avvia Lesto**
+
+Dopo l'installazione Lesto compare tra le applicazioni con la sua icona:
+
+- **Dal menu**: premi il tasto <kbd>Super</kbd> (quello con il logo di Windows), scrivi `Lesto` e premi
+  <kbd>Invio</kbd>.
+- **Nella barra laterale**: con Lesto aperto, clic destro sulla sua icona nella barra → **Aggiungi ai
+  preferiti**. Da quel momento lo avvii con un clic.
+- **Da un file**: nel gestore dei file, clic destro su un file (per esempio `.py`, `.tex`, `.md`) →
+  **Apri con** → **Lesto**.
+- **Dal terminale**:
 
 ```sh
 lesto                    # foglio vuoto
@@ -67,8 +79,8 @@ lesto ~/progetti/tesi    # apre una cartella come progetto
 lesto programma.py       # apre un singolo file
 ```
 
-Oppure cerca **Lesto** nel menu delle applicazioni. Se il comando `lesto` non viene trovato dopo
-l'installazione in `~/.local`, esci e rientra nella sessione (Ubuntu aggiunge `~/.local/bin` al `PATH`).
+Se dopo l'installazione in `~/.local` l'icona non compare nel menu o il comando `lesto` non viene trovato,
+esci e rientra nella sessione: Ubuntu aggiorna il menu e aggiunge `~/.local/bin` al `PATH` al nuovo accesso.
 
 ### Aggiornamento
 

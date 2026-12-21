@@ -92,7 +92,8 @@ qt_add_resources(lesto_core "lesto_icons" PREFIX "/" BASE resources FILES
   resources/icons/dark/close.svg resources/icons/dark/close-hover.svg resources/icons/dark/check.svg
   resources/icons/dark/chevron-down.svg resources/icons/dark/chevron-right.svg
   resources/icons/light/close.svg resources/icons/light/close-hover.svg resources/icons/light/check.svg
-  resources/icons/light/chevron-down.svg resources/icons/light/chevron-right.svg)
+  resources/icons/light/chevron-down.svg resources/icons/light/chevron-right.svg
+  resources/app/lesto.svg)
 target_include_directories(lesto_core PUBLIC src ${QSCINTILLA_INCLUDE_DIR} ${LIBVTERM_INCLUDE_DIR})
 target_link_libraries(lesto_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Pdf Qt6::Svg ${QSCINTILLA_LIBRARY} ${LIBVTERM_LIBRARY})
@@ -114,7 +115,7 @@ install(TARGETS lesto RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES samples/dimostrazione.tex samples/riferimenti.bib
   DESTINATION ${CMAKE_INSTALL_DATADIR}/lesto/samples)
 install(FILES packaging/lesto.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-install(FILES packaging/lesto.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES resources/app/lesto.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
 install(FILES packaging/io.lesto.Lesto.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
 
 # Packaging Linux (CPack: TGZ e DEB)
