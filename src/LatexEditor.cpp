@@ -331,18 +331,18 @@ void LatexEditor::setWordWrapEnabled(bool enabled)
     if (wrapMode() == target)
         return;
 
-    // Preserva la prima riga logica visibile e cursore senza far saltare la vista né modificare il buffer!
+    // Preserva prima riga logica visibile, ancora, cursore e direzione della selezione (x2.sh).
     const int topDocLine = firstVisibleDocLine();
-    int curLine = 0, curCol = 0;
-    getCursorPosition(&curLine, &curCol);
+    const long anchorPos = sci(SCI_GETANCHOR);
+    const long caretPos = sci(SCI_GETCURRENTPOS);
 
     setUpdatesEnabled(false);
     setWrapMode(target);
     setWrapIndentMode(QsciScintilla::WrapIndentSame);
+    sci(SCI_SETSEL, anchorPos, caretPos);
     scrollToDocLine(topDocLine);
     if (!enabled)
         sci(SCI_SETXOFFSET, 0);
-    setCursorPosition(curLine, curCol);
     setUpdatesEnabled(true);
     viewport()->update();
 }

@@ -496,14 +496,19 @@ private slots:
         ed->setText(fullContent);
         ed->setModified(false);
         ed->scrollToDocLine(3000);
-        ed->setCursorPosition(3000, 5);
+        // Seleziona un intervallo multiriga (avanti) prima di Alt+Z (x2.sh)
+        ed->setSelection(3000, 2, 3002, 8);
         ed->setFocus();
         QCoreApplication::processEvents();
         const int lineCountBefore = ed->lines();
         const int topBefore = ed->firstVisibleDocLine();
+        const long anchorBefore = ed->SendScintilla(QsciScintillaBase::SCI_GETANCHOR);
+        const long caretBefore = ed->SendScintilla(QsciScintillaBase::SCI_GETCURRENTPOS);
+        const QString selTextBefore = ed->selectedText();
+        QVERIFY(!selTextBefore.isEmpty());
 
         // Alt+Z attiva wrap su cpp: veloce (< 250 ms anche su 10.000 righe + 100k chars),
-        // non cambia contenuto/modified, numeri di riga identici, posizione non salta!
+        // non cambia contenuto/modified, numeri di riga identici, posizione e selezione preservate!
         QElapsedTimer t;
         t.start();
         QTest::keyClick(ed, Qt::Key_Z, Qt::AltModifier);
@@ -513,12 +518,31 @@ private slots:
         QVERIFY(wrapAct->isChecked());
         QVERIFY(!ed->isModified());
         QCOMPARE(ed->lines(), lineCountBefore);
-        QCOMPARE(ed->text().size(), fullContent.size());
+        QCOMPARE(ed->text(), fullContent);
+        QCOMPARE(ed->SendScintilla(QsciScintillaBase::SCI_GETANCHOR), anchorBefore);
+        QCOMPARE(ed->SendScintilla(QsciScintillaBase::SCI_GETCURRENTPOS), caretBefore);
+        QCOMPARE(ed->selectedText(), selTextBefore);
         QVERIFY2(qAbs(ed->firstVisibleDocLine() - topBefore) <= 2,
                  qPrintable(QStringLiteral("Posizione saltata dopo Alt+Z: prima=%1 dopo=%2")
                                 .arg(topBefore)
                                 .arg(ed->firstVisibleDocLine())));
-        QVERIFY2(wrapOnMs < 500, qPrintable(QStringLiteral("Alt+Z troppo lento su 10k righe + 100k: %1 ms").arg(wrapOnMs)));
+        QVERIFY2(wrapOnMs < 250, qPrintable(QStringLiteral("Alt+Z troppo lento su 10k righe + 100k: %1 ms").arg(wrapOnMs)));
+
+        // Anche una selezione all'indietro (anchor > caret) deve restare identica dopo Alt+Z OFF!
+        ed->SendScintilla(QsciScintillaBase::SCI_SETSEL, caretBefore, anchorBefore);
+        QCoreApplication::processEvents();
+        QTest::keyClick(ed, Qt::Key_Z, Qt::AltModifier);
+        QCoreApplication::processEvents();
+        QVERIFY(!ed->wordWrapEnabled());
+        QCOMPARE(ed->SendScintilla(QsciScintillaBase::SCI_GETANCHOR), caretBefore);
+        QCOMPARE(ed->SendScintilla(QsciScintillaBase::SCI_GETCURRENTPOS), anchorBefore);
+        QCOMPARE(ed->selectedText(), selTextBefore);
+        QCOMPARE(ed->text(), fullContent);
+
+        // Riattiva Alt+Z su cpp per verificare la persistenza per linguaggio
+        QTest::keyClick(ed, Qt::Key_Z, Qt::AltModifier);
+        QCoreApplication::processEvents();
+        QVERIFY(ed->wordWrapEnabled());
 
         // Scelta ricordata per linguaggio (cpp = true, python resta false!)
         LatexEditor *py = win.newUntitledTab(QStringLiteral("python"));
