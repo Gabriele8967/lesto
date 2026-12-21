@@ -16,6 +16,7 @@ public:
     explicit CursorStatus(QWidget *parent = nullptr);
     // Segue il documento attivo; da richiamare anche quando ne cambiano codifica o fine riga.
     void track(DocumentController *docs, DocumentId id);
+    void refresh();
 
 private:
     void updatePosition(int line, int index);

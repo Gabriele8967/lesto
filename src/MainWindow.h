@@ -212,4 +212,5 @@ private:
     int m_lastBottomHeight = 200;
 
     DocumentDialogs::Hooks m_dialogHooks;
+    QHash<DocumentId, bool> m_focusOnReady;
 };

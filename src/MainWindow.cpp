@@ -30,6 +30,7 @@
 #include "WorkspaceSidebar.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QCloseEvent>
 #include <QDir>
 #include <QFileDialog>
@@ -149,6 +150,34 @@ void MainWindow::wireCoordinators()
         }
     });
 
+    connect(m_docs, &DocumentController::documentFormatChanged, this, [this](DocumentId id) {
+        if (id == m_tabs->activeDocId() && m_cursorStatus)
+            m_cursorStatus->refresh();
+    });
+
+    connect(m_docs, &DocumentController::documentRenamed, this,
+            [this](DocumentId id, const QString &oldPath, const QString &newPath) {
+                DocumentRecord *d = m_docs->record(id);
+                if (!d)
+                    return;
+                if (!oldPath.isEmpty() && oldPath != newPath && d->editor && !d->editor->isLatex()) {
+                    m_runCoord->notifyLspDidClose(oldPath, d->languageId, d->ownerProjectDir);
+                    m_runCoord->ensureLspForDoc(d);
+                }
+            });
+
+    // Non rubare il fuoco all'utente se sposta il focus in un altro pannello mentre un file sta caricando!
+    connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *now) {
+        if (!now || m_focusOnReady.isEmpty())
+            return;
+        const bool inOtherPanel =
+            (m_bottomPanel && m_bottomPanel->isAncestorOf(now)) ||
+            (m_sidebar && m_sidebar->isAncestorOf(now)) ||
+            (m_focus && m_focus->findReplaceBar() && m_focus->findReplaceBar()->isAncestorOf(now));
+        if (inOtherPanel)
+            m_focusOnReady.clear();
+    });
+
     connect(m_docs, &DocumentController::documentEdited, this, [this](DocumentId id, quint64) {
         DocumentRecord *rec = m_docs->record(id);
         if (!rec || !rec->editor || id != m_tabs->activeDocId() || rec->loadState != LoadState::Ready)
@@ -165,12 +194,13 @@ void MainWindow::wireCoordinators()
 
     connect(m_docs, &DocumentController::documentReady, this, [this](DocumentId id, int, int) {
         DocumentRecord *d = m_docs->record(id);
+        const bool wantFocus = m_focusOnReady.take(id);
         if (!d)
             return;
         m_tabs->updateDocumentTitle(id);
         if (id == m_tabs->activeDocId()) {
             activateReadyDocument(d, false);
-            if (d->editor)
+            if (wantFocus && d->editor)
                 d->editor->setFocus();
             emit fileOpened();
         }
@@ -730,15 +760,42 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
         m_sidebar->explorer()->restoreExpandedPaths(prev.expandedFolders);
 
     bool openedAny = false;
+    QVector<QPair<TabSessionState, DocumentId>> reopenedTabs;
     for (const TabSessionState &ts : prev.tabs) {
         if (!ts.filePath.isEmpty() && QFileInfo::exists(ts.filePath)) {
             openFile(ts.filePath, m_project->isTrusted(), ts.isPreview, ts.cursorLine + 1, ts.cursorCol);
+            const DocumentId openedId = m_tabs->activeDocId();
             m_pdf->restorePdfTabInitialView(activePdfTab(), ts.pdfPage, ts.pdfZoom, ts.pdfFitWidth);
+            reopenedTabs.push_back({ts, openedId});
             openedAny = true;
         }
     }
-    if (prev.activeTabIndex >= 0 && prev.activeTabIndex < m_tabs->count())
-        m_tabs->setCurrentIndex(prev.activeTabIndex);
+    // #25: risolve la scheda attiva fra gli ID effettivamente riaperti di questo progetto (mai indice assoluto
+    // nella tab strip, che potrebbe avere davanti una scheda sporca trattenuta dal progetto precedente!).
+    DocumentId targetActiveId = 0;
+    if (!prev.activeTabPath.isEmpty()) {
+        const QString targetCanon = m_docs->canonicalizePath(prev.activeTabPath);
+        for (const auto &entry : reopenedTabs) {
+            if (m_docs->canonicalizePath(entry.first.filePath) == targetCanon) {
+                targetActiveId = entry.second;
+                break;
+            }
+        }
+    }
+    if (targetActiveId == 0 && !prev.activeTabDraftId.isEmpty()) {
+        for (const auto &entry : reopenedTabs) {
+            if (entry.first.draftId == prev.activeTabDraftId) {
+                targetActiveId = entry.second;
+                break;
+            }
+        }
+    }
+    if (targetActiveId == 0 && prev.activeTabIndex >= 0 && prev.activeTabIndex < reopenedTabs.size())
+        targetActiveId = reopenedTabs[prev.activeTabIndex].second;
+    if (targetActiveId != 0) {
+        if (const int visIdx = m_tabs->visualIndexOfDoc(targetActiveId); visIdx >= 0)
+            m_tabs->setCurrentIndex(visIdx);
+    }
     m_pdf->restoreLatexPaneView(prev.pdfFitWidth, prev.pdfZoom);
 
     recoverDraftsIfAny(canon);
@@ -774,22 +831,30 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         m_project->grantTrust(true);
 
     const DocumentId reuseId = m_tabs->findReusableDocForOpen(preview);
+    QWidget *fw = QApplication::focusWidget();
+    const bool userInOtherPanel =
+        fw && ((m_bottomPanel && m_bottomPanel->isAncestorOf(fw)) ||
+               (m_focus && m_focus->findReplaceBar() && m_focus->findReplaceBar()->isAncestorOf(fw)));
     const DocumentId id =
         m_docs->openFile(m_project->id(), projectDir(), absPath, projectDir(), preview, targetLine, targetCol, reuseId);
     if (id == 0)
         return;
 
     DocumentRecord *d = m_docs->record(id);
+    if (d && d->loadState == LoadState::Loading)
+        m_focusOnReady.insert(id, !userInOtherPanel);
     const int visIdx = m_tabs->visualIndexOfDoc(id);
     if (visIdx >= 0)
         m_tabs->setCurrentIndex(visIdx);
 
     if (d && d->loadState == LoadState::Ready) {
         activateReadyDocument(d, false);
-        if (d->editor)
-            d->editor->setFocus();
-        else if (d->customWidget)
-            d->customWidget->setFocus();
+        if (!userInOtherPanel) {
+            if (d->editor)
+                d->editor->setFocus();
+            else if (d->customWidget)
+                d->customWidget->setFocus();
+        }
         emit fileOpened();
     }
     m_session->schedulePersist();

@@ -183,6 +183,8 @@ static ProjectSessionState parseSessionJsonFile(const QString &filePath, const Q
         return st;
     const QJsonObject root = doc.object();
     st.activeTabIndex = root.value(QStringLiteral("activeTabIndex")).toInt(0);
+    st.activeTabPath = root.value(QStringLiteral("activeTabPath")).toString();
+    st.activeTabDraftId = root.value(QStringLiteral("activeTabDraftId")).toString();
     st.sidebarVisible = root.value(QStringLiteral("sidebarVisible")).toBool(true);
     st.viewMode = root.value(QStringLiteral("viewMode")).toInt(0);
     st.pdfPage = root.value(QStringLiteral("pdfPage")).toInt(0);
@@ -225,6 +227,8 @@ void SessionManager::saveProjectSession(const ProjectSessionState &state, const 
     root.insert(QStringLiteral("projectDir"), state.projectDir);
     root.insert(QStringLiteral("windowId"), windowId);
     root.insert(QStringLiteral("activeTabIndex"), state.activeTabIndex);
+    root.insert(QStringLiteral("activeTabPath"), state.activeTabPath);
+    root.insert(QStringLiteral("activeTabDraftId"), state.activeTabDraftId);
     root.insert(QStringLiteral("sidebarVisible"), state.sidebarVisible);
     root.insert(QStringLiteral("viewMode"), state.viewMode);
     root.insert(QStringLiteral("pdfPage"), state.pdfPage);
@@ -402,10 +406,12 @@ static bool loadDraftFromMeta(
     if (id.isEmpty())
         return false;
 
+    const QString metaInst = meta.value(QStringLiteral("instanceId")).toString(fallbackInst);
+    const quint64 metaGen = quint64(meta.value(QStringLiteral("generation")).toVariant().toULongLong());
     const QString metaProjectDir = meta.value(QStringLiteral("projectDir")).toString();
     QString metaFilePath = meta.value(QStringLiteral("filePath")).toString();
     if (!metaFilePath.isEmpty()) {
-        const QString mapped = SessionManager::resolveRenameFallback(metaFilePath);
+        const QString mapped = SessionManager::resolveRenameFallback(metaInst, id, metaGen, metaFilePath);
         if (!mapped.isEmpty())
             metaFilePath = mapped;
     }
@@ -685,33 +691,55 @@ bool SessionManager::adoptDraft(const RecoveredDraft &oldDraft,
     return true;
 }
 
-void SessionManager::recordRenameFallback(const QString &oldPath, const QString &newPath)
+static QString renameFallbackKey(const QString &instanceId, const QString &draftId, quint64 generation)
 {
-    if (oldPath.isEmpty() || newPath.isEmpty())
-        return;
+    const QByteArray raw = (instanceId + QLatin1Char('|') + draftId + QLatin1Char('|') + QString::number(generation)).toUtf8();
+    return QStringLiteral("renameFallbackV2/") +
+           QString::fromLatin1(QCryptographicHash::hash(raw, QCryptographicHash::Sha256).toHex());
+}
+
+bool SessionManager::recordRenameFallback(const QString &instanceId,
+                                          const QString &draftId,
+                                          quint64 generation,
+                                          const QString &oldPath,
+                                          const QString &newPath)
+{
+    if (instanceId.isEmpty() || draftId.isEmpty() || oldPath.isEmpty() || newPath.isEmpty())
+        return false;
     const QString oldAbs = QFileInfo(oldPath).absoluteFilePath();
     const QString newAbs = QFileInfo(newPath).absoluteFilePath();
     QSettings s;
-    const QString key = QStringLiteral("renameFallback/") +
-                        QString::fromLatin1(QCryptographicHash::hash(oldAbs.toUtf8(), QCryptographicHash::Sha1).toHex());
-    s.setValue(key, newAbs);
+    const QString key = renameFallbackKey(instanceId, draftId, generation);
+    s.setValue(key + QStringLiteral("/from"), oldAbs);
+    s.setValue(key + QStringLiteral("/to"), newAbs);
+    s.sync();
+    return s.status() == QSettings::NoError && s.value(key + QStringLiteral("/to")).toString() == newAbs;
 }
 
-QString SessionManager::resolveRenameFallback(const QString &path)
+QString SessionManager::resolveRenameFallback(const QString &instanceId,
+                                              const QString &draftId,
+                                              quint64 generation,
+                                              const QString &path)
 {
-    if (path.isEmpty())
+    if (instanceId.isEmpty() || draftId.isEmpty() || path.isEmpty())
         return {};
-    QString cur = QFileInfo(path).absoluteFilePath();
+    const QString abs = QFileInfo(path).absoluteFilePath();
     QSettings s;
-    for (int hop = 0; hop < 8; ++hop) {
-        const QString key = QStringLiteral("renameFallback/") +
-                            QString::fromLatin1(QCryptographicHash::hash(cur.toUtf8(), QCryptographicHash::Sha1).toHex());
-        const QString next = s.value(key).toString();
-        if (next.isEmpty() || next == cur)
-            break;
-        cur = next;
-    }
-    return (cur != QFileInfo(path).absoluteFilePath()) ? cur : QString();
+    const QString key = renameFallbackKey(instanceId, draftId, generation);
+    const QString from = s.value(key + QStringLiteral("/from")).toString();
+    const QString to = s.value(key + QStringLiteral("/to")).toString();
+    if (!to.isEmpty() && to != abs && (from.isEmpty() || from == abs))
+        return to;
+    return {};
+}
+
+void SessionManager::retireRenameFallback(const QString &instanceId, const QString &draftId, quint64 generation)
+{
+    if (instanceId.isEmpty() || draftId.isEmpty())
+        return;
+    QSettings s;
+    s.remove(renameFallbackKey(instanceId, draftId, generation));
+    s.sync();
 }
 
 QVector<RecoveredDraft> SessionManager::loadAllDrafts()

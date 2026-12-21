@@ -120,9 +120,12 @@ DocumentId EditorTabStrip::findReusableDocForOpen(bool preview) const
     if (preview) {
         for (DocumentId id : m_docs->allDocumentIds()) {
             const DocumentRecord *r = m_docs->record(id);
-            if (r && r->isPreview && r->kind == DocumentKind::Text && r->editor && !r->editor->isModified() &&
-                r->loadState != LoadState::Loading)
+            if (!r || !r->isPreview)
+                continue;
+            if (r->kind != DocumentKind::Text ||
+                (r->editor && !r->editor->isModified() && r->loadState != LoadState::Loading)) {
                 return r->id;
+            }
         }
     }
     if (count() == 1) {

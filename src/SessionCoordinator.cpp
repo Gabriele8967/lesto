@@ -67,8 +67,11 @@ void SessionCoordinator::persistNow(const QVector<DocumentId> &visualOrderIds,
         // #25: salva nella sessione del progetto SOLO i documenti di questo progetto (ProjectId stabile)!
         if (curProjId != 0 && d->ownerProjectId != curProjId)
             continue;
-        if (id == activeId)
+        if (id == activeId) {
             st.activeTabIndex = st.tabs.size();
+            st.activeTabPath = d->filePath;
+            st.activeTabDraftId = d->draftId;
+        }
         TabSessionState ts;
         ts.filePath = d->filePath;
         ts.draftId = d->draftId;

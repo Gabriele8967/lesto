@@ -27,6 +27,15 @@ void CursorStatus::track(DocumentController *docs, DocumentId id)
     show();
 }
 
+void CursorStatus::refresh()
+{
+    if (!m_editor)
+        return;
+    int line = 0, index = 0;
+    m_editor->getCursorPosition(&line, &index);
+    updatePosition(line, index);
+}
+
 void CursorStatus::updatePosition(int line, int index)
 {
     const DocumentRecord *doc = m_docs ? m_docs->record(m_id) : nullptr;

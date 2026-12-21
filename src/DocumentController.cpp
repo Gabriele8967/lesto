@@ -764,8 +764,10 @@ DocumentId DocumentController::openFile(ProjectId ownerProjectId,
     if (kind == DocumentKind::Pdf || kind == DocumentKind::Binary) {
         if (reuseDocId != 0) {
             if (DocumentRecord *cand = record(reuseDocId);
-                cand && cand->kind == DocumentKind::Text && cand->editor && !cand->editor->isModified() &&
-                !cand->hasRecoveredDraft && cand->loadState != LoadState::Loading) {
+                cand &&
+                (cand->kind != DocumentKind::Text ||
+                 (cand->editor && !cand->editor->isModified() && !cand->hasRecoveredDraft &&
+                  cand->loadState != LoadState::Loading))) {
                 closeDocument(reuseDocId, true);
             }
         }
@@ -811,6 +813,9 @@ DocumentId DocumentController::openFile(ProjectId ownerProjectId,
             if (!rec->filePath.isEmpty())
                 unwatchFile(rec->filePath);
         } else {
+            // Riuso di una scheda preview PDF/binaria pulita: chiude il vecchio widget/thread prima di aprire il testo!
+            if (rec && rec->isPreview && rec->kind != DocumentKind::Text)
+                closeDocument(reuseDocId, true);
             rec = nullptr;
         }
     }
@@ -941,18 +946,25 @@ void DocumentController::startAsyncRead(DocumentId id,
         // NON sovrascrivere MAI il buffer recuperato né l'encoding valida della bozza!
         if (r->hasRecoveredDraft) {
             if (!r->hasFormatMeta) {
-                // Bozza legacy senza metadati di formato (#8): adotta formato disco se valido
+                // Bozza legacy senza metadati di formato (#8): adotta formato disco SOLO se valido!
+                // Se il disco non è UTF-8 (es. Windows-1252), conserva "codifica sconosciuta" (hasFormatMeta=false)
+                // fino a scelta esplicita, preservando il testo recuperato!
+                r->eol = out.decoded.eol;
                 if (!out.decoded.lossy) {
                     r->encoding = out.decoded.encoding;
                     r->hasBom = out.decoded.hasBom;
+                    r->hasFormatMeta = true;
+                } else {
+                    emit documentDecodeIssue(
+                        id, tr("Codifica originale di «%1» non UTF-8: scegli la codifica prima di salvare la bozza recuperata.")
+                                .arg(QFileInfo(expectedPath).fileName()));
                 }
-                r->eol = out.decoded.eol;
-                r->hasFormatMeta = true;
             }
             // NON impostare MAI decodeLossy=true su una bozza già recuperata (N2 / c2.sh)!
             r->decodeLossy = false;
             watchFile(expectedPath);
             checkDraftDiskConflict(r);
+            emit documentFormatChanged(id);
             emit documentTitleChanged(id);
             emit documentLoadCompleted(id);
             emit documentReady(id, targetLine, targetCol);
@@ -1084,28 +1096,33 @@ int DocumentController::recoverDrafts(const QString &projectFilter,
     bool usedReusable = false;
 
     for (const RecoveredDraft &d : drafts) {
-        // #9, #10: adotta atomicamente assegnando un NUOVO draftId locale (origin preservato separatamente!)
-        QString newLocalId;
-        const bool adopted = SessionManager::adoptDraft(d, m_instanceId, &newLocalId);
-        const QString effDraftId = adopted ? newLocalId : d.draftId;
-        const QString origInst = d.originInstanceId.isEmpty() ? d.instanceId : d.originInstanceId;
-        const QString origDraft = d.originDraftId.isEmpty() ? d.draftId : d.originDraftId;
-
-        // Evita duplicati se questa stessa coppia (istanza origine, draft origine) è già aperta nella finestra
+        // #10: deduplica PRIMA dell'adozione e SOLO sulla coppia direttamente letta (d.instanceId, d.draftId),
+        // MAI su (originInstanceId, originDraftId): due istanze che hanno modificato diversamente la stessa
+        // bozza orfana devono produrre ENTRAMBE le versioni visibili!
         DocumentId dupId = 0;
         for (DocumentId id : m_order) {
             const DocumentRecord *cand = m_records.value(id);
             if (!cand)
                 continue;
-            if (cand->draftId == effDraftId ||
-                (!origInst.isEmpty() && !origDraft.isEmpty() &&
-                 cand->originInstanceId == origInst && cand->originDraftId == origDraft)) {
+            if (cand->draftId == d.draftId ||
+                (!d.instanceId.isEmpty() && !d.draftId.isEmpty() &&
+                 cand->sourceInstanceId == d.instanceId && cand->sourceDraftId == d.draftId)) {
                 dupId = id;
                 break;
             }
         }
         if (dupId != 0)
             continue;
+
+        // #9, #10: adotta atomicamente assegnando un NUOVO draftId locale (origin preservato come provenienza!)
+        QString newLocalId;
+        const bool adopted = SessionManager::adoptDraft(d, m_instanceId, &newLocalId);
+        const QString effDraftId = adopted ? newLocalId : d.draftId;
+        const QString origInst = d.originInstanceId.isEmpty() ? d.instanceId : d.originInstanceId;
+        const QString origDraft = d.originDraftId.isEmpty() ? d.draftId : d.originDraftId;
+
+        if (adopted)
+            SessionManager::retireRenameFallback(d.instanceId, d.draftId, d.generation);
 
         DocumentRecord *rec = nullptr;
         bool isConflictCopy = false;
@@ -1116,8 +1133,14 @@ int DocumentController::recoverDrafts(const QString &projectFilter,
             const DocumentId existingId = findByCanonicalPath(canonDraftFile);
             if (existingId != 0) {
                 DocumentRecord *existing = record(existingId);
-                // #10: se il percorso ha già una bozza recuperata diversa, apri una scheda di recupero distinta!
-                if (existing && !existing->hasRecoveredDraft)
+                // CRITICO: riutilizza la scheda esistente SOLO se è pulita o ancora in caricamento!
+                // Se ha già modifiche non salvate o una bozza recuperata, apri una copia di recupero distinta
+                // così non si perdono MAI modifiche già presenti nell'editor!
+                const bool existingCleanOrLoading =
+                    existing && existing->kind == DocumentKind::Text && !existing->hasRecoveredDraft &&
+                    (existing->loadState == LoadState::Loading ||
+                     (existing->editor && !existing->editor->isModified()));
+                if (existingCleanOrLoading)
                     rec = existing;
                 else
                     isConflictCopy = true;
@@ -1152,6 +1175,8 @@ int DocumentController::recoverDrafts(const QString &projectFilter,
         // I3 (#1): marca hasRecoveredDraft PRIMA di setText così nessun caricamento asincrono dal disco
         // può sovrascrivere la bozza!
         rec->draftId = effDraftId;
+        rec->sourceInstanceId = d.instanceId;
+        rec->sourceDraftId = d.draftId;
         rec->originInstanceId = origInst;
         rec->originDraftId = origDraft;
         rec->filePath = isConflictCopy ? QString() : canonDraftFile;
@@ -1436,15 +1461,21 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
             return res;
         }
 
-        // #8: se bozza legacy senza formato noto, eredita codifica/BOM/EOL reali dal file su disco prima di salvare
+        // #8: se bozza legacy senza formato noto, eredita codifica/BOM/EOL reali dal disco SOLO se UTF-8 valido!
+        // Se il disco è non-UTF-8 (es. Windows-1252), richiede scelta esplicita prima di scrivere!
         if (!r->hasFormatMeta) {
             const DecodedText diskDec = decodeBytes(curDisk.rawBytes);
+            r->eol = diskDec.eol;
             if (!diskDec.lossy) {
                 r->encoding = diskDec.encoding;
                 r->hasBom = diskDec.hasBom;
+                r->hasFormatMeta = true;
+            } else {
+                res.needsEncodingChoice = true;
+                res.error = tr("La codifica originale del file non è UTF-8 (es. Windows-1252): "
+                               "scegli la codifica prima di salvare la bozza recuperata.");
+                return res;
             }
-            r->eol = diskDec.eol;
-            r->hasFormatMeta = true;
         }
 
         bool changedFromBase = false;
@@ -1493,7 +1524,12 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
         return res;
     }
 
+    const QString prevFilePath = r->filePath;
     const QString newCanon = canonicalizePath(finalAbs);
+    const QByteArray committedHash = QCryptographicHash::hash(encoded, QCryptographicHash::Sha256).toHex();
+    if (m_afterSaveCommitHookForTest)
+        m_afterSaveCommitHookForTest(newCanon);
+
     r->filePath = newCanon;
     r->conflictRecoveryTitle.clear();
     r->isPreview = false;
@@ -1503,10 +1539,27 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
     r->draftPersistFailed = false;
     r->lastDraftError.clear();
 
+    // Base sempre derivata dai byte `encoded` effettivamente scritti da noi!
+    // Se un altro processo ha sovrascritto il file prima della rilettura, segnala subito modifica esterna!
+    DiskVersion committedBase;
+    committedBase.size = encoded.size();
+    committedBase.sha256 = committedHash;
+
     DiskVersion writtenDisk;
     if (DiskVersion::readFromFile(newCanon, writtenDisk)) {
         r->diskVersion = writtenDisk.metadataOnly();
-        r->baseDiskVersion = r->diskVersion;
+        if (writtenDisk.sha256 == committedHash) {
+            r->baseDiskVersion = r->diskVersion;
+            r->hasBaseDiskVersion = true;
+        } else {
+            r->baseDiskVersion = committedBase;
+            r->hasBaseDiskVersion = true;
+            r->externalConflict = true;
+            r->needsBaseVerification = true;
+        }
+    } else {
+        r->baseDiskVersion = committedBase;
+        r->diskVersion = committedBase;
         r->hasBaseDiskVersion = true;
     }
 
@@ -1519,7 +1572,12 @@ DocumentController::SaveResult DocumentController::save(DocumentId id,
     res.finalTargetPath = newCanon;
     res.latestDisk = r->diskVersion;
     emit documentTitleChanged(id);
+    emit documentFormatChanged(id);
+    if (!prevFilePath.isEmpty() && prevFilePath != newCanon)
+        emit documentRenamed(id, prevFilePath, newCanon);
     emit documentSaved(id, newCanon);
+    if (r->externalConflict)
+        emit documentConflict(id, r->diskVersion);
     return res;
 }
 
@@ -1575,6 +1633,7 @@ bool DocumentController::reloadFromDisk(DocumentId id)
         m_suppressEditSignals = prevSup;
     }
     removeDraftSafe(r);
+    emit documentFormatChanged(id);
     emit documentTitleChanged(id);
     return true;
 }
@@ -1623,6 +1682,7 @@ bool DocumentController::reopenWithEncoding(DocumentId id, TextEncoding enc, boo
         m_suppressEditSignals = prevSup;
     }
     removeDraftSafe(r);
+    emit documentFormatChanged(id);
     emit documentTitleChanged(id);
     return !dec.lossy;
 }
@@ -1640,6 +1700,7 @@ bool DocumentController::setBufferEncoding(DocumentId id, TextEncoding enc, bool
         r->editor->setReadOnly(false);
     if (r->editor->isModified() || r->hasRecoveredDraft)
         persistDraftFor(id);
+    emit documentFormatChanged(id);
     emit documentTitleChanged(id);
     return true;
 }
@@ -1693,10 +1754,14 @@ bool DocumentController::onPathRenamed(const QString &oldPath, const QString &ne
             watchFile(updated);
         }
 
-        // #13: aggiorna immediatamente metadati bozza; se saveDraft fallisce, registra mappa fallback + errore/retry!
+        // #13: aggiorna immediatamente metadati bozza; se saveDraft fallisce, registra mappa fallback
+        // legata a (istanza, bozza, generazione) e verificata su disco!
         if (r->editor && (r->editor->isModified() || r->hasRecoveredDraft)) {
-            if (!persistDraftFor(id))
-                SessionManager::recordRenameFallback(prevPath, updated);
+            if (!persistDraftFor(id)) {
+                SessionManager::recordRenameFallback(m_instanceId, r->draftId, r->draftEpoch, prevPath, updated);
+            } else {
+                SessionManager::retireRenameFallback(m_instanceId, r->draftId, r->draftEpoch);
+            }
         }
 
         emit documentTitleChanged(id);
@@ -2057,6 +2122,7 @@ void DocumentController::onDiskFileChanged(const QString &path)
         }
         if (dec.lossy)
             emit documentDecodeIssue(id, tr("«%1» contiene ora byte non UTF-8.").arg(QFileInfo(path).fileName()));
+        emit documentFormatChanged(id);
         emit documentTitleChanged(id);
         return;
     }

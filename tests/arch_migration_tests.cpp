@@ -21,11 +21,14 @@
 #include "TerminalWidget.h"
 
 #include <QApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QProcess>
 #include <QSettings>
@@ -1662,7 +1665,16 @@ private slots:
         ::chmod(instDir.toLocal8Bit().constData(), 0700);
         QVERIFY2(win.activeTab()->draftPersistFailed,
                  "Il fallimento di saveDraft durante rename non è stato registrato su draftPersistFailed!");
-        QCOMPARE(SessionManager::resolveRenameFallback(oldCanon), newCanon);
+        QCOMPARE(SessionManager::resolveRenameFallback(win.instanceId(), win.activeTab()->draftId,
+                                                       win.activeTab()->draftEpoch, oldCanon),
+                 newCanon);
+        // Un altro file/bozza ricreato come `oldCanon` NON deve ereditare il vecchio fallback (#13)!
+        QVERIFY(SessionManager::resolveRenameFallback(win.instanceId(), QStringLiteral("altro-draft-id"), 0, oldCanon)
+                    .isEmpty());
+        SessionManager::retireRenameFallback(win.instanceId(), win.activeTab()->draftId, win.activeTab()->draftEpoch);
+        QVERIFY(SessionManager::resolveRenameFallback(win.instanceId(), win.activeTab()->draftId,
+                                                      win.activeTab()->draftEpoch, oldCanon)
+                    .isEmpty());
         SessionManager::clearAllDrafts();
     }
 
@@ -2126,6 +2138,268 @@ private slots:
         mod = findModuli();
         QVERIFY(mod != nullptr);
         QVERIFY2(!mod->isExpanded(), "FileExplorer ha riaperto la cartella 'moduli' che l'utente aveva richiuso (N14)!");
+    }
+
+    // E4 CRITICO (Mutazione #1): Il recupero NON deve MAI sovrascrivere un buffer già modificato in editor!
+    void e4_recoveryNeverOverwritesModifiedBuffer()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir proj;
+        const QString file = proj.path() + QStringLiteral("/lavoro.py");
+        writeBytes(file, "v0 = 0\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), true);
+        win.openFile(file, true, false);
+        QVERIFY(spinUntil([&] { return win.editor() && win.fileLoaded(); }, 4000));
+
+        // L'utente modifica il buffer (hasRecoveredDraft == false, isModified == true)
+        const QString liveUserEdit = QStringLiteral("v_utente_vivo = 999\n");
+        win.editor()->setText(liveUserEdit);
+        win.editor()->setModified(true);
+        QVERIFY(win.editor()->isModified());
+        QVERIFY(!win.activeTab()->hasRecoveredDraft);
+        const QString originalDraftId = win.activeTab()->draftId;
+
+        // Diventa disponibile una bozza orfana dello stesso percorso (es. altra istanza terminata)
+        RecoveredDraft orphan;
+        orphan.instanceId = QStringLiteral("inst-99999991-dead");
+        orphan.draftId = QStringLiteral("draft-orphan-crit");
+        orphan.projectDir = QFileInfo(proj.path()).canonicalFilePath();
+        orphan.filePath = QFileInfo(file).canonicalFilePath();
+        orphan.languageId = QStringLiteral("python");
+        orphan.content = "v_bozza_orfana = 111\n";
+        QVERIFY(SessionManager::saveDraft(orphan));
+
+        // Attiva il recupero (es. riapertura cartella / recoverDraftsIfAny)
+        win.recoverDraftsIfAny(proj.path());
+        QCoreApplication::processEvents();
+
+        // Entrambi i contenuti DEVONO sopravvivere in schede distinte: il buffer dell'utente NON deve essere sovrascritto!
+        bool foundUserLive = false;
+        bool foundOrphan = false;
+        for (int i = 0; i < win.tabCount(); ++i) {
+            DocumentRecord *r = win.tabAt(i);
+            if (!r || !r->editor)
+                continue;
+            if (r->editor->text() == liveUserEdit && r->draftId == originalDraftId)
+                foundUserLive = true;
+            if (r->editor->text() == QStringLiteral("v_bozza_orfana = 111\n") && r->draftId != originalDraftId)
+                foundOrphan = true;
+        }
+        SessionManager::clearAllDrafts();
+        QVERIFY2(foundUserLive, "CRITICO: il recupero ha sovrascritto il buffer modificato dell'utente!");
+        QVERIFY2(foundOrphan, "La bozza orfana deve essere aperta come copia di recupero separata!");
+    }
+
+    // E4 (#10): Due istanze adottano la stessa bozza orfana e la modificano diversamente:
+    // al recupero successivo la GUI DEVE aprire ENTRAMBE le versioni divergenti (nessuna nascosta)!
+    void e4_doubleAdoptionDivergedEditsOpenBothTabs()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir proj;
+        const QString file = proj.path() + QStringLiteral("/condiviso.py");
+        writeBytes(file, "base = 0\n");
+
+        RecoveredDraft orig;
+        orig.instanceId = QStringLiteral("inst-99999990-orig");
+        orig.draftId = QStringLiteral("draft-root-10");
+        orig.projectDir = QFileInfo(proj.path()).canonicalFilePath();
+        orig.filePath = QFileInfo(file).canonicalFilePath();
+        orig.languageId = QStringLiteral("python");
+        orig.content = "base_bozza\n";
+        QVERIFY(SessionManager::saveDraft(orig));
+
+        // Istanza A adotta e modifica in VERSIONE_A
+        QString localA;
+        QVERIFY(SessionManager::adoptDraft(orig, QStringLiteral("inst-99999992-A"), &localA));
+        RecoveredDraft modA = orig;
+        modA.instanceId = QStringLiteral("inst-99999992-A");
+        modA.draftId = localA;
+        modA.originInstanceId = orig.instanceId;
+        modA.originDraftId = orig.draftId;
+        modA.content = "VERSIONE_DIVERGENTE_A = 1\n";
+        QVERIFY(SessionManager::saveDraft(modA));
+
+        // Istanza B adotta lo stesso antenato e modifica in VERSIONE_B
+        QVERIFY(SessionManager::saveDraft(orig));
+        QString localB;
+        QVERIFY(SessionManager::adoptDraft(orig, QStringLiteral("inst-99999993-B"), &localB));
+        RecoveredDraft modB = orig;
+        modB.instanceId = QStringLiteral("inst-99999993-B");
+        modB.draftId = localB;
+        modB.originInstanceId = orig.instanceId;
+        modB.originDraftId = orig.draftId;
+        modB.content = "VERSIONE_DIVERGENTE_B = 2\n";
+        QVERIFY(SessionManager::saveDraft(modB));
+
+        // Terza finestra recupera il progetto: DEVONO comparire ENTRAMBE le schede!
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), true);
+        QCoreApplication::processEvents();
+
+        bool foundA = false, foundB = false;
+        for (int i = 0; i < win.tabCount(); ++i) {
+            if (DocumentRecord *r = win.tabAt(i); r && r->editor) {
+                if (r->editor->text() == QStringLiteral("VERSIONE_DIVERGENTE_A = 1\n"))
+                    foundA = true;
+                if (r->editor->text() == QStringLiteral("VERSIONE_DIVERGENTE_B = 2\n"))
+                    foundB = true;
+            }
+        }
+        SessionManager::clearAllDrafts();
+        QVERIFY2(foundA && foundB,
+                 qPrintable(QStringLiteral("#10: una versione divergente è stata nascosta! foundA=%1 foundB=%2")
+                                .arg(foundA)
+                                .arg(foundB)));
+    }
+
+    // E4 (#25): Sessione di B con scheda attiva 0 e scheda sporca di A rimasta davanti:
+    // al ripristino di B la scheda attiva deve essere quella di B (non la scheda sporca di A)!
+    void e4_sessionRestoreActiveTabWithRetainedDirtyTab()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir projA, projB;
+        const QString fileA = projA.path() + QStringLiteral("/sporco_a.py");
+        const QString fileB1 = projB.path() + QStringLiteral("/b1.py");
+        const QString fileB2 = projB.path() + QStringLiteral("/b2.py");
+        writeBytes(fileA, "a = 1\n");
+        writeBytes(fileB1, "b1 = 1\n");
+        writeBytes(fileB2, "b2 = 2\n");
+
+        // Prima salva una sessione pulita per B con b1 e b2 (b1 attiva, indice 0 nella sessione di B)
+        {
+            MainWindow wb;
+            wb.resize(1000, 700);
+            wb.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&wb));
+            wb.openFolder(projB.path(), true);
+            wb.openFile(fileB1, true, false);
+            wb.openFile(fileB2, true, false);
+            QVERIFY(spinUntil([&] { return wb.fileLoaded(); }, 3000));
+            // Rende attiva b1 (indice 0 nella sessione di B!)
+            for (int i = 0; i < wb.tabCount(); ++i)
+                if (wb.tabAt(i) && wb.tabAt(i)->filePath.endsWith(QStringLiteral("b1.py")))
+                    wb.openFile(fileB1, true, false);
+            wb.persistSession();
+        }
+
+        // Ora apre A, sporca fileA (resta scheda 0), poi passa a B: la scheda attiva DEVE essere b1.py, NON sporco_a.py!
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(projA.path(), true);
+        win.openFile(fileA, true, false);
+        QVERIFY(spinUntil([&] { return win.editor() && win.fileLoaded(); }, 3000));
+        win.editor()->setText("a = 999 # sporco\n");
+        win.editor()->setModified(true);
+
+        win.openFolder(projB.path(), true);
+        QVERIFY(spinUntil([&] { return win.activeTab() != nullptr; }, 3000));
+        QVERIFY2(win.activeTab()->filePath.endsWith(QStringLiteral("b1.py")),
+                 qPrintable("#25: la sessione di B ha attivato la scheda sbagliata: " + win.activeTab()->filePath));
+    }
+
+    // E4: Base registrata dopo Salva = hash dei byte committati (se un altro autore scrive B prima della rilettura,
+    // Lesto segnala subito conflitto esterno e NON adotta B come propria base pulita!).
+    void e4_saveBaseHashDetectsConcurrentExternalWrite()
+    {
+        QTemporaryDir proj;
+        const QString file = proj.path() + QStringLiteral("/race.txt");
+        writeBytes(file, "v0\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFile(file, true, false);
+        QVERIFY(spinUntil([&] { return win.editor() && win.fileLoaded(); }, 3000));
+
+        win.editor()->setText(QStringLiteral("versione_A_lesto\n"));
+        // Simula una scrittura concorrente di B nell'istante tra QSaveFile::commit() e la rilettura su disco
+        bool hookFired = false;
+        win.documentController()->setAfterSaveCommitHookForTest([&](const QString &savedPath) {
+            if (!hookFired) {
+                hookFired = true;
+                writeBytes(savedPath, "versione_B_altro_autore\n");
+            }
+        });
+        const auto res1 = win.saveTabDirect(win.activeTabIndex());
+        win.documentController()->setAfterSaveCommitHookForTest({});
+        QVERIFY(hookFired);
+        QVERIFY(res1.ok);
+        QVERIFY2(win.activeTab()->externalConflict,
+                 "Una modifica concorrente avvenuta tra commit e rilettura deve segnalare subito conflitto esterno!");
+
+        // Al salvataggio successivo Lesto DEVE chiedere conferma (non accettare B come base già nota!)
+        win.editor()->setText(QStringLiteral("versione_A2_lesto\n"));
+        const auto res2 = win.saveTabDirect(win.activeTabIndex());
+        QVERIFY(!res2.ok);
+        QVERIFY2(res2.needsConflictPrompt,
+                 "La base registrata dopo Salva aveva adottato la versione di un altro autore invece dei byte committati!");
+        QCOMPARE(readBytes(file), QByteArray("versione_B_altro_autore\n"));
+    }
+
+    // E4 (#8): Bozza legacy senza metadati di formato su file disco Windows-1252 (non UTF-8):
+    // deve conservare "codifica sconosciuta" e bloccare il salvataggio in UTF-8 finché l'utente non sceglie la codifica!
+    void e4_legacyDraftNonUtf8DiskRequiresEncodingChoice()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir proj;
+        const QString file = proj.path() + QStringLiteral("/win1252.txt");
+        // Byte Windows-1252 non UTF-8 valido ("perché\r\n" in CP1252: 0xE9)
+        writeBytes(file, QByteArray("perch\xe9\r\n"));
+
+        // Scrive manualmente una bozza legacy SENZA metadati encoding/eol
+        const QString legacyDir = SessionManager::recoveryDir() + QStringLiteral("/inst-99999988-leg");
+        QDir().mkpath(legacyDir);
+        const QString draftId = QStringLiteral("legacy-win1252-8");
+        const QByteArray content = "perch\xc3\xa9 modificato\n";
+        writeBytes(legacyDir + '/' + draftId + QStringLiteral(".content"), content);
+        QJsonObject meta;
+        meta.insert(QStringLiteral("instanceId"), QStringLiteral("inst-99999988-leg"));
+        meta.insert(QStringLiteral("draftId"), draftId);
+        meta.insert(QStringLiteral("projectDir"), QFileInfo(proj.path()).canonicalFilePath());
+        meta.insert(QStringLiteral("filePath"), QFileInfo(file).canonicalFilePath());
+        meta.insert(QStringLiteral("languageId"), QStringLiteral("text"));
+        meta.insert(QStringLiteral("size"), qint64(content.size()));
+        meta.insert(QStringLiteral("sha256"),
+                    QString::fromLatin1(QCryptographicHash::hash(content, QCryptographicHash::Sha256).toHex()));
+        writeBytes(legacyDir + '/' + draftId + QStringLiteral(".meta.json"),
+                   QJsonDocument(meta).toJson(QJsonDocument::Compact));
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), true);
+        QVERIFY(spinUntil([&] {
+            return win.activeTab() && win.activeTab()->hasRecoveredDraft && win.activeTab()->diskVersion.valid();
+        }, 4000));
+
+        QCOMPARE(win.editor()->text(), QString::fromUtf8(content));
+        QVERIFY2(!win.activeTab()->hasFormatMeta,
+                 "#8: una bozza legacy su disco Windows-1252 non deve dichiarare il formato noto come UTF-8!");
+
+        // Tentativo di salvataggio prima della scelta esplicita di codifica -> bloccato con needsEncodingChoice!
+        const auto resBlocked = win.saveTabDirect(win.activeTabIndex(), {}, win.activeTab()->diskVersion);
+        QVERIFY(!resBlocked.ok);
+        QVERIFY2(resBlocked.needsEncodingChoice,
+                 "#8: save() ha rischiato di riscrivere un file Windows-1252 in UTF-8 senza scelta esplicita!");
+
+        // Scelta esplicita Windows-1252 (conservando il testo recuperato!) -> salvataggio riuscito in CP1252!
+        QVERIFY(win.documentController()->setBufferEncoding(win.activeTab()->id, TextEncoding::Windows1252, false));
+        const auto resOk = win.saveTabDirect(win.activeTabIndex(), {}, win.activeTab()->diskVersion);
+        QVERIFY(resOk.ok);
+        QCOMPARE(readBytes(file), QByteArray("perch\xe9 modificato\r\n"));
+        SessionManager::clearAllDrafts();
     }
 };
 

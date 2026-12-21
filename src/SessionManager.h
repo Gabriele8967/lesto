@@ -21,6 +21,8 @@ struct ProjectSessionState {
     QString projectDir;
     QVector<TabSessionState> tabs;
     int activeTabIndex = 0;
+    QString activeTabPath;
+    QString activeTabDraftId;
     QStringList expandedFolders;
     bool sidebarVisible = true;
     int viewMode = 0; // MainWindow::ViewMode
@@ -109,9 +111,17 @@ public:
                            const QString &newInstanceId,
                            QString *newLocalDraftIdOut = nullptr);
 
-    // Mappa di ripiego vecchio -> nuovo percorso se saveDraft fallisce durante una rinomina (#13).
-    static void recordRenameFallback(const QString &oldPath, const QString &newPath);
-    static QString resolveRenameFallback(const QString &path);
+    // Mappa di ripiego legata a (istanza, bozza, generazione) se saveDraft fallisce durante una rinomina (#13).
+    static bool recordRenameFallback(const QString &instanceId,
+                                     const QString &draftId,
+                                     quint64 generation,
+                                     const QString &oldPath,
+                                     const QString &newPath);
+    static QString resolveRenameFallback(const QString &instanceId,
+                                         const QString &draftId,
+                                         quint64 generation,
+                                         const QString &path);
+    static void retireRenameFallback(const QString &instanceId, const QString &draftId, quint64 generation);
 
     // Helper di compatibilità per i test esistenti
     static void removeDraft(const QString &draftId);

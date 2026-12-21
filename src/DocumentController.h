@@ -74,8 +74,10 @@ struct DocumentRecord {
 
     QString filePath;         // percorso canonico assoluto (vuoto se foglio senza nome o copia di recupero)
     QString draftId;          // ID bozza locale nell'istanza corrente
-    QString originInstanceId; // istanza di origine (se bozza adottata, #10)
-    QString originDraftId;    // draftId di origine (se bozza adottata, #10)
+    QString sourceInstanceId; // istanza direttamente letta al recupero (#10: deduplica su coppia diretta!)
+    QString sourceDraftId;    // draftId direttamente letto al recupero (#10)
+    QString originInstanceId; // istanza di origine (provenienza, #10)
+    QString originDraftId;    // draftId di origine (provenienza, #10)
     QString conflictRecoveryTitle; // es. "prova.py (recupero)" se copia distinta (#10)
 
     QString languageId;
@@ -201,6 +203,10 @@ public:
     void promotePreview(DocumentId id);
     void setLanguage(DocumentId id, const QString &langId, bool userChosen = true);
     void setDraftAutosaveIntervalsForTest(int debounceMs, int maxWaitMs, int retryMs);
+    void setAfterSaveCommitHookForTest(std::function<void(const QString &)> hook)
+    {
+        m_afterSaveCommitHookForTest = std::move(hook);
+    }
 
     struct SaveResult {
         bool ok = false;
@@ -259,6 +265,7 @@ signals:
     void documentRenamed(DocumentId id, const QString &oldPath, const QString &newPath);
     void documentEdited(DocumentId id, quint64 rev);
     void documentTitleChanged(DocumentId id);
+    void documentFormatChanged(DocumentId id);
     void draftPersistenceFailed(DocumentId id, const QString &error);
     void draftPersistenceRecovered(DocumentId id);
 
@@ -295,4 +302,5 @@ private:
     QTimer m_draftMaxWaitTimer;
     QTimer m_draftRetryTimer;
     bool m_suppressEditSignals = false;
+    std::function<void(const QString &)> m_afterSaveCommitHookForTest;
 };
