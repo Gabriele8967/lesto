@@ -1811,6 +1811,21 @@ void LatexEditor::replaceByteRange(int start, int length, const QByteArray &utf8
     endUndoAction();
 }
 
+bool LatexEditor::replaceByteSpanAtomic(int startByte, int endByte, const QByteArray &utf8)
+{
+    if (isReadOnly())
+        return false;
+    const int docLen = int(sci(SCI_GETLENGTH));
+    if (startByte < 0 || endByte < startByte || endByte > docLen)
+        return false;
+    beginUndoAction();
+    sci(SCI_SETTARGETSTART, startByte);
+    sci(SCI_SETTARGETEND, endByte);
+    SendScintilla(SCI_REPLACETARGET, static_cast<unsigned long>(utf8.size()), utf8.constData());
+    endUndoAction();
+    return true;
+}
+
 int LatexEditor::replaceAllByteRanges(const QVector<QPair<int, int>> &ranges, const QVector<QByteArray> &replacements)
 {
     if (isReadOnly() || ranges.isEmpty() || ranges.size() != replacements.size())

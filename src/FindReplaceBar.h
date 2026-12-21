@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QDialog>
+#include <QFutureWatcher>
 #include <QPair>
 #include <QPointer>
 #include <QString>
@@ -25,6 +26,12 @@ struct EditorSearchOptions {
     bool caseSensitive = false;
     bool wholeWord = false;
     bool regex = false;
+
+    bool operator==(const EditorSearchOptions &o) const
+    {
+        return caseSensitive == o.caseSensitive && wholeWord == o.wholeWord && regex == o.regex;
+    }
+    bool operator!=(const EditorSearchOptions &o) const { return !(*this == o); }
 };
 
 struct EditorSearchMatch {
@@ -41,14 +48,27 @@ struct EditorSearchResult {
     QString errorMessage;
 };
 
+struct EditorReplaceAllPlan {
+    int replacedCount = 0;
+    int spanStart = 0;
+    int spanEnd = 0;
+    QByteArray spanBytes;
+    bool invalidRegex = false;
+    bool complexityLimitHit = false;
+    bool cancelled = false;
+    QString errorMessage;
+};
+
 // Motore di ricerca puro (thread-safe, opera direttamente su buffer UTF-8):
 // - ricerche letterali veloci (memmem / Boyer-Moore-Horspool ASCII case-insensitive / PCRE2 Unicode);
 // - espressioni regolari con limiti rigorosi anti-backtracking (PCRE2 match_limit/depth_limit + budget tempo);
-// - callback immediata al primo risultato dalla posizione del cursore.
+// - callback immediata al primo risultato dalla posizione del cursore;
+// - buildReplaceAll off-GUI senza limite a 200.000 occorrenze, cancellabile e con avanzamento.
 class EditorSearchEngine {
 public:
     static constexpr int kMaxStoredMatches = 200000;
     static constexpr qint64 kRegexTimeBudgetMs = 200;
+    static constexpr qint64 kReplaceAllRegexTimeBudgetMs = 2000;
 
     static EditorSearchResult search(const QByteArray &textUtf8,
                                      const QByteArray &queryUtf8,
@@ -56,6 +76,13 @@ public:
                                      int cursorBytePos,
                                      const std::shared_ptr<std::atomic<bool>> &cancelFlag,
                                      const std::function<void(EditorSearchMatch)> &onFirstMatch = {});
+
+    static EditorReplaceAllPlan buildReplaceAll(const QByteArray &textUtf8,
+                                                const QByteArray &queryUtf8,
+                                                const EditorSearchOptions &opts,
+                                                const QByteArray &replacementUtf8,
+                                                const std::shared_ptr<std::atomic<bool>> &cancelFlag,
+                                                const std::shared_ptr<std::atomic<int>> &progressCounter = {});
 
     static QByteArray expandReplacement(const QByteArray &textUtf8,
                                         const QByteArray &queryUtf8,
@@ -82,6 +109,7 @@ public:
     void findPrevious();
     bool replaceOne();
     int replaceAll();
+    void cancelReplaceAll();
 
     void applyTheme();
 
@@ -97,16 +125,19 @@ public:
     QToolButton *toggleReplaceButton() const { return m_toggleReplaceBtn; }
     QPushButton *replaceButton() const { return m_replaceBtn; }
     QPushButton *replaceAllButton() const { return m_replaceAllBtn; }
+    QPushButton *cancelReplaceButton() const { return m_cancelReplaceBtn; }
     QLabel *countLabel() const { return m_countLabel; }
     int totalMatchCount() const { return m_totalCount; }
     int currentMatchIndex() const { return m_currentIndex; }
     bool lastHadComplexityLimit() const { return m_complexityLimitHit; }
     bool lastHadInvalidRegex() const { return m_invalidRegex; }
     bool isSearchRunning() const { return m_searchRunning; }
+    bool isReplaceRunning() const { return m_replaceRunning; }
 
 signals:
     void firstMatchLocated(quint64 gen, int startByte, int lengthByte);
     void searchFinished(quint64 gen, int totalMatches, bool errorOrLimit);
+    void replaceAllFinished(quint64 gen, int replacedCount, bool cancelledOrError);
     void closed();
 
 protected:
@@ -115,10 +146,30 @@ protected:
     bool focusNextPrevChild(bool next) override;
 
 private:
+    struct SearchJobOutput {
+        quint64 gen = 0;
+        quint64 docRevision = 0;
+        QString query;
+        EditorSearchOptions opts;
+        int originCursorPos = 0;
+        bool jumpToNearest = false;
+        EditorSearchResult result;
+    };
+    struct ReplaceJobOutput {
+        quint64 gen = 0;
+        quint64 docRevision = 0;
+        QPointer<LatexEditor> targetEditor;
+        EditorReplaceAllPlan plan;
+    };
+
     void startAsyncSearch(bool jumpToNearest);
     void cancelPendingSearch();
+    void cancelPendingReplace();
+    void invalidateMatches();
+    bool matchesAreCurrent() const;
     void onFirstMatchAsync(quint64 gen, EditorSearchMatch match, bool jumpToNearest);
-    void onSearchCompletedAsync(quint64 gen, EditorSearchResult result, bool jumpToNearest, int originCursorPos);
+    void onSearchCompletedAsync(SearchJobOutput out);
+    void onReplaceCompletedAsync(ReplaceJobOutput out);
     void selectMatchAtIndex(int index, bool scroll);
     void updateVisibleHighlights();
     void updateCountLabel();
@@ -128,6 +179,7 @@ private:
     QByteArray editorUtf8Snapshot();
     void clearTextSnapshotCache();
 
+    quint64 m_barId = 0;
     QPointer<LatexEditor> m_editor;
     QWidget *m_replaceRow = nullptr;
     QToolButton *m_toggleReplaceBtn = nullptr;
@@ -143,9 +195,11 @@ private:
     QLineEdit *m_replaceEdit = nullptr;
     QPushButton *m_replaceBtn = nullptr;
     QPushButton *m_replaceAllBtn = nullptr;
+    QPushButton *m_cancelReplaceBtn = nullptr;
 
     bool m_replaceMode = false;
     bool m_searchRunning = false;
+    bool m_replaceRunning = false;
     bool m_capped = false;
     bool m_invalidRegex = false;
     bool m_complexityLimitHit = false;
@@ -153,6 +207,18 @@ private:
 
     quint64 m_searchGen = 0;
     std::shared_ptr<std::atomic<bool>> m_cancelFlag;
+    QFutureWatcher<SearchJobOutput> m_searchWatcher;
+
+    quint64 m_replaceGen = 0;
+    std::shared_ptr<std::atomic<bool>> m_replaceCancelFlag;
+    std::shared_ptr<std::atomic<int>> m_replaceProgress;
+    QFutureWatcher<ReplaceJobOutput> m_replaceWatcher;
+    QTimer m_replaceProgressTimer;
+
+    bool m_matchesValid = false;
+    quint64 m_matchesDocRevision = ~0ULL;
+    QString m_matchesQuery;
+    EditorSearchOptions m_matchesOpts;
     QVector<EditorSearchMatch> m_matches;
     int m_totalCount = 0;
     int m_currentIndex = -1;

@@ -3,6 +3,7 @@
 #include "LanguageProfile.h"
 #include "ThemeManager.h"
 
+#include <QFutureWatcher>
 #include <QHash>
 #include <QPointer>
 #include <QString>
@@ -105,6 +106,13 @@ private:
     bool hasPendingSource() const;
     void onAnchorClicked(const QUrl &url);
 
+    struct RenderJobOutput {
+        quint64 gen = 0;
+        quint64 rev = 0;
+        double startedAtMs = 0.0;
+        MarkdownRenderResult result;
+    };
+
     QWidget *m_header = nullptr;
     QLabel *m_titleLabel = nullptr;
     QLabel *m_statusLabel = nullptr;
@@ -118,6 +126,7 @@ private:
     quint64 m_displayedRev = 0;
     quint64 m_renderGen = 0;
     std::shared_ptr<std::atomic<bool>> m_cancelFlag;
+    QFutureWatcher<RenderJobOutput> m_renderWatcher;
     QTimer m_debounceTimer;
 
     // Stato per costruzione incrementale del QTextDocument su file grandi (> 600 righe)

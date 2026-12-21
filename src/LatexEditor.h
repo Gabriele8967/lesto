@@ -98,6 +98,7 @@ public:
     void selectByteRange(int start, int length);
     QPair<int, int> selectionByteRange() const;
     void replaceByteRange(int start, int length, const QByteArray &utf8);
+    bool replaceByteSpanAtomic(int startByte, int endByte, const QByteArray &utf8);
     int replaceAllByteRanges(const QVector<QPair<int, int>> &ranges, const QVector<QByteArray> &replacements);
 
     // Stato del completamento, per i test.

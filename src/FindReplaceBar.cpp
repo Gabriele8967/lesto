@@ -8,7 +8,9 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -21,6 +23,7 @@
 #include <QThreadPool>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
 #include <array>
@@ -317,7 +320,91 @@ bool isPcre2ComplexityError(int rc)
     return rc == PCRE2_ERROR_MATCHLIMIT || rc == PCRE2_ERROR_DEPTHLIMIT || rc == PCRE2_ERROR_HEAPLIMIT;
 }
 
+#else // !LESTO_HAVE_PCRE2
+
+// Costruisce una mappa UTF-16 -> offset byte UTF-8 per QRegularExpression
+QVector<int> buildUtf16ToByteMap(const QString &textStr, int hayLen)
+{
+    QVector<int> map(textStr.size() + 1);
+    int bOff = 0;
+    for (int i = 0; i < textStr.size(); ++i) {
+        map[i] = bOff;
+        const ushort u = textStr.at(i).unicode();
+        if (u < 0x80)
+            bOff += 1;
+        else if (u < 0x800)
+            bOff += 2;
+        else if (u >= 0xD800 && u <= 0xDBFF && i + 1 < textStr.size()) {
+            map[++i] = bOff;
+            bOff += 4;
+        } else {
+            bOff += 3;
+        }
+    }
+    map[textStr.size()] = hayLen;
+    return map;
+}
+
+// Prepara QRegularExpression con i verbi PCRE2 interni di Qt (*LIMIT_MATCH / *LIMIT_DEPTH)
+// e una sentinella finale (?<__lesto_done__>\z): se la regex raggiunge il limite PCRE2, match()
+// fallisce senza raggiungere la sentinella -> rilevazione deterministica del limite di complessità!
+struct QtSafeRegex {
+    QRegularExpression re;
+    bool hasSentinel = false;
+    bool valid = false;
+    QString errorString;
+};
+
+QtSafeRegex compileQtSafeRegex(const QByteArray &queryUtf8, const EditorSearchOptions &opts, bool literalMode)
+{
+    QtSafeRegex out;
+    QString rawPat = literalMode ? QRegularExpression::escape(QString::fromUtf8(queryUtf8))
+                                 : QString::fromUtf8(queryUtf8);
+    if (opts.wholeWord && !literalMode)
+        rawPat = QStringLiteral("\\b(?:%1)\\b").arg(rawPat);
+
+    QRegularExpression::PatternOptions po =
+        QRegularExpression::MultilineOption | QRegularExpression::UseUnicodePropertiesOption;
+    if (!opts.caseSensitive)
+        po |= QRegularExpression::CaseInsensitiveOption;
+
+    QRegularExpression plainCheck(rawPat, po);
+    if (!plainCheck.isValid()) {
+        out.errorString = plainCheck.errorString();
+        return out;
+    }
+
+    if (!literalMode) {
+        const QString guardedPat = QStringLiteral("(*LIMIT_MATCH=50000)(*LIMIT_DEPTH=1000)(?:(?:%1)|(?<__lesto_done__>\\z))")
+                                       .arg(rawPat);
+        QRegularExpression guarded(guardedPat, po);
+        if (guarded.isValid()) {
+            out.re = std::move(guarded);
+            out.hasSentinel = true;
+            out.valid = true;
+            return out;
+        }
+    }
+    out.re = std::move(plainCheck);
+    out.hasSentinel = false;
+    out.valid = true;
+    return out;
+}
+
 #endif // LESTO_HAVE_PCRE2
+
+// Registro solo sul thread grafico per consegna sicura dei callback intermedi senza QPointer sui worker.
+QHash<quint64, FindReplaceBar *> &liveFindBars()
+{
+    static QHash<quint64, FindReplaceBar *> map;
+    return map;
+}
+
+quint64 nextFindBarId()
+{
+    static quint64 id = 1;
+    return id++;
+}
 
 } // namespace
 
@@ -488,42 +575,27 @@ EditorSearchResult EditorSearchEngine::search(const QByteArray &textUtf8,
             res.matches.push_back(m);
         else
             res.capped = true;
-        pos = (m.length > 0) ? (m.start + m.length) : nextUtf8Pos(hay, hayLen, m.start);
+        if (m.length > 0) {
+            pos = m.start + m.length;
+        } else {
+            if (m.start >= hayLen)
+                break; // match vuoto a fine buffer (\z): emesso una volta, poi termina
+            pos = nextUtf8Pos(hay, hayLen, m.start);
+        }
     }
     return res;
 #else
-    // Fallback portabile con QRegularExpression + budget tempo + cancellazione
-    QString pattern = opts.regex ? QString::fromUtf8(queryUtf8) : QRegularExpression::escape(QString::fromUtf8(queryUtf8));
-    if (opts.wholeWord)
-        pattern = QStringLiteral("\\b(?:%1)\\b").arg(pattern);
-    QRegularExpression::PatternOptions po =
-        QRegularExpression::MultilineOption | QRegularExpression::UseUnicodePropertiesOption;
-    if (!opts.caseSensitive)
-        po |= QRegularExpression::CaseInsensitiveOption;
-    QRegularExpression re(pattern, po);
-    if (!re.isValid()) {
+    // Fallback portabile con QRegularExpression + (*LIMIT_MATCH/*LIMIT_DEPTH) + sentinella + budget tempo
+    const bool literalMode = !opts.regex;
+    const QtSafeRegex qrx = compileQtSafeRegex(queryUtf8, opts, literalMode);
+    if (!qrx.valid) {
         res.invalidRegex = true;
-        res.errorMessage = re.errorString();
+        res.errorMessage = qrx.errorString;
         return res;
     }
 
     const QString textStr = QString::fromUtf8(textUtf8);
-    QVector<int> utf16ToByte(textStr.size() + 1);
-    int bOff = 0;
-    for (int i = 0; i < textStr.size(); ++i) {
-        utf16ToByte[i] = bOff;
-        const ushort u = textStr.at(i).unicode();
-        if (u < 0x80)
-            bOff += 1;
-        else if (u < 0x800)
-            bOff += 2;
-        else if (u >= 0xD800 && u <= 0xDBFF && i + 1 < textStr.size()) {
-            utf16ToByte[++i] = bOff;
-            bOff += 4;
-        } else
-            bOff += 3;
-    }
-    utf16ToByte[textStr.size()] = hayLen;
+    const QVector<int> utf16ToByte = buildUtf16ToByteMap(textStr, hayLen);
 
     QElapsedTimer budget;
     budget.start();
@@ -537,11 +609,25 @@ EditorSearchResult EditorSearchEngine::search(const QByteArray &textUtf8,
             res.errorMessage = QObject::tr("Espressione regolare troppo complessa");
             return res;
         }
-        const QRegularExpressionMatch mm = re.match(textStr, uPos);
-        if (!mm.hasMatch())
+        const QRegularExpressionMatch mm = qrx.re.match(textStr, uPos);
+        if (!mm.hasMatch()) {
+            if (qrx.hasSentinel) {
+                // La sentinella \z è sempre raggiungibile a meno di LIMIT_MATCH/LIMIT_DEPTH!
+                res.complexityLimitHit = true;
+                res.errorMessage = QObject::tr("Espressione regolare troppo complessa");
+            }
+            break;
+        }
+        if (qrx.hasSentinel && mm.capturedStart(QStringLiteral("__lesto_done__")) >= 0)
             break;
         const int bs = utf16ToByte[mm.capturedStart()];
         const int be = utf16ToByte[mm.capturedEnd()];
+        if (literalMode && opts.wholeWord && !checkWholeWordUtf8(hay, hayLen, bs, be - bs)) {
+            if (mm.capturedStart() >= textStr.size())
+                break;
+            uPos = mm.capturedStart() + 1;
+            continue;
+        }
         const EditorSearchMatch m{bs, be - bs};
         if (!notifiedFirst && onFirstMatch) {
             onFirstMatch(m);
@@ -552,9 +638,231 @@ EditorSearchResult EditorSearchEngine::search(const QByteArray &textUtf8,
             res.matches.push_back(m);
         else
             res.capped = true;
-        uPos = (mm.capturedLength() > 0) ? mm.capturedEnd() : (mm.capturedStart() + 1);
+        if (mm.capturedLength() > 0) {
+            uPos = mm.capturedEnd();
+        } else {
+            if (mm.capturedStart() >= textStr.size())
+                break;
+            uPos = mm.capturedStart() + 1;
+        }
     }
     return res;
+#endif
+}
+
+EditorReplaceAllPlan EditorSearchEngine::buildReplaceAll(const QByteArray &textUtf8,
+                                                         const QByteArray &queryUtf8,
+                                                         const EditorSearchOptions &opts,
+                                                         const QByteArray &replacementUtf8,
+                                                         const std::shared_ptr<std::atomic<bool>> &cancelFlag,
+                                                         const std::shared_ptr<std::atomic<int>> &progressCounter)
+{
+    EditorReplaceAllPlan plan;
+    if (queryUtf8.isEmpty() || textUtf8.isEmpty())
+        return plan;
+
+    auto cancelled = [&]() -> bool { return cancelFlag && cancelFlag->load(std::memory_order_relaxed); };
+    const char *hay = textUtf8.constData();
+    const int hayLen = textUtf8.size();
+
+    bool haveSpan = false;
+    int prevEnd = 0;
+    QByteArray outSpan;
+
+    auto emitMatch = [&](int mStart, int mLen, const QByteArray &rep) {
+        if (!haveSpan) {
+            haveSpan = true;
+            plan.spanStart = mStart;
+            outSpan.reserve(hayLen);
+        } else if (mStart > prevEnd) {
+            outSpan.append(hay + prevEnd, mStart - prevEnd);
+        }
+        outSpan.append(rep);
+        prevEnd = mStart + mLen;
+        plan.spanEnd = prevEnd;
+        ++plan.replacedCount;
+        if (progressCounter && (plan.replacedCount & 0xFFF) == 0)
+            progressCounter->store(plan.replacedCount, std::memory_order_relaxed);
+    };
+
+    // 1) Percorso letterale ultra-veloce: nessun limite a 200.000 occorrenze!
+    if (!opts.regex && (opts.caseSensitive || isAsciiOnly(queryUtf8))) {
+        const int qLen = queryUtf8.size();
+        const char *qPtr = queryUtf8.constData();
+        std::unique_ptr<AsciiCaseInsensitiveBoyerMoore> bm;
+        if (!opts.caseSensitive)
+            bm = std::make_unique<AsciiCaseInsensitiveBoyerMoore>(queryUtf8);
+
+        int pos = 0;
+        int iter = 0;
+        while (pos + qLen <= hayLen) {
+            if ((++iter & 0x3FF) == 0 && cancelled()) {
+                plan.cancelled = true;
+                return plan;
+            }
+            const int hit = opts.caseSensitive ? findLiteralCs(hay, hayLen, qPtr, qLen, pos)
+                                               : bm->findIn(hay, hayLen, pos);
+            if (hit < 0)
+                break;
+            if (!opts.wholeWord || checkWholeWordUtf8(hay, hayLen, hit, qLen)) {
+                emitMatch(hit, qLen, replacementUtf8);
+                pos = hit + qLen;
+            } else {
+                pos = hit + 1;
+            }
+        }
+        if (progressCounter)
+            progressCounter->store(plan.replacedCount, std::memory_order_relaxed);
+        plan.spanBytes = std::move(outSpan);
+        return plan;
+    }
+
+#ifdef LESTO_HAVE_PCRE2
+    // 2) Percorso PCRE2: compila UNA volta sola e usa direttamente le catture del match!
+    Pcre2Handle rx;
+    QString err;
+    const bool literalMode = !opts.regex;
+    if (!compilePcre2(queryUtf8, opts, literalMode, rx, err)) {
+        plan.invalidRegex = true;
+        plan.errorMessage = err;
+        return plan;
+    }
+
+    QElapsedTimer budget;
+    budget.start();
+    int pos = 0;
+    int iter = 0;
+    while (pos <= hayLen) {
+        if ((++iter & 0xFF) == 0) {
+            if (cancelled()) {
+                plan.cancelled = true;
+                return plan;
+            }
+            if (budget.elapsed() > kReplaceAllRegexTimeBudgetMs) {
+                plan.complexityLimitHit = true;
+                plan.errorMessage = QObject::tr("Espressione regolare troppo complessa");
+                return plan;
+            }
+        }
+        const int rc = pcre2_match(rx.code, reinterpret_cast<PCRE2_SPTR>(hay), size_t(hayLen), size_t(pos),
+                                   PCRE2_NO_UTF_CHECK, rx.mdata, rx.mctx);
+        if (rc == PCRE2_ERROR_NOMATCH)
+            break;
+        if (isPcre2ComplexityError(rc)) {
+            plan.complexityLimitHit = true;
+            plan.errorMessage = QObject::tr("Espressione regolare troppo complessa");
+            return plan;
+        }
+        if (rc < 0)
+            break;
+        const PCRE2_SIZE *ov = pcre2_get_ovector_pointer(rx.mdata);
+        const int mStart = int(ov[0]);
+        const int mLen = int(ov[1] - ov[0]);
+        if (literalMode && opts.wholeWord && !checkWholeWordUtf8(hay, hayLen, mStart, mLen)) {
+            if (mStart >= hayLen)
+                break;
+            pos = nextUtf8Pos(hay, hayLen, mStart);
+            continue;
+        }
+        QByteArray rep = replacementUtf8;
+        if (opts.regex) {
+            QVector<QPair<int, int>> groups;
+            groups.reserve(rc);
+            for (int i = 0; i < rc; ++i) {
+                if (ov[2 * i] == PCRE2_UNSET || ov[2 * i + 1] == PCRE2_UNSET)
+                    groups.push_back({-1, -1});
+                else
+                    groups.push_back({int(ov[2 * i]), int(ov[2 * i + 1])});
+            }
+            rep = expandCapturedReplacement(replacementUtf8, textUtf8, groups);
+        }
+        emitMatch(mStart, mLen, rep);
+        if (mLen > 0) {
+            pos = mStart + mLen;
+        } else {
+            if (mStart >= hayLen)
+                break;
+            pos = nextUtf8Pos(hay, hayLen, mStart);
+        }
+    }
+    if (progressCounter)
+        progressCounter->store(plan.replacedCount, std::memory_order_relaxed);
+    plan.spanBytes = std::move(outSpan);
+    return plan;
+#else
+    // 3) Fallback Qt QRegularExpression: compila UNA volta sola, usa catture sul testo intero (lookaround OK!)
+    const bool literalMode = !opts.regex;
+    const QtSafeRegex qrx = compileQtSafeRegex(queryUtf8, opts, literalMode);
+    if (!qrx.valid) {
+        plan.invalidRegex = true;
+        plan.errorMessage = qrx.errorString;
+        return plan;
+    }
+
+    const QString textStr = QString::fromUtf8(textUtf8);
+    const QVector<int> utf16ToByte = buildUtf16ToByteMap(textStr, hayLen);
+    const int sentinelIdx = qrx.hasSentinel ? qrx.re.namedCaptureGroups().indexOf(QStringLiteral("__lesto_done__")) : -1;
+
+    QElapsedTimer budget;
+    budget.start();
+    int uPos = 0;
+    int iter = 0;
+    while (uPos <= textStr.size()) {
+        if ((++iter & 0xFF) == 0) {
+            if (cancelled()) {
+                plan.cancelled = true;
+                return plan;
+            }
+            if (budget.elapsed() > kReplaceAllRegexTimeBudgetMs) {
+                plan.complexityLimitHit = true;
+                plan.errorMessage = QObject::tr("Espressione regolare troppo complessa");
+                return plan;
+            }
+        }
+        const QRegularExpressionMatch mm = qrx.re.match(textStr, uPos);
+        if (!mm.hasMatch()) {
+            if (qrx.hasSentinel) {
+                plan.complexityLimitHit = true;
+                plan.errorMessage = QObject::tr("Espressione regolare troppo complessa");
+            }
+            break;
+        }
+        if (qrx.hasSentinel && sentinelIdx >= 0 && mm.capturedStart(sentinelIdx) >= 0)
+            break;
+        const int bs = utf16ToByte[mm.capturedStart()];
+        const int be = utf16ToByte[mm.capturedEnd()];
+        if (literalMode && opts.wholeWord && !checkWholeWordUtf8(hay, hayLen, bs, be - bs)) {
+            if (mm.capturedStart() >= textStr.size())
+                break;
+            uPos = mm.capturedStart() + 1;
+            continue;
+        }
+        QByteArray rep = replacementUtf8;
+        if (opts.regex) {
+            const int maxIdx = (sentinelIdx > 0) ? (sentinelIdx - 1) : mm.lastCapturedIndex();
+            QVector<QPair<int, int>> groups;
+            groups.reserve(maxIdx + 1);
+            for (int i = 0; i <= maxIdx; ++i) {
+                if (mm.capturedStart(i) < 0)
+                    groups.push_back({-1, -1});
+                else
+                    groups.push_back({utf16ToByte[mm.capturedStart(i)], utf16ToByte[mm.capturedEnd(i)]});
+            }
+            rep = expandCapturedReplacement(replacementUtf8, textUtf8, groups);
+        }
+        emitMatch(bs, be - bs, rep);
+        if (mm.capturedLength() > 0) {
+            uPos = mm.capturedEnd();
+        } else {
+            if (mm.capturedStart() >= textStr.size())
+                break;
+            uPos = mm.capturedStart() + 1;
+        }
+    }
+    if (progressCounter)
+        progressCounter->store(plan.replacedCount, std::memory_order_relaxed);
+    plan.spanBytes = std::move(outSpan);
+    return plan;
 #endif
 }
 
@@ -589,6 +897,7 @@ QByteArray EditorSearchEngine::expandReplacement(const QByteArray &textUtf8,
     }
     return expandCapturedReplacement(replacementUtf8, textUtf8, groups);
 #else
+    // Esegue il match ancorato sul testo COMPLETO (non sulla sola fetta!) così lookbehind/lookahead funzionano!
     QString pat = QString::fromUtf8(queryUtf8);
     if (opts.wholeWord)
         pat = QStringLiteral("\\b(?:%1)\\b").arg(pat);
@@ -596,32 +905,36 @@ QByteArray EditorSearchEngine::expandReplacement(const QByteArray &textUtf8,
         QRegularExpression::MultilineOption | QRegularExpression::UseUnicodePropertiesOption;
     if (!opts.caseSensitive)
         po |= QRegularExpression::CaseInsensitiveOption;
-    QRegularExpression re(pat, po);
+    QRegularExpression re(QStringLiteral("(*LIMIT_MATCH=50000)(*LIMIT_DEPTH=1000)") + pat, po);
+    if (!re.isValid())
+        re = QRegularExpression(pat, po);
     if (!re.isValid())
         return replacementUtf8;
-    const QString slice = QString::fromUtf8(textUtf8.constData() + match.start, match.length);
-    const QRegularExpressionMatch mm = re.match(slice);
+    const QString textStr = QString::fromUtf8(textUtf8);
+    const QVector<int> utf16ToByte = buildUtf16ToByteMap(textStr, textUtf8.size());
+    auto it = std::lower_bound(utf16ToByte.begin(), utf16ToByte.end(), match.start);
+    const int uStart = int(it - utf16ToByte.begin());
+    const QRegularExpressionMatch mm =
+        re.match(textStr, uStart, QRegularExpression::NormalMatch, QRegularExpression::AnchorAtOffsetMatchOption);
     if (!mm.hasMatch())
         return replacementUtf8;
     QVector<QPair<int, int>> groups;
-    const QByteArray sliceUtf8 = slice.toUtf8();
+    groups.reserve(mm.lastCapturedIndex() + 1);
     for (int i = 0; i <= mm.lastCapturedIndex(); ++i) {
         if (mm.capturedStart(i) < 0)
             groups.push_back({-1, -1});
-        else {
-            const int s = slice.left(mm.capturedStart(i)).toUtf8().size();
-            const int e = s + mm.captured(i).toUtf8().size();
-            groups.push_back({s, e});
-        }
+        else
+            groups.push_back({utf16ToByte[mm.capturedStart(i)], utf16ToByte[mm.capturedEnd(i)]});
     }
-    return expandCapturedReplacement(replacementUtf8, sliceUtf8, groups);
+    return expandCapturedReplacement(replacementUtf8, textUtf8, groups);
 #endif
 }
 
 // ------------------------------------------------------------------ FindReplaceBar
 
-FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
+FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent), m_barId(nextFindBarId())
 {
+    liveFindBars().insert(m_barId, this);
     setObjectName(QStringLiteral("FindReplaceBar"));
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(8, 5, 8, 5);
@@ -714,6 +1027,12 @@ FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
     connect(m_replaceAllBtn, &QPushButton::clicked, this, &FindReplaceBar::replaceAll);
     repLayout->addWidget(m_replaceAllBtn);
 
+    m_cancelReplaceBtn = new QPushButton(tr("Annulla"));
+    m_cancelReplaceBtn->setToolTip(tr("Interrompi Sostituisci tutto"));
+    m_cancelReplaceBtn->hide();
+    connect(m_cancelReplaceBtn, &QPushButton::clicked, this, &FindReplaceBar::cancelReplaceAll);
+    repLayout->addWidget(m_cancelReplaceBtn);
+
     m_replaceRow->hide();
     root->addWidget(m_replaceRow);
 
@@ -722,7 +1041,7 @@ FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
                        static_cast<QWidget *>(m_wordBtn), static_cast<QWidget *>(m_regexBtn),
                        static_cast<QWidget *>(m_prevBtn), static_cast<QWidget *>(m_nextBtn),
                        static_cast<QWidget *>(m_closeBtn), static_cast<QWidget *>(m_replaceBtn),
-                       static_cast<QWidget *>(m_replaceAllBtn)}) {
+                       static_cast<QWidget *>(m_replaceAllBtn), static_cast<QWidget *>(m_cancelReplaceBtn)}) {
         w->setFocusPolicy(Qt::StrongFocus);
         w->installEventFilter(this);
     }
@@ -730,12 +1049,29 @@ FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
     setTabOrder(m_findEdit, m_replaceEdit);
     setTabOrder(m_replaceEdit, m_replaceBtn);
     setTabOrder(m_replaceBtn, m_replaceAllBtn);
-    setTabOrder(m_replaceAllBtn, m_caseBtn);
+    setTabOrder(m_replaceAllBtn, m_cancelReplaceBtn);
+    setTabOrder(m_cancelReplaceBtn, m_caseBtn);
     setTabOrder(m_caseBtn, m_wordBtn);
     setTabOrder(m_wordBtn, m_regexBtn);
     setTabOrder(m_regexBtn, m_prevBtn);
     setTabOrder(m_prevBtn, m_nextBtn);
     setTabOrder(m_nextBtn, m_closeBtn);
+
+    connect(&m_searchWatcher, &QFutureWatcher<SearchJobOutput>::finished, this, [this] {
+        onSearchCompletedAsync(m_searchWatcher.result());
+    });
+    connect(&m_replaceWatcher, &QFutureWatcher<ReplaceJobOutput>::finished, this, [this] {
+        onReplaceCompletedAsync(m_replaceWatcher.result());
+    });
+    m_replaceProgressTimer.setInterval(50);
+    connect(&m_replaceProgressTimer, &QTimer::timeout, this, [this] {
+        if (!m_replaceRunning) {
+            m_replaceProgressTimer.stop();
+            return;
+        }
+        const int n = m_replaceProgress ? m_replaceProgress->load(std::memory_order_relaxed) : 0;
+        m_countLabel->setText(n > 0 ? tr("Sostituzione… %1").arg(n) : tr("Sostituzione…"));
+    });
 
     // Debounce su modifica editor: evita ricalcoli sincroni mentre l'utente digita (target ≤ 16 ms p95!)
     m_editReSearchTimer.setSingleShot(true);
@@ -752,7 +1088,11 @@ FindReplaceBar::FindReplaceBar(QWidget *parent) : QWidget(parent)
 
 FindReplaceBar::~FindReplaceBar()
 {
+    liveFindBars().remove(m_barId);
+    m_searchWatcher.disconnect(this);
+    m_replaceWatcher.disconnect(this);
     cancelPendingSearch();
+    cancelPendingReplace();
 }
 
 void FindReplaceBar::attachEditor(LatexEditor *editor)
@@ -762,6 +1102,7 @@ void FindReplaceBar::attachEditor(LatexEditor *editor)
         return;
     }
     cancelPendingSearch();
+    cancelPendingReplace();
     m_editReSearchTimer.stop();
     if (m_textConn)
         disconnect(m_textConn);
@@ -774,15 +1115,14 @@ void FindReplaceBar::attachEditor(LatexEditor *editor)
 
     m_editor = editor;
     clearTextSnapshotCache();
-    m_matches.clear();
-    m_totalCount = 0;
-    m_currentIndex = -1;
-    m_provisionalFirst = {-1, 0};
+    invalidateMatches();
 
     if (m_editor) {
         m_editor->installEventFilter(this);
         m_textConn = connect(m_editor, &LatexEditor::revisionChanged, this, [this](quint64) {
             clearTextSnapshotCache();
+            cancelPendingReplace();
+            invalidateMatches();
             if (isVisible() && !m_findEdit->text().isEmpty())
                 m_editReSearchTimer.start();
         });
@@ -835,14 +1175,12 @@ void FindReplaceBar::openForEditor(LatexEditor *editor, bool replaceMode)
 void FindReplaceBar::closeBar()
 {
     cancelPendingSearch();
+    cancelPendingReplace();
     m_editReSearchTimer.stop();
     clearTextSnapshotCache();
     if (m_editor)
         m_editor->clearFindHighlights();
-    m_matches.clear();
-    m_totalCount = 0;
-    m_currentIndex = -1;
-    m_provisionalFirst = {-1, 0};
+    invalidateMatches();
     hide();
     if (m_editor) {
         m_editor->setFocus(Qt::OtherFocusReason);
@@ -876,6 +1214,48 @@ void FindReplaceBar::cancelPendingSearch()
     m_searchRunning = false;
 }
 
+void FindReplaceBar::cancelPendingReplace()
+{
+    ++m_replaceGen;
+    if (m_replaceCancelFlag)
+        m_replaceCancelFlag->store(true, std::memory_order_relaxed);
+    m_replaceRunning = false;
+    m_replaceProgressTimer.stop();
+    if (m_cancelReplaceBtn)
+        m_cancelReplaceBtn->hide();
+    updateReadOnlyState();
+}
+
+void FindReplaceBar::cancelReplaceAll()
+{
+    if (!m_replaceRunning)
+        return;
+    const quint64 gen = m_replaceGen;
+    cancelPendingReplace();
+    m_countLabel->setText(tr("Sostituzione annullata"));
+    emit replaceAllFinished(gen, 0, true);
+}
+
+void FindReplaceBar::invalidateMatches()
+{
+    m_matchesValid = false;
+    m_matchesDocRevision = ~0ULL;
+    m_matchesQuery.clear();
+    m_matches.clear();
+    m_totalCount = 0;
+    m_currentIndex = -1;
+    m_capped = false;
+    m_provisionalFirst = {-1, 0};
+    updateReadOnlyState();
+}
+
+bool FindReplaceBar::matchesAreCurrent() const
+{
+    return m_matchesValid && !m_searchRunning && !m_replaceRunning && m_editor &&
+           m_editor->revision() == m_matchesDocRevision && m_findEdit->text() == m_matchesQuery &&
+           currentOptions() == m_matchesOpts;
+}
+
 QByteArray FindReplaceBar::editorUtf8Snapshot()
 {
     if (!m_editor)
@@ -906,27 +1286,28 @@ void FindReplaceBar::clearTextSnapshotCache()
 void FindReplaceBar::startAsyncSearch(bool jumpToNearest)
 {
     cancelPendingSearch();
+    cancelPendingReplace();
+    invalidateMatches();
     m_invalidRegex = false;
     m_complexityLimitHit = false;
     m_errorMessage.clear();
-    m_capped = false;
-    m_provisionalFirst = {-1, 0};
 
     const QString qStr = m_findEdit->text();
     if (!m_editor || qStr.isEmpty()) {
-        m_matches.clear();
-        m_totalCount = 0;
-        m_currentIndex = -1;
         if (m_editor)
             m_editor->clearFindHighlights();
         updateCountLabel();
+        updateReadOnlyState();
         return;
     }
 
     const quint64 gen = m_searchGen;
+    const quint64 barId = m_barId;
+    const quint64 docRev = m_editor->revision();
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     m_cancelFlag = cancel;
     m_searchRunning = true;
+    updateReadOnlyState();
 
     const QByteArray textUtf8 = editorUtf8Snapshot();
     const QByteArray queryUtf8 = qStr.toUtf8();
@@ -935,29 +1316,33 @@ void FindReplaceBar::startAsyncSearch(bool jumpToNearest)
     // Quando cerchiamo a partire dalla selezione corrente, partiamo dall'inizio selezione per non saltarla
     const int originPos = (selRange.second > selRange.first) ? selRange.first : m_editor->cursorPosition();
 
-    QPointer<FindReplaceBar> guard(this);
-    QThreadPool::globalInstance()->start([guard, gen, cancel, textUtf8, queryUtf8, opts, originPos, jumpToNearest] {
-        auto onFirst = [guard, gen, cancel, jumpToNearest](EditorSearchMatch first) {
-            if (cancel->load(std::memory_order_relaxed) || !guard)
-                return;
-            QMetaObject::invokeMethod(
-                guard, [guard, gen, first, jumpToNearest] {
-                    if (guard)
-                        guard->onFirstMatchAsync(gen, first, jumpToNearest);
-                },
-                Qt::QueuedConnection);
-        };
+    m_searchWatcher.setFuture(QtConcurrent::run(
+        QThreadPool::globalInstance(),
+        [barId, gen, docRev, cancel, textUtf8, qStr, queryUtf8, opts, originPos, jumpToNearest]() -> SearchJobOutput {
+            auto onFirst = [barId, gen, cancel, jumpToNearest](EditorSearchMatch first) {
+                if (cancel->load(std::memory_order_relaxed))
+                    return;
+                if (QCoreApplication *app = QCoreApplication::instance()) {
+                    QMetaObject::invokeMethod(
+                        app,
+                        [barId, gen, first, jumpToNearest] {
+                            if (FindReplaceBar *bar = liveFindBars().value(barId, nullptr))
+                                bar->onFirstMatchAsync(gen, first, jumpToNearest);
+                        },
+                        Qt::QueuedConnection);
+                }
+            };
 
-        EditorSearchResult res = EditorSearchEngine::search(textUtf8, queryUtf8, opts, originPos, cancel, onFirst);
-        if (cancel->load(std::memory_order_relaxed) || !guard)
-            return;
-        QMetaObject::invokeMethod(
-            guard, [guard, gen, res = std::move(res), jumpToNearest, originPos]() mutable {
-                if (guard)
-                    guard->onSearchCompletedAsync(gen, std::move(res), jumpToNearest, originPos);
-            },
-            Qt::QueuedConnection);
-    });
+            SearchJobOutput out;
+            out.gen = gen;
+            out.docRevision = docRev;
+            out.query = qStr;
+            out.opts = opts;
+            out.originCursorPos = originPos;
+            out.jumpToNearest = jumpToNearest;
+            out.result = EditorSearchEngine::search(textUtf8, queryUtf8, opts, originPos, cancel, onFirst);
+            return out;
+        }));
 }
 
 void FindReplaceBar::onFirstMatchAsync(quint64 gen, EditorSearchMatch match, bool jumpToNearest)
@@ -972,24 +1357,30 @@ void FindReplaceBar::onFirstMatchAsync(quint64 gen, EditorSearchMatch match, boo
     emit firstMatchLocated(gen, match.start, match.length);
 }
 
-void FindReplaceBar::onSearchCompletedAsync(quint64 gen,
-                                            EditorSearchResult result,
-                                            bool jumpToNearest,
-                                            int originCursorPos)
+void FindReplaceBar::onSearchCompletedAsync(SearchJobOutput out)
 {
-    if (gen != m_searchGen)
+    if (out.gen != m_searchGen)
         return;
     m_searchRunning = false;
-    m_matches = std::move(result.matches);
-    m_totalCount = result.totalCount;
-    m_capped = result.capped;
-    m_invalidRegex = result.invalidRegex;
-    m_complexityLimitHit = result.complexityLimitHit;
-    m_errorMessage = result.errorMessage;
+    m_matches = std::move(out.result.matches);
+    m_totalCount = out.result.totalCount;
+    m_capped = out.result.capped;
+    m_invalidRegex = out.result.invalidRegex;
+    m_complexityLimitHit = out.result.complexityLimitHit;
+    m_errorMessage = out.result.errorMessage;
     m_provisionalFirst = {-1, 0};
 
-    if (!m_editor || !isVisible()) {
-        emit searchFinished(gen, m_totalCount, m_invalidRegex || m_complexityLimitHit);
+    const bool stillAligned = m_editor && m_editor->revision() == out.docRevision &&
+                              m_findEdit->text() == out.query && currentOptions() == out.opts;
+    m_matchesValid = stillAligned && !m_invalidRegex && !m_complexityLimitHit;
+    m_matchesDocRevision = out.docRevision;
+    m_matchesQuery = out.query;
+    m_matchesOpts = out.opts;
+
+    if (!m_editor || !isVisible() || !stillAligned) {
+        if (!stillAligned)
+            invalidateMatches();
+        emit searchFinished(out.gen, m_totalCount, m_invalidRegex || m_complexityLimitHit);
         return;
     }
 
@@ -997,14 +1388,14 @@ void FindReplaceBar::onSearchCompletedAsync(quint64 gen,
         m_currentIndex = -1;
         m_editor->clearFindHighlights();
     } else {
-        m_currentIndex = findNearestMatchIndex(originCursorPos, true);
-        if (jumpToNearest && m_currentIndex >= 0)
+        m_currentIndex = findNearestMatchIndex(out.originCursorPos, true);
+        if (out.jumpToNearest && m_currentIndex >= 0)
             m_editor->selectByteRange(m_matches[m_currentIndex].start, m_matches[m_currentIndex].length);
         updateVisibleHighlights();
     }
     updateCountLabel();
     updateReadOnlyState();
-    emit searchFinished(gen, m_totalCount, m_invalidRegex || m_complexityLimitHit);
+    emit searchFinished(out.gen, m_totalCount, m_invalidRegex || m_complexityLimitHit);
 }
 
 int FindReplaceBar::findNearestMatchIndex(int bytePos, bool forward) const
@@ -1086,13 +1477,9 @@ bool FindReplaceBar::replaceOne()
         return false;
     if (m_invalidRegex || m_complexityLimitHit)
         return false;
-
-    // Se la ricerca asincrona è ancora in corso o non abbiamo match, sincronizza velocemente se piccolo
-    if (m_matches.isEmpty()) {
-        if (!m_searchRunning)
-            return false;
+    // Non operare MAI su risultati superati (query, opzioni o revisione del buffer cambiati)!
+    if (!matchesAreCurrent() || m_matches.isEmpty())
         return false;
-    }
 
     if (m_currentIndex < 0 || m_currentIndex >= m_matches.size()) {
         selectMatchAtIndex(findNearestMatchIndex(m_editor->cursorPosition(), true), true);
@@ -1106,32 +1493,17 @@ bool FindReplaceBar::replaceOne()
         return false;
     }
 
-    const QByteArray textUtf8 = m_editor->utf8Text();
+    const QByteArray textUtf8 = editorUtf8Snapshot();
     const QByteArray rep = EditorSearchEngine::expandReplacement(
         textUtf8, m_findEdit->text().toUtf8(), currentOptions(), cur, m_replaceEdit->text().toUtf8());
     const int nextCursor = cur.start + rep.size();
 
     m_editReSearchTimer.stop();
     m_editor->replaceByteRange(cur.start, cur.length, rep);
+    m_editor->selectByteRange(nextCursor, 0);
 
-    // Aggiorna la ricerca partendo dal punto subito dopo la sostituzione
-    cancelPendingSearch();
-    const QByteArray updatedUtf8 = m_editor->utf8Text();
-    EditorSearchResult res =
-        EditorSearchEngine::search(updatedUtf8, m_findEdit->text().toUtf8(), currentOptions(), nextCursor, nullptr);
-    m_matches = std::move(res.matches);
-    m_totalCount = res.totalCount;
-    m_capped = res.capped;
-    m_invalidRegex = res.invalidRegex;
-    m_complexityLimitHit = res.complexityLimitHit;
-    m_errorMessage = res.errorMessage;
-    if (!m_matches.isEmpty()) {
-        selectMatchAtIndex(findNearestMatchIndex(nextCursor, true), true);
-    } else {
-        m_currentIndex = -1;
-        m_editor->clearFindHighlights();
-        updateCountLabel();
-    }
+    // Rilancia la ricerca in modo asincrono (mai riscansione completa sincrona sul thread grafico!)
+    startAsyncSearch(true);
     return true;
 }
 
@@ -1139,49 +1511,90 @@ int FindReplaceBar::replaceAll()
 {
     if (!m_editor || m_editor->isReadOnly() || m_findEdit->text().isEmpty())
         return 0;
-    if (m_invalidRegex || m_complexityLimitHit)
+    if (m_invalidRegex || m_complexityLimitHit || m_replaceRunning)
         return 0;
 
     m_editReSearchTimer.stop();
     cancelPendingSearch();
+    cancelPendingReplace();
 
-    const QByteArray textUtf8 = m_editor->utf8Text();
+    const quint64 gen = ++m_replaceGen;
+    const quint64 startRev = m_editor->revision();
+    QPointer<LatexEditor> targetEd(m_editor);
+    const QByteArray textUtf8 = editorUtf8Snapshot();
     const QByteArray queryUtf8 = m_findEdit->text().toUtf8();
     const QByteArray repTplUtf8 = m_replaceEdit->text().toUtf8();
     const EditorSearchOptions opts = currentOptions();
 
-    EditorSearchResult res = EditorSearchEngine::search(textUtf8, queryUtf8, opts, 0, nullptr);
-    if (res.invalidRegex || res.complexityLimitHit) {
-        m_invalidRegex = res.invalidRegex;
-        m_complexityLimitHit = res.complexityLimitHit;
-        m_errorMessage = res.errorMessage;
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    auto progress = std::make_shared<std::atomic<int>>(0);
+    m_replaceCancelFlag = cancel;
+    m_replaceProgress = progress;
+    m_replaceRunning = true;
+    m_cancelReplaceBtn->show();
+    m_countLabel->setText(tr("Sostituzione…"));
+    updateReadOnlyState();
+    m_replaceProgressTimer.start();
+
+    m_replaceWatcher.setFuture(QtConcurrent::run(
+        QThreadPool::globalInstance(),
+        [gen, startRev, targetEd, textUtf8, queryUtf8, opts, repTplUtf8, cancel, progress]() -> ReplaceJobOutput {
+            ReplaceJobOutput out;
+            out.gen = gen;
+            out.docRevision = startRev;
+            out.targetEditor = targetEd;
+            out.plan = EditorSearchEngine::buildReplaceAll(textUtf8, queryUtf8, opts, repTplUtf8, cancel, progress);
+            return out;
+        }));
+    return 1;
+}
+
+void FindReplaceBar::onReplaceCompletedAsync(ReplaceJobOutput out)
+{
+    if (out.gen != m_replaceGen)
+        return;
+    m_replaceRunning = false;
+    m_replaceProgressTimer.stop();
+    m_cancelReplaceBtn->hide();
+
+    if (out.plan.cancelled) {
+        updateReadOnlyState();
+        emit replaceAllFinished(out.gen, 0, true);
+        return;
+    }
+    if (out.plan.invalidRegex || out.plan.complexityLimitHit) {
+        m_invalidRegex = out.plan.invalidRegex;
+        m_complexityLimitHit = out.plan.complexityLimitHit;
+        m_errorMessage = out.plan.errorMessage;
         updateCountLabel();
-        return 0;
-    }
-    if (res.matches.isEmpty())
-        return 0;
-
-    QVector<QPair<int, int>> ranges;
-    QVector<QByteArray> replacements;
-    ranges.reserve(res.matches.size());
-    replacements.reserve(res.matches.size());
-    for (const EditorSearchMatch &m : res.matches) {
-        ranges.push_back({m.start, m.length});
-        replacements.push_back(
-            opts.regex ? EditorSearchEngine::expandReplacement(textUtf8, queryUtf8, opts, m, repTplUtf8) : repTplUtf8);
+        updateReadOnlyState();
+        emit replaceAllFinished(out.gen, 0, true);
+        return;
     }
 
-    const int replaced = m_editor->replaceAllByteRanges(ranges, replacements);
+    // Applica SOLO se l'editor è ancora lo stesso, scrivibile e alla stessa revisione di avvio!
+    if (!m_editor || m_editor != out.targetEditor || m_editor->isReadOnly() ||
+        m_editor->revision() != out.docRevision) {
+        updateReadOnlyState();
+        emit replaceAllFinished(out.gen, 0, true);
+        return;
+    }
 
-    m_matches.clear();
-    m_totalCount = 0;
-    m_currentIndex = -1;
+    int replaced = 0;
+    if (out.plan.replacedCount > 0) {
+        m_editReSearchTimer.stop();
+        if (m_editor->replaceByteSpanAtomic(out.plan.spanStart, out.plan.spanEnd, out.plan.spanBytes))
+            replaced = out.plan.replacedCount;
+    }
+
+    clearTextSnapshotCache();
+    invalidateMatches();
     m_editor->clearFindHighlights();
     updateCountLabel();
-    if (replaced > 0) {
+    if (replaced > 0)
         m_countLabel->setText(replaced == 1 ? tr("1 sostituzione") : tr("%1 sostituzioni").arg(replaced));
-    }
-    return replaced;
+    updateReadOnlyState();
+    emit replaceAllFinished(out.gen, replaced, false);
 }
 
 void FindReplaceBar::updateVisibleHighlights()
@@ -1251,10 +1664,12 @@ void FindReplaceBar::updateCountLabel()
 void FindReplaceBar::updateReadOnlyState()
 {
     const bool readOnly = !m_editor || m_editor->isReadOnly();
-    const bool canReplace = !readOnly && !m_findEdit->text().isEmpty() && !m_invalidRegex && !m_complexityLimitHit;
-    m_replaceEdit->setEnabled(!readOnly);
-    m_replaceBtn->setEnabled(canReplace && !m_matches.isEmpty());
-    m_replaceAllBtn->setEnabled(canReplace && !m_matches.isEmpty());
+    const bool readyMatches = matchesAreCurrent() && !m_matches.isEmpty();
+    const bool canReplace = !readOnly && !m_replaceRunning && !m_findEdit->text().isEmpty() && !m_invalidRegex &&
+                            !m_complexityLimitHit;
+    m_replaceEdit->setEnabled(!readOnly && !m_replaceRunning);
+    m_replaceBtn->setEnabled(canReplace && readyMatches);
+    m_replaceAllBtn->setEnabled(canReplace && readyMatches);
     const QString roTip = readOnly ? tr("File in sola lettura: sostituzione non consentita") : QString();
     m_replaceEdit->setToolTip(roTip);
     m_replaceBtn->setToolTip(readOnly ? roTip : tr("Sostituisci occorrenza corrente (Invio)"));

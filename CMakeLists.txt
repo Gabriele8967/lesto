@@ -10,6 +10,7 @@ endif()
 
 include(GNUInstallDirs)
 option(LESTO_BUILD_TESTS "Compila i test (richiede Qt6 Test)" ON)
+option(LESTO_USE_PCRE2 "Usa libpcre2-8 diretta se presente" ON)
 
 find_package(Qt6 6.4 REQUIRED COMPONENTS Core Gui Widgets Concurrent Pdf Svg)
 if(LESTO_BUILD_TESTS)
@@ -32,8 +33,10 @@ endif()
 
 # PCRE2-8 opzionale (presente con libglib2.0-dev / qt6-base-dev su Ubuntu 24.04):
 # consente ricerca regex UTF-8 JIT con limiti rigorosi su backtracking/profondità.
-find_path(PCRE2_INCLUDE_DIR pcre2.h HINTS /usr/include)
-find_library(PCRE2_LIBRARY NAMES pcre2-8)
+if(LESTO_USE_PCRE2)
+  find_path(PCRE2_INCLUDE_DIR pcre2.h HINTS /usr/include)
+  find_library(PCRE2_LIBRARY NAMES pcre2-8)
+endif()
 
 add_library(lesto_core STATIC
   src/AutoIndent.cpp
@@ -93,7 +96,7 @@ qt_add_resources(lesto_core "lesto_icons" PREFIX "/" BASE resources FILES
 target_include_directories(lesto_core PUBLIC src ${QSCINTILLA_INCLUDE_DIR} ${LIBVTERM_INCLUDE_DIR})
 target_link_libraries(lesto_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Pdf Qt6::Svg ${QSCINTILLA_LIBRARY} ${LIBVTERM_LIBRARY})
-if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
+if(LESTO_USE_PCRE2 AND PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
   target_include_directories(lesto_core PRIVATE ${PCRE2_INCLUDE_DIR})
   target_link_libraries(lesto_core PRIVATE ${PCRE2_LIBRARY})
   target_compile_definitions(lesto_core PRIVATE LESTO_HAVE_PCRE2=1)

@@ -228,7 +228,7 @@ private slots:
         QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 4; }, 3000));
         bar->replaceInput()->setText(QStringLiteral("item_$1"));
         bar->replaceAllButton()->click();
-        QCoreApplication::processEvents();
+        QVERIFY(spinUntil([&] { return !bar->isReplaceRunning() && ed->text().startsWith(QStringLiteral("item_1")); }, 3000));
         QCOMPARE(ed->text(), QStringLiteral("item_1 = 10\nitem_2 = 20\nitem_3 = 30\nitem_4 = 40\n"));
 
         // Un solo passo di annullamento!
@@ -822,6 +822,152 @@ private slots:
         sendAltKey(bar->findInput(), Qt::Key_C, QStringLiteral("c"));
         QVERIFY(!bar->wordButton()->isChecked());
         QVERIFY(!bar->caseButton()->isChecked());
+    }
+
+    // 9. E3 (x1.sh): Sostituisci tutto su 200.001 occorrenze fuori dal thread grafico,
+    //    in un solo passo di annullamento e senza bloccare la GUI!
+    void x1_replaceAll200001AsyncSingleUndoAndResponsive()
+    {
+        MainWindow win;
+        win.resize(1100, 700);
+        showAndActivate(win);
+
+        LatexEditor *ed = win.editor();
+        QVERIFY(ed != nullptr);
+        QByteArray buf;
+        buf.reserve(200001 * 2);
+        for (int i = 0; i < 200001; ++i)
+            buf.append("a\n");
+        ed->setUtf8Text(buf);
+        ed->setCursorPosition(0, 0);
+        ed->setFocus();
+        QCoreApplication::processEvents();
+
+        QTest::keyClick(ed, Qt::Key_H, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        FindReplaceBar *bar = win.findReplaceBar();
+        QVERIFY(bar && bar->isVisible() && bar->isReplaceMode());
+
+        bar->findInput()->setText(QStringLiteral("a"));
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 200001; }, 5000));
+        bar->replaceInput()->setText(QStringLiteral("b"));
+
+        // Watchdog GUI durante Sostituisci tutto (verifica nessun congelamento lungo del thread grafico)
+        QElapsedTimer gapTimer;
+        gapTimer.start();
+        qint64 maxGapMs = 0;
+        QTimer wd;
+        wd.setInterval(10);
+        connect(&wd, &QTimer::timeout, [&] {
+            maxGapMs = qMax(maxGapMs, gapTimer.restart());
+        });
+        wd.start();
+
+        bar->replaceAllButton()->click();
+        QVERIFY(spinUntil([&] { return !bar->isReplaceRunning() && ed->utf8Text().startsWith("b\n"); }, 5000));
+        wd.stop();
+
+        const QByteArray after = ed->utf8Text();
+        QVERIFY2(after.count("a\n") == 0,
+                 qPrintable(QStringLiteral("Rimaste %1 occorrenze 'a' non sostituite!").arg(after.count("a\n"))));
+        QCOMPARE(after.count("b\n"), 200001);
+        QVERIFY2(maxGapMs < 250,
+                 qPrintable(QStringLiteral("La GUI si è bloccata per %1 ms durante Sostituisci tutto!").arg(maxGapMs)));
+
+        // Un solo passo di annullamento ripristina TUTTE le 200.001 occorrenze!
+        ed->setFocus();
+        QTest::keyClick(ed, Qt::Key_Z, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(ed->utf8Text(), buf);
+    }
+
+    // 10. E3: Sostituisci NON deve mai agire su risultati superati (cambio query o modifica buffer)
+    void replaceRefusesStaleQueryOrRevision()
+    {
+        MainWindow win;
+        win.resize(1100, 700);
+        showAndActivate(win);
+
+        LatexEditor *ed = win.editor();
+        QVERIFY(ed != nullptr);
+        // Buffer abbastanza grande da far sì che la ricerca asincrona non termini prima del click immediato
+        QString text = QStringLiteral("rosso blu rosso\n") + QString(150000, QLatin1Char('x')) + QStringLiteral("\n");
+        ed->setText(text);
+        ed->setCursorPosition(0, 0);
+        ed->setFocus();
+        QCoreApplication::processEvents();
+
+        QTest::keyClick(ed, Qt::Key_H, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        FindReplaceBar *bar = win.findReplaceBar();
+        QVERIFY(bar && bar->isVisible());
+
+        bar->findInput()->setText(QStringLiteral("rosso"));
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 2; }, 3000));
+        QCOMPARE(ed->selectedText(), QStringLiteral("rosso"));
+
+        bar->replaceInput()->setText(QStringLiteral("GIALLO"));
+
+        // Cambia la query in "verde" (che NON esiste) e chiama IMMEDIATAMENTE replaceOne()
+        // mentre "rosso" è ancora selezionato nell'editor!
+        bar->findInput()->setText(QStringLiteral("verde"));
+        const bool replacedStale = bar->replaceOne();
+        QVERIFY2(!replacedStale, "replaceOne() ha sostituito un risultato superato dopo cambio query!");
+        QVERIFY2(!ed->text().startsWith(QStringLiteral("GIALLO")),
+                 "Il testo 'rosso' è stato sostituito sotto una ricerca di 'verde'!");
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 0; }, 3000));
+
+        // Ripristina ricerca su "rosso", poi modifica il buffer nella finestra di debounce (80 ms):
+        // replaceOne() deve rifiutare finché la ricerca non si è riallineata alla nuova revisione!
+        bar->findInput()->setText(QStringLiteral("rosso"));
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 2; }, 3000));
+        ed->insertAt(QStringLiteral("Z"), 0, 10);
+        const bool replacedAfterEdit = bar->replaceOne();
+        QVERIFY2(!replacedAfterEdit, "replaceOne() ha operato su offset superati dopo una modifica del buffer!");
+    }
+
+    // 11. E3: Regex a lunghezza zero a fine file (\z) e lookaround con cattura ((?<=a)(b) -> $1!)
+    void regexZeroLengthEofAndLookaroundReplacement()
+    {
+        MainWindow win;
+        win.resize(1100, 700);
+        showAndActivate(win);
+
+        LatexEditor *ed = win.editor();
+        QVERIFY(ed != nullptr);
+        ed->setText(QStringLiteral("ciao"));
+        ed->setCursorPosition(0, 0);
+        ed->setFocus();
+        QCoreApplication::processEvents();
+
+        QTest::keyClick(ed, Qt::Key_H, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        FindReplaceBar *bar = win.findReplaceBar();
+        QVERIFY(bar && bar->isVisible());
+        bar->regexButton()->setChecked(true);
+
+        // \z deve emettere 1 match vuoto a fine file e terminare normalmente (NON "Troppo complessa"!)
+        bar->findInput()->setText(QStringLiteral("\\z"));
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning(); }, 3000));
+        QVERIFY2(!bar->lastHadComplexityLimit(), "Regex \\z a fine file ha erroneamente segnalato limite complessità!");
+        QCOMPARE(bar->totalMatchCount(), 1);
+
+        // Lookaround (?<=a)(b) -> $1! su "ab" deve produrre "ab!" in ENTRAMBI i backend (PCRE2 e Qt)
+        ed->setText(QStringLiteral("ab"));
+        ed->setCursorPosition(0, 0);
+        bar->findInput()->setText(QStringLiteral("(?<=a)(b)"));
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 1; }, 3000));
+        bar->replaceInput()->setText(QStringLiteral("$1!"));
+        QVERIFY(bar->replaceOne());
+        QCOMPARE(ed->text(), QStringLiteral("ab!"));
+
+        // Anche con Sostituisci tutto
+        ed->setText(QStringLiteral("ab xb ab"));
+        bar->findInput()->setText(QStringLiteral("(?<=a)(b)"));
+        QVERIFY(spinUntil([&] { return !bar->isSearchRunning() && bar->totalMatchCount() == 2; }, 3000));
+        bar->replaceAllButton()->click();
+        QVERIFY(spinUntil([&] { return !bar->isReplaceRunning() && ed->text() == QStringLiteral("ab! xb ab!"); }, 3000));
+        QCOMPARE(ed->text(), QStringLiteral("ab! xb ab!"));
     }
 };
 

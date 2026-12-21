@@ -20,6 +20,7 @@
 #include <QTextDocument>
 #include <QThreadPool>
 #include <QVBoxLayout>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
 #include <cmath>
@@ -802,6 +803,10 @@ MarkdownPreviewPane::MarkdownPreviewPane(QWidget *parent) : QWidget(parent)
 
     m_debounceTimer.setSingleShot(true);
     connect(&m_debounceTimer, &QTimer::timeout, this, &MarkdownPreviewPane::launchAsyncRender);
+    connect(&m_renderWatcher, &QFutureWatcher<RenderJobOutput>::finished, this, [this] {
+        RenderJobOutput out = m_renderWatcher.result();
+        onRenderReady(out.gen, out.rev, std::move(out.result), out.startedAtMs);
+    });
 
     m_externalUrlHandler = [](const QUrl &u) { QDesktopServices::openUrl(u); };
 
@@ -811,6 +816,7 @@ MarkdownPreviewPane::MarkdownPreviewPane(QWidget *parent) : QWidget(parent)
 
 MarkdownPreviewPane::~MarkdownPreviewPane()
 {
+    m_renderWatcher.disconnect(this);
     m_debounceTimer.stop();
     cancelStaging();
     if (m_cancelFlag)
@@ -961,21 +967,18 @@ void MarkdownPreviewPane::launchAsyncRender()
     const auto profilesSnap = LanguageRegistry::instance().snapshotProfiles();
     const double startedAt = Clock::nowMs();
 
-    QPointer<MarkdownPreviewPane> guard(this);
-    QThreadPool::globalInstance()->start([guard, gen, rev, cancel, text, base, pal, profilesSnap, startedAt] {
-        static const QVector<LanguageProfile> emptyProfiles;
-        MarkdownRenderResult res =
-            MarkdownRenderer::render(text, base, pal, profilesSnap ? *profilesSnap : emptyProfiles, cancel);
-        if (cancel->load(std::memory_order_relaxed) || !guard)
-            return;
-        QMetaObject::invokeMethod(
-            guard,
-            [guard, gen, rev, res = std::move(res), startedAt]() mutable {
-                if (guard)
-                    guard->onRenderReady(gen, rev, std::move(res), startedAt);
-            },
-            Qt::QueuedConnection);
-    });
+    m_renderWatcher.setFuture(QtConcurrent::run(
+        QThreadPool::globalInstance(),
+        [gen, rev, cancel, text, base, pal, profilesSnap, startedAt]() -> RenderJobOutput {
+            static const QVector<LanguageProfile> emptyProfiles;
+            RenderJobOutput out;
+            out.gen = gen;
+            out.rev = rev;
+            out.startedAtMs = startedAt;
+            out.result =
+                MarkdownRenderer::render(text, base, pal, profilesSnap ? *profilesSnap : emptyProfiles, cancel);
+            return out;
+        }));
 }
 
 void MarkdownPreviewPane::onRenderReady(quint64 gen, quint64 revision, MarkdownRenderResult res, double startedAtMs)
