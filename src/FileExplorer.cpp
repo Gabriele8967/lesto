@@ -440,7 +440,14 @@ void FileExplorer::drainGarbageItems()
     const double t0 = Clock::nowMs();
     int deleted = 0;
     while (!m_garbageItems.isEmpty()) {
-        delete m_garbageItems.takeLast();
+        QTreeWidgetItem *it = m_garbageItems.takeLast();
+        // #24: stacca prima i figli di una cartella espansa grande in coda così la distruzione
+        // rispetta sempre il budget per tick senza eliminare migliaia di discendenti in un solo delete!
+        if (it->childCount() > 0) {
+            const QList<QTreeWidgetItem *> kids = it->takeChildren();
+            m_garbageItems.append(kids);
+        }
+        delete it;
         if ((++deleted & 0x3F) == 0 && (Clock::nowMs() - t0) >= kBudgetMs)
             break;
     }
@@ -617,9 +624,8 @@ void FileExplorer::refresh()
     m_cancelFlag = std::make_shared<std::atomic<bool>>(false);
     m_pendingBatches.clear();
 
-    const QStringList expanded = expandedRelativePaths();
-    for (const QString &e : expanded)
-        m_wantedExpanded.insert(QDir::cleanPath(e));
+    // #24: m_wantedExpanded è già mantenuto incrementalmente da onItemExpanded/onItemCollapsed:
+    // evita di percorrere decine di migliaia di figli sulla GUI ad ogni refresh!
     const QString selected = currentSelectedPath();
 
     const quint64 gen = ++m_treeGen;
@@ -920,12 +926,9 @@ void FileExplorer::collectExpanded(QTreeWidgetItem *item, QStringList &out) cons
 
 QStringList FileExplorer::expandedRelativePaths() const
 {
-    QStringList out;
     if (m_rootPath.isEmpty())
-        return out;
-    for (int i = 0; i < m_tree->topLevelItemCount(); ++i)
-        collectExpanded(m_tree->topLevelItem(i), out);
-    return out;
+        return {};
+    return QStringList(m_wantedExpanded.cbegin(), m_wantedExpanded.cend());
 }
 
 void FileExplorer::applyExpanded(QTreeWidgetItem *item, const QSet<QString> &wanted)

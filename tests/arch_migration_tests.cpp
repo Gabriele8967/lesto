@@ -1152,9 +1152,14 @@ private slots:
     {
         QTemporaryDir dir;
         QDir().mkpath(dir.path() + QStringLiteral("/cartella_espansa"));
-        for (int i = 0; i < 20; ++i)
-            writeBytes(dir.path() + QStringLiteral("/cartella_espansa/sotto_%1.txt").arg(i), "x\n");
+        // #24: una singola cartella espansa con 2.500 figli reali + 500 file in radice
         for (int i = 0; i < 2500; ++i) {
+            const QString p = dir.path() + QStringLiteral("/cartella_espansa/sotto_%1.txt").arg(i, 4, 10, QLatin1Char('0'));
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.close();
+        }
+        for (int i = 0; i < 500; ++i) {
             const QString p = dir.path() + QStringLiteral("/file_%1.txt").arg(i, 4, 10, QLatin1Char('0'));
             QFile f(p);
             QVERIFY(f.open(QIODevice::WriteOnly));
@@ -1193,28 +1198,37 @@ private slots:
                                 .arg(immediateCount)
                                 .arg(syncMs)));
         QVERIFY2(syncMs < 20, qPrintable(QStringLiteral("setRootPath() ha bloccato la GUI per %1 ms!").arg(syncMs)));
-        QVERIFY2(spinUntil([&] { return finished && explorer.tree()->topLevelItemCount() == 2501; }, 8000),
-                 qPrintable(QStringLiteral("Popolamento a lotti incompleto: %1/2501")
+        QVERIFY2(spinUntil([&] { return finished && explorer.tree()->topLevelItemCount() == 501; }, 8000),
+                 qPrintable(QStringLiteral("Popolamento a lotti incompleto: %1/501")
                                 .arg(explorer.tree()->topLevelItemCount())));
+        // Verifica la pausa del PRIMO popolamento PRIMA del secondo refresh!
+        const qint64 firstPopMaxGapMs = maxGapMs;
+        QVERIFY2(firstPopMaxGapMs < 50,
+                 qPrintable(QStringLiteral("Il primo popolamento ha bloccato la GUI per %1 ms!").arg(firstPopMaxGapMs)));
 
-        // Espande la cartella e misura anche il SECONDO refresh su albero pieno ed espanso (#24),
-        // lasciando il watchdog attivo per alcuni tick DOPO refreshFinished (copre distruzione/ripristino)!
+        // Espande la cartella con 2.500 figli e verifica anche la reattività durante il popolamento dei 2.500 figli!
         QTreeWidgetItem *folderItem = explorer.tree()->topLevelItem(0);
         QVERIFY(folderItem && folderItem->text(0) == QLatin1String("cartella_espansa"));
         folderItem->setExpanded(true);
-        QVERIFY(spinUntil([&] { return folderItem->childCount() == 20; }, 3000));
+        QVERIFY2(spinUntil([&] { return folderItem->childCount() == 2500; }, 8000),
+                 qPrintable(QStringLiteral("Espansione 2500 figli incompleta: %1/2500").arg(folderItem->childCount())));
 
+        // Misura il SECONDO refresh con la singola cartella da 2.500 figli già espansa
+        // (copre sia raccolta espansioni sia distruzione differita a lotti dei 2.500 discendenti)!
         finished = false;
         maxGapMs = 0;
         tickCount = 0;
         tickTimer.restart();
         explorer.refresh();
-        QVERIFY(spinUntil([&] { return finished && explorer.tree()->topLevelItemCount() == 2501; }, 8000));
+        QVERIFY(spinUntil([&] {
+            QTreeWidgetItem *f0 = explorer.tree()->topLevelItem(0);
+            return finished && explorer.tree()->topLevelItemCount() == 501 && f0 && f0->childCount() == 2500;
+        }, 10000));
         const int ticksAtFinish = tickCount;
-        QVERIFY(spinUntil([&] { return tickCount >= ticksAtFinish + 4; }, 2000));
+        QVERIFY(spinUntil([&] { return tickCount >= ticksAtFinish + 6; }, 2000));
         watchdog.stop();
         QVERIFY2(maxGapMs < 50,
-                 qPrintable(QStringLiteral("Il secondo refresh su albero pieno ed espanso ha bloccato la GUI per %1 ms (ticks=%2)!")
+                 qPrintable(QStringLiteral("Il secondo refresh su singola cartella espansa da 2500 figli ha bloccato la GUI per %1 ms (ticks=%2)!")
                                 .arg(maxGapMs)
                                 .arg(tickCount)));
 
