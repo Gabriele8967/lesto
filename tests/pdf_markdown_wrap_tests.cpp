@@ -803,6 +803,8 @@ private slots:
 
         const QString extPy = secretDir + QStringLiteral("/esterno.py");
         writeFile(extPy, "x = 42\n");
+        const QString extTex = secretDir + QStringLiteral("/esterno.tex");
+        writeFile(extTex, "\\documentclass{article}\n\\begin{document}\nEsterno\n\\end{document}\n");
 
         const QString mdPath = projDir + QStringLiteral("/readme.md");
         writeFile(mdPath, QStringLiteral("# Sandbox\n\n"
@@ -810,7 +812,8 @@ private slots:
                                          "![rel](../secret/secret.png)\n\n"
                                          "![abs](%1)\n\n"
                                          "![sym](escape.png)\n\n"
-                                         "[apri esterno](../secret/esterno.py)\n")
+                                         "[apri esterno](../secret/esterno.py)\n\n"
+                                         "[apri tex esterno](../secret/esterno.tex)\n")
                               .arg(secretPng)
                               .toUtf8());
 
@@ -832,6 +835,17 @@ private slots:
         QVERIFY2(win.markdownPreview()->lastRemoteImagesBlocked() >= 3,
                  "Il contatore delle immagini esterne bloccate deve riflettere tutti e 3 i blocchi!");
 
+        // Verifica caricamento effettivo della risorsa immagine nel browser (interna OK, esterna assente)
+        const QVariant loadedInside =
+            win.markdownPreview()->browser()->loadResource(QTextDocument::ImageResource, QUrl(QStringLiteral("localimg:0")));
+        QVERIFY2(loadedInside.canConvert<QImage>() && !loadedInside.value<QImage>().isNull(),
+                 "L'immagine locale consentita deve essere realmente caricata come QImage!");
+        QCOMPARE(loadedInside.value<QImage>().pixelColor(0, 0), QColor(Qt::green));
+        const QVariant loadedBlocked =
+            win.markdownPreview()->browser()->loadResource(QTextDocument::ImageResource, QUrl(QStringLiteral("localimg:1")));
+        QVERIFY2(!loadedBlocked.isValid() || loadedBlocked.value<QImage>().isNull(),
+                 "Nessuna immagine bloccata deve essere caricata!");
+
         // Clic sul link locale verso ../secret/esterno.py -> apre in Lesto MA con ownerProjectId == 0 (NON del progetto!)
         const ProjectId projId = win.activeTab()->ownerProjectId;
         QVERIFY(projId != 0);
@@ -843,6 +857,31 @@ private slots:
                  "Il file esterno aperto da link Markdown non deve ricevere l'ID del progetto attivo!");
         QVERIFY2(win.activeTab()->ownerProjectDir != QFileInfo(projDir).canonicalFilePath(),
                  "Il file esterno non deve avere la directory del progetto attivo come proprietario!");
+
+        // G3 (ALTO): torna a readme.md e clicca sul link verso ../secret/esterno.tex (cartella MAI autorizzata!):
+        // NON deve ereditare la fiducia del progetto né avviare compilazione LaTeX nella cartella esterna!
+        win.openFile(mdPath, false, false);
+        QVERIFY(spinUntil([&] {
+            return win.activeTab() && win.activeTab()->filePath.endsWith(QStringLiteral("readme.md")) &&
+                   win.markdownPreview() && win.markdownPreview()->isVisible();
+        }, 4000));
+        const int jobsBefore = win.preview()->startedJobs();
+        int compileResults = 0;
+        QObject::connect(win.preview(), &PreviewController::resultReady, &win, [&](const CompileResult &) {
+            ++compileResults;
+        });
+        emit win.markdownPreview()->browser()->anchorClicked(QUrl(QStringLiteral("../secret/esterno.tex")));
+        QVERIFY(spinUntil([&] {
+            return win.activeTab() && win.activeTab()->filePath.endsWith(QStringLiteral("esterno.tex")) && win.fileLoaded();
+        }, 4000));
+        QTest::qWait(400);
+        QVERIFY2(win.activeTab()->ownerProjectId == 0, "Il .tex esterno deve avere ownerProjectId == 0!");
+        QVERIFY2(!win.activeTab()->explicitFileTrusted,
+                 "ALTO: il .tex esterno aperto da link Markdown ha ereditato explicitFileTrusted dal progetto!");
+        QVERIFY2(!win.preview()->isEnabled(),
+                 "ALTO: l'anteprima/compilazione LaTeX è stata abilitata per un .tex in cartella mai autorizzata!");
+        QVERIFY2(win.preview()->startedJobs() == jobsBefore && compileResults == 0,
+                 "ALTO: una compilazione LaTeX è partita su un .tex esterno non autorizzato!");
     }
 };
 

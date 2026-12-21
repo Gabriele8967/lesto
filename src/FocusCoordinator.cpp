@@ -142,7 +142,7 @@ void FocusCoordinator::openQuickOpen()
         m_quickOpen = new QuickOpenDialog(m_host);
         connect(m_quickOpen, &QuickOpenDialog::fileChosen, this, [this](const QString &p) {
             if (m_cb.openFile)
-                m_cb.openFile(p, m_cb.isProjectTrusted && m_cb.isProjectTrusted(), false);
+                m_cb.openFile(p, false, false);
         });
         connect(m_quickOpen, &QDialog::finished, this, [this](int) { restoreEditorFocus(); });
     }

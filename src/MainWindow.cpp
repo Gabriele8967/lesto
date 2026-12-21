@@ -297,7 +297,7 @@ void MainWindow::wireCoordinators()
     });
     connect(m_latex, &LatexCoordinator::openLocationRequested, this,
             [this](const QString &absPath, int line1Based, int col0Based) {
-                openFile(absPath, isProjectTrusted(), false, line1Based, col0Based);
+                openFile(absPath, false, false, line1Based, col0Based);
             });
 
     // WorkspaceRunCoordinator
@@ -319,11 +319,11 @@ void MainWindow::wireCoordinators()
             [this] { setBottomPanelVisible(true); });
     connect(m_runCoord, &WorkspaceRunCoordinator::openLocationRequested, this,
             [this](const QString &absPath, int line1Based, int col0Based) {
-                openFile(absPath, isProjectTrusted(), false, line1Based, col0Based);
+                openFile(absPath, false, false, line1Based, col0Based);
             });
 
     connect(m_markdown, &MarkdownCoordinator::openLocalFileRequested, this,
-            [this](const QString &absPath) { openFile(absPath, isProjectTrusted(), false); });
+            [this](const QString &absPath) { openFile(absPath, false, false); });
     connect(m_markdown, &MarkdownCoordinator::blockedLinkClicked, this, [this](const QString &u) {
         statusBar()->showMessage(tr("Collegamento bloccato per sicurezza: %1").arg(u), 4000);
     });
@@ -433,11 +433,11 @@ void MainWindow::buildUi()
     connect(m_sidebar->gitPanel(), &GitPanel::openClonedFolderRequested, this,
             [this](const QString &dir) { openFolder(dir, false); });
     connect(m_sidebar->explorer(), &FileExplorer::fileSingleClicked, this,
-            [this](const QString &p) { openFile(p, isProjectTrusted(), true); });
+            [this](const QString &p) { openFile(p, false, true); });
     connect(m_sidebar->explorer(), &FileExplorer::fileDoubleClicked, this,
-            [this](const QString &p) { openFile(p, isProjectTrusted(), false); });
+            [this](const QString &p) { openFile(p, false, false); });
     connect(m_sidebar->explorer(), &FileExplorer::fileCreated, this,
-            [this](const QString &p) { openFile(p, isProjectTrusted(), false); });
+            [this](const QString &p) { openFile(p, false, false); });
     connect(m_sidebar->explorer(), &FileExplorer::pathRenamed, this, [this](const QString &oldP, const QString &newP) {
         if (m_docs->onPathRenamed(oldP, newP))
             persistSession();
@@ -448,7 +448,7 @@ void MainWindow::buildUi()
         m_bottomPanel->openTerminalInDir(dirPath);
     });
     connect(m_sidebar->searchPanel(), &SearchPanel::matchActivated, this,
-            [this](const QString &p, int line, int col) { openFile(p, isProjectTrusted(), false, line, col); });
+            [this](const QString &p, int line, int col) { openFile(p, false, false, line, col); });
     m_outerSplit->addWidget(m_sidebar);
 
     m_workSplit = new QSplitter(Qt::Horizontal);
@@ -492,7 +492,7 @@ void MainWindow::buildUi()
     connect(m_bottomPanel, &BottomPanel::stopRunRequested, this, &MainWindow::stopExecution);
     connect(m_bottomPanel, &BottomPanel::closeRequested, this, [this] { setBottomPanelVisible(false); });
     connect(m_bottomPanel, &BottomPanel::errorLocationClicked, this,
-            [this](const QString &file, int line, int col) { openFile(file, isProjectTrusted(), false, line, col); });
+            [this](const QString &file, int line, int col) { openFile(file, false, false, line, col); });
     m_verticalSplit->addWidget(m_bottomPanel);
     m_verticalSplit->setStretchFactor(0, 1);
     m_verticalSplit->setStretchFactor(1, 0);
@@ -568,7 +568,7 @@ void MainWindow::buildMenus()
                                      : QDir::currentPath());
         const QString p = QFileDialog::getOpenFileName(this, tr("Apri file"), start);
         if (!p.isEmpty())
-            openFile(p, isProjectTrusted(), false);
+            openFile(p, false, false);
     })->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_O));
     file->addAction(tr("Apri cartella…"), this, [this] {
         const QString d = QFileDialog::getExistingDirectory(this, tr("Apri cartella"),
@@ -783,7 +783,7 @@ void MainWindow::openFolder(const QString &dirPath, bool trusted)
     QVector<QPair<TabSessionState, DocumentId>> reopenedTabs;
     for (const TabSessionState &ts : prev.tabs) {
         if (!ts.filePath.isEmpty() && QFileInfo::exists(ts.filePath)) {
-            openFile(ts.filePath, m_project->isTrusted(), ts.isPreview, ts.cursorLine + 1, ts.cursorCol);
+            openFile(ts.filePath, false, ts.isPreview, ts.cursorLine + 1, ts.cursorCol);
             const DocumentId openedId = m_tabs->activeDocId();
             m_pdf->restorePdfTabInitialView(activePdfTab(), ts.pdfPage, ts.pdfZoom, ts.pdfFitWidth);
             reopenedTabs.push_back({ts, openedId});
