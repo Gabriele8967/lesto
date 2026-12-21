@@ -21,6 +21,7 @@ class ProjectMirror;
 struct CompileResult {
     enum Kind { Draft, Full };
     Kind kind = Draft;
+    quint64 requestId = 0; // N5: distingue F5 da Esporta PDF sullo stesso target
     quint64 targetGen = 0;
     QString projectDir;
     QString mainRelPath;
@@ -78,8 +79,8 @@ public:
     // Da chiamare a ogni modifica del testo con la nuova revisione.
     void notifyEdit(quint64 rev);
     void notifySaved();
-    // F5: compilazione completa con latexmk, con priorità sulle bozze.
-    void requestFull();
+    // F5 / Esporta PDF: compilazione completa con latexmk, con priorità sulle bozze.
+    void requestFull(quint64 requestId = 0);
     // Compilazione immediata della bozza (senza pausa).
     void requestDraftNow();
 
@@ -126,6 +127,7 @@ signals:
 private:
     struct Job {
         CompileResult::Kind kind = CompileResult::Draft;
+        quint64 requestId = 0;
         quint64 targetGen = 0;
         QString projectDir;
         QString mainRelPath;

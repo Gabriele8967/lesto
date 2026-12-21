@@ -70,6 +70,7 @@ struct DocumentRecord {
     QString ownerProjectDir;  // radice canonica del progetto proprietario (vuota se scratch/esterno)
     DocumentKind kind = DocumentKind::Text;
     bool isBuiltinSample = false;
+    bool explicitFileTrusted = false;
     bool forceReadOnly = false; // true per file binari aperti esplicitamente in sola lettura
 
     QString filePath;         // percorso canonico assoluto (vuoto se foglio senza nome o copia di recupero)

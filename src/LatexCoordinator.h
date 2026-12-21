@@ -46,6 +46,7 @@ public:
     void setExportPathForTest(const QString &path) { m_exportPathOverride = path; }
 
     void configureProjectForDoc(DocumentRecord *doc, bool interactiveAmbiguity = true);
+    bool isDocTrustedForCompile(const DocumentRecord *doc) const;
     void chooseMainDocumentInteractive(DocumentRecord *doc);
     void notifyActiveSourceEdited(DocumentRecord *doc);
     void setRememberedMain(const QString &chapterRelPath, const QString &mainRelPath);

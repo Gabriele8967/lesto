@@ -66,9 +66,13 @@ void MarkdownCoordinator::syncForDoc(const DocumentRecord *doc, bool immediate)
     MarkdownPreviewPane *p = ensurePane();
     const QString fallbackDir = m_fallbackBaseDir ? m_fallbackBaseDir() : QString();
     const QString baseDir = !doc->filePath.isEmpty() ? QFileInfo(doc->filePath).absolutePath() : fallbackDir;
+    // Confine sandbox immagini locali: radice del progetto proprietario (se nel progetto),
+    // altrimenti la sola cartella del file (o vuoto per fogli senza nome).
+    const QString allowedRoot =
+        !doc->ownerProjectDir.isEmpty() ? doc->ownerProjectDir : (!doc->filePath.isEmpty() ? baseDir : QString());
     QPointer<LatexEditor> ed = doc->editor;
     p->setDeferredSource([ed]() -> QString { return ed ? ed->text() : QString(); },
-                         ed->lines(), baseDir, ed->revision(), immediate);
+                         ed->lines(), baseDir, ed->revision(), immediate, allowedRoot);
 }
 
 void MarkdownCoordinator::attachEditorScroll(LatexEditor *ed)

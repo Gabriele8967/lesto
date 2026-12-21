@@ -36,7 +36,8 @@ public:
     void notifyLspDidChange(DocumentRecord *doc);
     void notifyLspDidSave(DocumentRecord *doc);
     void notifyLspDidClose(const QString &filePath, const QString &langId, const QString &ownerProjectDir);
-    void scheduleLspDidChange();
+    void scheduleLspDidChange(DocumentId id, quint64 rev);
+    void cancelPendingLspChange(DocumentId id);
     void shutdownAllLsp();
 
     void refreshCMakeTargetsAsync();
@@ -76,6 +77,7 @@ private:
     RunController *m_runner = nullptr;
     LspManager *m_lsp = nullptr;
     QTimer m_lspChangeTimer;
+    QHash<DocumentId, quint64> m_pendingLspChanges;
     QStringList m_cachedCmakeTargets;
     bool m_autoSaveBeforeRun = false;
 };

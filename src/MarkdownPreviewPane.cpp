@@ -90,6 +90,7 @@ bool hasExplicitScheme(const QString &u)
 // link, autolink, grassetto, corsivo, barrato — tutto escapato contro HTML/script.
 QString renderInline(const QString &raw,
                      const QString &baseDir,
+                     const QString &allowedRootCanon,
                      const ThemePalette &pal,
                      MarkdownRenderResult &res)
 {
@@ -153,7 +154,18 @@ QString renderInline(const QString &raw,
                                 ? QFileInfo(target).canonicalFilePath()
                                 : (!baseDir.isEmpty() ? QFileInfo(QDir(baseDir).filePath(target)).canonicalFilePath()
                                                       : QString());
-                        if (!abs.isEmpty() && QFileInfo(abs).isFile()) {
+                        const bool insideSandbox =
+                            !allowedRootCanon.isEmpty() && !abs.isEmpty() &&
+                            (abs == allowedRootCanon || abs.startsWith(allowedRootCanon + QLatin1Char('/')));
+                        if (!abs.isEmpty() && !insideSandbox) {
+                            ++res.remoteImagesBlocked;
+                            out += QStringLiteral(
+                                       "<span style=\"display:inline-block;padding:2px 6px;border:1px solid %1;"
+                                       "background:%2;color:%3;border-radius:3px;font-size:12px;\">[Immagine esterna "
+                                       "non caricata: %4]</span>")
+                                       .arg(pal.border.name(), pal.surfaceBg.name(), pal.fgMuted.name(),
+                                            htmlEscape(alt.isEmpty() ? target : alt));
+                        } else if (!abs.isEmpty() && QFileInfo(abs).isFile()) {
                             const QString key = QStringLiteral("localimg:%1").arg(res.localImages.size());
                             res.localImages.insert(key, abs);
                             out += QStringLiteral("<img src=\"%1\" alt=\"%2\" />")
@@ -185,7 +197,7 @@ QString renderInline(const QString &raw,
                     if (href.startsWith('<') && href.endsWith('>'))
                         href = href.mid(1, href.size() - 2);
                     out += QStringLiteral("<a href=\"%1\">%2</a>")
-                               .arg(htmlEscape(href), renderInline(label, baseDir, pal, res));
+                               .arg(htmlEscape(href), renderInline(label, baseDir, allowedRootCanon, pal, res));
                     i = closePar + 1;
                     continue;
                 }
@@ -213,7 +225,7 @@ QString renderInline(const QString &raw,
             const int end = raw.indexOf(mark, i + 2);
             if (end > i + 2) {
                 out += QStringLiteral("<strong>%1</strong>")
-                           .arg(renderInline(raw.mid(i + 2, end - (i + 2)), baseDir, pal, res));
+                           .arg(renderInline(raw.mid(i + 2, end - (i + 2)), baseDir, allowedRootCanon, pal, res));
                 i = end + 2;
                 continue;
             }
@@ -224,7 +236,7 @@ QString renderInline(const QString &raw,
             const int end = raw.indexOf(QLatin1String("~~"), i + 2);
             if (end > i + 2) {
                 out += QStringLiteral("<s>%1</s>")
-                           .arg(renderInline(raw.mid(i + 2, end - (i + 2)), baseDir, pal, res));
+                           .arg(renderInline(raw.mid(i + 2, end - (i + 2)), baseDir, allowedRootCanon, pal, res));
                 i = end + 2;
                 continue;
             }
@@ -235,7 +247,7 @@ QString renderInline(const QString &raw,
             const int end = raw.indexOf(ch, i + 1);
             if (end > i + 1 && (ch == '*' || end + 1 >= n || !raw.at(end + 1).isLetterOrNumber())) {
                 out += QStringLiteral("<em>%1</em>")
-                           .arg(renderInline(raw.mid(i + 1, end - (i + 1)), baseDir, pal, res));
+                           .arg(renderInline(raw.mid(i + 1, end - (i + 1)), baseDir, allowedRootCanon, pal, res));
                 i = end + 1;
                 continue;
             }
@@ -399,10 +411,14 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
                                               const QString &baseDir,
                                               const ThemePalette &p,
                                               const QVector<LanguageProfile> &profiles,
-                                              const std::shared_ptr<std::atomic<bool>> &cancelFlag)
+                                              const std::shared_ptr<std::atomic<bool>> &cancelFlag,
+                                              const QString &allowedRootDir)
 {
     MarkdownRenderResult res;
     auto cancelled = [&]() -> bool { return cancelFlag && cancelFlag->load(std::memory_order_relaxed); };
+    const QString effectiveRoot = allowedRootDir.isEmpty() ? baseDir : allowedRootDir;
+    const QString allowedRootCanon =
+        effectiveRoot.isEmpty() ? QString() : QDir::cleanPath(QFileInfo(effectiveRoot).canonicalFilePath());
 
     const QStringList lines = markdown.split('\n');
     const int n = lines.size();
@@ -493,7 +509,7 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
                 const QString slug = slugifyHeading(headingText);
                 target += QStringLiteral("<h%1><a name=\"%2\"></a>%3</h%1>\n")
                               .arg(level)
-                              .arg(htmlEscape(slug), renderInline(headingText, baseDir, p, res));
+                              .arg(htmlEscape(slug), renderInline(headingText, baseDir, allowedRootCanon, p, res));
                 ++i;
                 continue;
             }
@@ -525,12 +541,14 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
                 ++i;
             }
             // Renderizza il contenuto della citazione (supporta anche citazioni annidate)
-            const MarkdownRenderResult sub = render(qLines.join('\n'), baseDir, p, profiles, cancelFlag);
+            const MarkdownRenderResult sub =
+                render(qLines.join('\n'), baseDir, p, profiles, cancelFlag, allowedRootDir);
             // Estrae solo il contenuto interno di <body>...</body>
             const int bs = sub.html.indexOf(QLatin1String("<body>"));
             const int be = sub.html.lastIndexOf(QLatin1String("</body>"));
             const QString innerHtml =
-                (bs >= 0 && be > bs) ? sub.html.mid(bs + 6, be - (bs + 6)) : renderInline(qLines.join(' '), baseDir, p, res);
+                (bs >= 0 && be > bs) ? sub.html.mid(bs + 6, be - (bs + 6))
+                                     : renderInline(qLines.join(' '), baseDir, allowedRootCanon, p, res);
             for (auto it = sub.localImages.constBegin(); it != sub.localImages.constEnd(); ++it)
                 res.localImages.insert(it.key(), it.value());
             res.remoteImagesBlocked += sub.remoteImagesBlocked;
@@ -547,7 +565,7 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
             for (int c = 0; c < headers.size(); ++c) {
                 const QString al = (c < colAligns.size()) ? colAligns[c] : QStringLiteral("left");
                 target += QStringLiteral("<th align=\"%1\">%2</th>")
-                              .arg(al, renderInline(headers[c], baseDir, p, res));
+                              .arg(al, renderInline(headers[c], baseDir, allowedRootCanon, p, res));
             }
             target += QStringLiteral("</tr></thead><tbody>\n");
             i += 2;
@@ -564,7 +582,7 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
                     const QString al = (c < colAligns.size()) ? colAligns[c] : QStringLiteral("left");
                     const QString txt = (c < cells.size()) ? cells[c] : QString();
                     target += QStringLiteral("<td align=\"%1\">%2</td>")
-                                  .arg(al, renderInline(txt, baseDir, p, res));
+                                  .arg(al, renderInline(txt, baseDir, allowedRootCanon, p, res));
                 }
                 target += QStringLiteral("</tr>\n");
                 ++i;
@@ -630,7 +648,8 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
                         itemBody = itemBody.mid(4);
                     }
                 }
-                target += QStringLiteral("<li>%1%2</li>\n").arg(prefix, renderInline(itemBody, baseDir, p, res));
+                target += QStringLiteral("<li>%1%2</li>\n")
+                              .arg(prefix, renderInline(itemBody, baseDir, allowedRootCanon, p, res));
                 ++i;
             }
             while (!stack.isEmpty())
@@ -670,7 +689,7 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
                 const bool hardBreak = para[k - 1].endsWith(QLatin1String("  "));
                 joined += hardBreak ? QStringLiteral("<br />\n") : QStringLiteral(" ");
             }
-            joined += renderInline(para[k].trimmed(), baseDir, p, res);
+            joined += renderInline(para[k].trimmed(), baseDir, allowedRootCanon, p, res);
         }
         target += QStringLiteral("<p>%1</p>\n").arg(joined);
     }
@@ -831,12 +850,14 @@ bool MarkdownPreviewPane::hasPendingSource() const
 void MarkdownPreviewPane::setSource(const QString &markdown,
                                     const QString &baseDir,
                                     quint64 revision,
-                                    bool immediate)
+                                    bool immediate,
+                                    const QString &allowedRootDir)
 {
     m_sourceProvider = {};
     m_pendingMarkdown = markdown;
     m_approxLines = markdown.count('\n') + 1;
     m_baseDir = baseDir;
+    m_allowedRootDir = allowedRootDir;
     m_pendingRev = revision;
     if (isHidden()) {
         // Non sprecare CPU né bloccare la UI su un pannello nascosto: renderizza appena torna visibile.
@@ -852,12 +873,14 @@ void MarkdownPreviewPane::setDeferredSource(std::function<QString()> sourceProvi
                                             int approxLineCount,
                                             const QString &baseDir,
                                             quint64 revision,
-                                            bool immediate)
+                                            bool immediate,
+                                            const QString &allowedRootDir)
 {
     m_pendingMarkdown.clear();
     m_sourceProvider = std::move(sourceProvider);
     m_approxLines = qMax(1, approxLineCount);
     m_baseDir = baseDir;
+    m_allowedRootDir = allowedRootDir;
     m_pendingRev = revision;
     if (isHidden()) {
         cancelPending();
@@ -962,6 +985,7 @@ void MarkdownPreviewPane::launchAsyncRender()
 
     const QString text = m_sourceProvider ? m_sourceProvider() : m_pendingMarkdown;
     const QString base = m_baseDir;
+    const QString allowedRoot = m_allowedRootDir;
     const quint64 rev = m_pendingRev;
     const ThemePalette pal = ThemeManager::instance().palette();
     const auto profilesSnap = LanguageRegistry::instance().snapshotProfiles();
@@ -969,14 +993,14 @@ void MarkdownPreviewPane::launchAsyncRender()
 
     m_renderWatcher.setFuture(QtConcurrent::run(
         QThreadPool::globalInstance(),
-        [gen, rev, cancel, text, base, pal, profilesSnap, startedAt]() -> RenderJobOutput {
+        [gen, rev, cancel, text, base, allowedRoot, pal, profilesSnap, startedAt]() -> RenderJobOutput {
             static const QVector<LanguageProfile> emptyProfiles;
             RenderJobOutput out;
             out.gen = gen;
             out.rev = rev;
             out.startedAtMs = startedAt;
-            out.result =
-                MarkdownRenderer::render(text, base, pal, profilesSnap ? *profilesSnap : emptyProfiles, cancel);
+            out.result = MarkdownRenderer::render(text, base, pal, profilesSnap ? *profilesSnap : emptyProfiles,
+                                                  cancel, allowedRoot);
             return out;
         }));
 }

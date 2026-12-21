@@ -177,6 +177,33 @@ void LatexCoordinator::notifyActiveSourceEdited(DocumentRecord *doc)
     m_preview->notifyEdit(m_targetSourceRev);
 }
 
+bool LatexCoordinator::isDocTrustedForCompile(const DocumentRecord *doc) const
+{
+    if (!doc || !doc->editor || !doc->editor->isLatex())
+        return false;
+    // N8: solo il foglio senza percorso (scratch puro nel target privato) e l'esempio integrato (#5)
+    // godono dell'eccezione automatica. Un file con nome NON eredita mai l'eccezione scratch!
+    if (doc->filePath.isEmpty() || doc->isBuiltinSample)
+        return true;
+
+    // N3: una scheda LaTeX appartenente a un altro progetto (es. trattenuta da A non attendibile
+    // dopo il passaggio a B attendibile) NON eredita MAI la fiducia di B!
+    if (doc->ownerProjectId != 0) {
+        if (m_project && !m_project->isScratch() && doc->ownerProjectId == m_project->id() &&
+            doc->ownerProjectDir == m_project->canonicalRoot()) {
+            return m_project->isTrusted();
+        }
+        return !doc->ownerProjectDir.isEmpty() && ProjectContext::isDirPersistedTrusted(doc->ownerProjectDir);
+    }
+
+    // File con nome aperto fuori da un progetto (o da CLI senza progetto):
+    // richiede fiducia esplicita per la sua cartella (o --trust esplicito sul file).
+    if (doc->explicitFileTrusted)
+        return true;
+    const QString fileDir = ProjectContext::canonicalizeDir(QFileInfo(doc->filePath).absolutePath());
+    return !fileDir.isEmpty() && ProjectContext::isDirPersistedTrusted(fileDir);
+}
+
 void LatexCoordinator::configureProjectForDoc(DocumentRecord *doc, bool interactiveAmbiguity)
 {
     if (!doc || !doc->editor || !doc->editor->isLatex())
@@ -246,7 +273,7 @@ void LatexCoordinator::configureProjectForDoc(DocumentRecord *doc, bool interact
         }
     }
 
-    const bool allowed = doc->isBuiltinSample || !m_project || m_project->isScratch() || m_project->isTrusted();
+    const bool allowed = isDocTrustedForCompile(doc);
     const bool targetChanged = (m_preview->projectDir() != projDir || m_preview->mainRelPath() != chosenMain);
     if (targetChanged)
         onTargetSwitched(projDir, chosenMain);
@@ -400,10 +427,10 @@ void LatexCoordinator::onCompileResult(const CompileResult &r)
             m_pdf->setPlaceholder(tr("Nessun PDF ancora prodotto.\n\n%1").arg(text));
     }
 
-    // N5: soddisfa l'esportazione SOLO se il risultato Full appartiene esattamente allo stesso targetGen e documento!
+    // N5: soddisfa l'esportazione SOLO se il risultato Full corrisponde esattamente a requestId, targetGen e documento!
     if (r.kind == CompileResult::Full && m_pendingExport.has_value()) {
-        if (r.targetGen == m_pendingExport->targetGen && r.projectDir == m_pendingExport->projectDir &&
-            r.mainRelPath == m_pendingExport->mainRelPath) {
+        if (r.requestId == m_pendingExport->requestId && r.targetGen == m_pendingExport->targetGen &&
+            r.projectDir == m_pendingExport->projectDir && r.mainRelPath == m_pendingExport->mainRelPath) {
             finishExport(r);
         }
     }
@@ -498,10 +525,13 @@ QString LatexCoordinator::detailsTooltip() const
 void LatexCoordinator::exportPdf()
 {
     DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
-    if (d && d->editor && d->editor->isLatex() && (m_preview->projectDir().isEmpty() || !m_preview->isEnabled())) {
-        if (d->filePath.isEmpty() || d->isBuiltinSample || !m_project || m_project->isScratch() || m_project->isTrusted())
-            configureProjectForDoc(d, false);
-    }
+    if (!d || !d->editor || !d->editor->isLatex())
+        return;
+    // N3 / fiducia file con nome: non esportare mai un documento LaTeX non attendibile!
+    if (!isDocTrustedForCompile(d))
+        return;
+    if (m_preview->projectDir().isEmpty() || !m_preview->isEnabled())
+        configureProjectForDoc(d, false);
     PendingExport pe;
     pe.requestId = m_nextExportId++;
     pe.targetGen = m_preview->targetGen();
@@ -509,7 +539,7 @@ void LatexCoordinator::exportPdf()
     pe.mainRelPath = m_preview->mainRelPath();
     pe.requestedRev = m_targetSourceRev;
     m_pendingExport = pe;
-    m_preview->requestFull();
+    m_preview->requestFull(pe.requestId);
 }
 
 void LatexCoordinator::finishExport(const CompileResult &r)

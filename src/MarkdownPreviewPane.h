@@ -38,7 +38,8 @@ public:
                                        const QString &baseDir,
                                        const ThemePalette &palette,
                                        const QVector<LanguageProfile> &profiles,
-                                       const std::shared_ptr<std::atomic<bool>> &cancelFlag = {});
+                                       const std::shared_ptr<std::atomic<bool>> &cancelFlag = {},
+                                       const QString &allowedRootDir = {});
 };
 
 // QTextBrowser bloccato contro qualsiasi richiesta di rete: carica risorse solo da immagini locali pre-validate.
@@ -65,13 +66,18 @@ public:
     explicit MarkdownPreviewPane(QWidget *parent = nullptr);
     ~MarkdownPreviewPane() override;
 
-    void setSource(const QString &markdown, const QString &baseDir, quint64 revision, bool immediate = false);
+    void setSource(const QString &markdown,
+                   const QString &baseDir,
+                   quint64 revision,
+                   bool immediate = false,
+                   const QString &allowedRootDir = {});
     // Percorso pigro: evita di copiare editor->text() ad ogni tasto durante la digitazione continua su file grandi.
     void setDeferredSource(std::function<QString()> sourceProvider,
                            int approxLineCount,
                            const QString &baseDir,
                            quint64 revision,
-                           bool immediate = false);
+                           bool immediate = false,
+                           const QString &allowedRootDir = {});
     void cancelPending();
     void clear();
     void syncFromEditorScroll(int firstVisibleLine0, int totalLines);
@@ -122,6 +128,7 @@ private:
     std::function<QString()> m_sourceProvider;
     int m_approxLines = 0;
     QString m_baseDir;
+    QString m_allowedRootDir;
     quint64 m_pendingRev = 0;
     quint64 m_displayedRev = 0;
     quint64 m_renderGen = 0;

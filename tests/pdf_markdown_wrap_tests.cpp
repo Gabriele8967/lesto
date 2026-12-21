@@ -679,6 +679,73 @@ private slots:
         }, 5000));
         QVERIFY(!win.saveTab(win.activeTabIndex(), false));
     }
+
+    // 5. E5: Sandbox immagini Markdown (blocca ../, percorsi assoluti e symlink esterni)
+    //    e isolamento proprietario dei file esterni aperti da link Markdown (non inviati all'LSP del progetto!)
+    void e5_markdownExternalLinkNoProjectLspAndImageSandbox()
+    {
+        QTemporaryDir outer;
+        const QString projDir = outer.path() + QStringLiteral("/proj");
+        const QString secretDir = outer.path() + QStringLiteral("/secret");
+        QDir().mkpath(projDir);
+        QDir().mkpath(secretDir);
+
+        QImage insideImg(16, 16, QImage::Format_RGB32);
+        insideImg.fill(Qt::green);
+        QVERIFY(insideImg.save(projDir + QStringLiteral("/inside.png"), "PNG"));
+
+        QImage secretImg(16, 16, QImage::Format_RGB32);
+        secretImg.fill(Qt::red);
+        const QString secretPng = secretDir + QStringLiteral("/secret.png");
+        QVERIFY(secretImg.save(secretPng, "PNG"));
+
+        // Symlink dentro projDir che punta fuori (a secret.png)
+        const QString symlinkPng = projDir + QStringLiteral("/escape.png");
+        QFile::link(secretPng, symlinkPng);
+
+        const QString extPy = secretDir + QStringLiteral("/esterno.py");
+        writeFile(extPy, "x = 42\n");
+
+        const QString mdPath = projDir + QStringLiteral("/readme.md");
+        writeFile(mdPath, QStringLiteral("# Sandbox\n\n"
+                                         "![ok](inside.png)\n\n"
+                                         "![rel](../secret/secret.png)\n\n"
+                                         "![abs](%1)\n\n"
+                                         "![sym](escape.png)\n\n"
+                                         "[apri esterno](../secret/esterno.py)\n")
+                              .arg(secretPng)
+                              .toUtf8());
+
+        MainWindow win;
+        win.resize(1200, 800);
+        showAndActivate(win);
+        win.openFolder(projDir, true);
+        win.openFile(mdPath, true, false);
+        QVERIFY(spinUntil([&] {
+            return win.markdownPreview() && win.markdownPreview()->isVisible() &&
+                   !win.markdownPreview()->renderedHtml().isEmpty();
+        }, 5000));
+
+        const QString html = win.markdownPreview()->renderedHtml();
+        QVERIFY2(html.contains(QStringLiteral("<img src=\"localimg:0\"")),
+                 "L'immagine interna al progetto deve essere renderizzata!");
+        QVERIFY2(html.count(QStringLiteral("Immagine esterna non caricata")) == 3,
+                 qPrintable("Tutte e 3 le immagini esterne (../, assoluta, symlink) devono essere bloccate! HTML:\n" + html));
+        QVERIFY2(win.markdownPreview()->lastRemoteImagesBlocked() >= 3,
+                 "Il contatore delle immagini esterne bloccate deve riflettere tutti e 3 i blocchi!");
+
+        // Clic sul link locale verso ../secret/esterno.py -> apre in Lesto MA con ownerProjectId == 0 (NON del progetto!)
+        const ProjectId projId = win.activeTab()->ownerProjectId;
+        QVERIFY(projId != 0);
+        emit win.markdownPreview()->browser()->anchorClicked(QUrl(QStringLiteral("../secret/esterno.py")));
+        QVERIFY(spinUntil([&] {
+            return win.activeTab() && win.activeTab()->filePath.endsWith(QStringLiteral("esterno.py")) && win.fileLoaded();
+        }, 4000));
+        QVERIFY2(win.activeTab()->ownerProjectId == 0,
+                 "Il file esterno aperto da link Markdown non deve ricevere l'ID del progetto attivo!");
+        QVERIFY2(win.activeTab()->ownerProjectDir != QFileInfo(projDir).canonicalFilePath(),
+                 "Il file esterno non deve avere la directory del progetto attivo come proprietario!");
+    }
 };
 
 QTEST_MAIN(PdfMarkdownWrapTests)

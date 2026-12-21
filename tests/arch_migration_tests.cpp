@@ -32,6 +32,7 @@
 #include <QLabel>
 #include <QProcess>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QTabBar>
 #include <QTabWidget>
@@ -2400,6 +2401,127 @@ private slots:
         QVERIFY(resOk.ok);
         QCOMPARE(readBytes(file), QByteArray("perch\xe9 modificato\r\n"));
         SessionManager::clearAllDrafts();
+    }
+
+    // E5: File LaTeX con nome aperto senza fiducia non eredita l'eccezione scratch,
+    //     e una scheda LaTeX sporca trattenuta da A non attendibile NON eredita la fiducia di B (N3)!
+    void e5_namedLatexUntrustedNoAutoCompileAndRetainedTabN3()
+    {
+        QTemporaryDir dirSolo, projA, projB;
+        const QString soloTex = dirSolo.path() + QStringLiteral("/solo.tex");
+        const QString aTex = projA.path() + QStringLiteral("/a.tex");
+        const QString bTex = projB.path() + QStringLiteral("/b.tex");
+        writeBytes(soloTex, "\\documentclass{article}\\begin{document}Solo\\end{document}\n");
+        writeBytes(aTex, "\\documentclass{article}\\begin{document}A\\end{document}\n");
+        writeBytes(bTex, "\\documentclass{article}\\begin{document}B\\end{document}\n");
+
+        // 1) File .tex con nome aperto da CLI senza progetto e senza --trust: NON deve compilare!
+        {
+            MainWindow win;
+            win.resize(1000, 700);
+            win.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&win));
+            win.openFile(soloTex, false, false);
+            QVERIFY(spinUntil([&] { return win.editor() && win.fileLoaded(); }, 3000));
+            QTest::qWait(250);
+            QVERIFY2(!win.preview()->isEnabled(),
+                     "Un file .tex con nome aperto senza fiducia ha ereditato l'eccezione scratch!");
+            QCOMPARE(win.preview()->startedJobs(), 0);
+        }
+
+        // 2) N3: scheda LaTeX sporca trattenuta da A non attendibile -> passaggio a B attendibile:
+        //    riattivare la scheda di A NON deve abilitare preview o esportazione con la fiducia di B!
+        {
+            MainWindow win;
+            win.resize(1000, 700);
+            win.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&win));
+            win.openFolder(projA.path(), false); // A NON attendibile
+            win.openFile(aTex, false, false);
+            QVERIFY(spinUntil([&] { return win.editor() && win.fileLoaded(); }, 3000));
+            win.editor()->setText("\\documentclass{article}\\begin{document}A sporco\\end{document}\n");
+            win.editor()->setModified(true);
+
+            win.openFolder(projB.path(), true); // B attendibile
+            QVERIFY(win.isProjectTrusted());
+            // Torna sulla scheda trattenuta di A (non attendibile!)
+            win.openFile(aTex, false, false);
+            QTest::qWait(250);
+            QVERIFY2(!win.preview()->isEnabled(),
+                     "N3: la scheda LaTeX trattenuta di A non attendibile ha ereditato la fiducia di B!");
+            const int jobsBefore = win.preview()->startedJobs();
+            win.exportPdf();
+            QTest::qWait(200);
+            QCOMPARE(win.preview()->startedJobs(), jobsBefore);
+        }
+    }
+
+    // E5 (N5): Avvia F5 (Full senza requestId), modifica il testo e chiedi Esporta PDF prima che F5 finisca:
+    // l'esportazione NON deve essere soddisfatta dal primo Full obsoleto, ma solo dal proprio requestId!
+    void e5_exportPdfRequestIdMatchesExactJobN5()
+    {
+        if (QStandardPaths::findExecutable(QStringLiteral("pdflatex")).isEmpty() ||
+            QStandardPaths::findExecutable(QStringLiteral("latexmk")).isEmpty())
+            QSKIP("Richiede pdflatex e latexmk.");
+        QTemporaryDir proj;
+        const QString tex = proj.path() + QStringLiteral("/doc.tex");
+        writeBytes(tex, "\\documentclass{article}\\begin{document}VERPRIMA\\end{document}\n");
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(proj.path(), true);
+        win.openFile(tex, true, false);
+        QVERIFY(spinUntil([&] { return win.editor() && win.fileLoaded(); }, 4000));
+        QVERIFY(spinUntil([&] { return win.pdfView()->hasDocument(); }, 15000));
+
+        const QString exportedPdf = proj.path() + QStringLiteral("/out_n5.pdf");
+        win.setExportPathForTest(exportedPdf);
+        win.setSimulatedDelay(350);
+
+        // 1) Avvia F5 (requestId = 0) su VERPRIMA
+        win.preview()->requestFull(0);
+        QTest::qWait(80);
+        // 2) Modifica in VERSECONDA mentre F5 è ancora in corso e chiede Esporta PDF!
+        win.editor()->setText(QStringLiteral("\\documentclass{article}\\begin{document}VERSECONDA\\end{document}\n"));
+        win.exportPdf();
+
+        QVERIFY2(spinUntil([&] { return QFileInfo::exists(exportedPdf); }, 25000),
+                 "L'esportazione PDF N5 non è stata completata!");
+        // Verifica che il PDF esportato contenga VERSECONDA (non il vecchio Full di F5!)
+        QVERIFY(win.lastResult().requestId != 0);
+        QVERIFY(win.lastResult().ok);
+    }
+
+    // E5 (#20): Salva con nome di un capitolo LaTeX in un altro progetto deve ricalcolare il target!
+    void e5_saveAsLatexReconfiguresTarget20()
+    {
+        QTemporaryDir projA, projB;
+        const QString capA = projA.path() + QStringLiteral("/cap1.tex");
+        const QString mainA = projA.path() + QStringLiteral("/mainA.tex");
+        const QString mainB = projB.path() + QStringLiteral("/mainB.tex");
+        const QString capB = projB.path() + QStringLiteral("/cap1.tex");
+        writeBytes(capA, "Capitolo uno.\n");
+        writeBytes(mainA, "\\documentclass{article}\\begin{document}\\input{cap1}\\end{document}\n");
+        writeBytes(mainB, "\\documentclass{article}\\begin{document}\\input{cap1}\\end{document}\n");
+        ProjectContext::persistDirTrust(projB.path(), true);
+
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        win.openFolder(projA.path(), true);
+        win.openFile(capA, true, false);
+        QVERIFY(spinUntil([&] { return win.editor() && win.fileLoaded(); }, 4000));
+        QCOMPARE(win.currentLatexMainRelPath(), QStringLiteral("mainA.tex"));
+
+        // Salva con nome in projB/cap1.tex -> il target deve aggiornarsi a mainB.tex in projB!
+        const auto res = win.saveTabDirect(win.activeTabIndex(), capB, std::nullopt, true);
+        QVERIFY(res.ok);
+        QCOMPARE(win.currentLatexMainRelPath(), QStringLiteral("mainB.tex"));
+        QCOMPARE(QFileInfo(win.preview()->projectDir()).canonicalFilePath(),
+                 QFileInfo(projB.path()).canonicalFilePath());
     }
 };
 

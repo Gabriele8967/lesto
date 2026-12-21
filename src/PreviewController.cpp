@@ -761,12 +761,13 @@ void PreviewController::onDebounce()
     enqueue(std::move(job));
 }
 
-void PreviewController::requestFull()
+void PreviewController::requestFull(quint64 requestId)
 {
     if (!m_source || !m_enabled || m_projectDir.isEmpty())
         return;
     Job job;
     job.kind = CompileResult::Full;
+    job.requestId = requestId;
     job.targetGen = m_targetGen;
     job.projectDir = m_projectDir;
     job.mainRelPath = m_mainRel;
@@ -835,6 +836,7 @@ void PreviewController::startNext()
     a.serial = ++m_jobSerial;
     a.phase = Active::Sync;
     a.result.kind = a.job.kind;
+    a.result.requestId = a.job.requestId;
     a.result.targetGen = a.job.targetGen;
     a.result.projectDir = a.job.projectDir;
     a.result.mainRelPath = a.job.mainRelPath;

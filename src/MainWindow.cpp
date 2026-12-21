@@ -135,6 +135,7 @@ void MainWindow::wireCoordinators()
 
     connect(m_docs, &DocumentController::documentClosing, this,
             [this](DocumentId id, const QString &oldPath, const QString &langId, ProjectId) {
+                m_runCoord->cancelPendingLspChange(id);
                 if (const DocumentRecord *d = m_docs->record(id); d && !oldPath.isEmpty())
                     m_runCoord->notifyLspDidClose(oldPath, langId, d->ownerProjectDir);
                 m_session->removeMru(id);
@@ -160,9 +161,24 @@ void MainWindow::wireCoordinators()
                 DocumentRecord *d = m_docs->record(id);
                 if (!d)
                     return;
-                if (!oldPath.isEmpty() && oldPath != newPath && d->editor && !d->editor->isLatex()) {
-                    m_runCoord->notifyLspDidClose(oldPath, d->languageId, d->ownerProjectDir);
-                    m_runCoord->ensureLspForDoc(d);
+                // Aggiorna proprietà rispetto al progetto attivo se il file è stato salvato/spostato altrove (#20)
+                if (!newPath.isEmpty() && !m_project->isScratch()) {
+                    if (ProjectContext::isPathInsideDir(newPath, projectDir())) {
+                        d->ownerProjectId = m_project->id();
+                        d->ownerProjectDir = projectDir();
+                    } else {
+                        d->ownerProjectId = 0;
+                        d->ownerProjectDir = ProjectContext::canonicalizeDir(QFileInfo(newPath).absolutePath());
+                    }
+                }
+                if (!oldPath.isEmpty() && oldPath != newPath && d->editor) {
+                    if (d->editor->isLatex()) {
+                        if (id == m_tabs->activeDocId())
+                            m_latex->configureProjectForDoc(d, false);
+                    } else {
+                        m_runCoord->notifyLspDidClose(oldPath, d->languageId, d->ownerProjectDir);
+                        m_runCoord->ensureLspForDoc(d);
+                    }
                 }
             });
 
@@ -178,7 +194,7 @@ void MainWindow::wireCoordinators()
             m_focusOnReady.clear();
     });
 
-    connect(m_docs, &DocumentController::documentEdited, this, [this](DocumentId id, quint64) {
+    connect(m_docs, &DocumentController::documentEdited, this, [this](DocumentId id, quint64 rev) {
         DocumentRecord *rec = m_docs->record(id);
         if (!rec || !rec->editor || id != m_tabs->activeDocId() || rec->loadState != LoadState::Ready)
             return;
@@ -188,7 +204,7 @@ void MainWindow::wireCoordinators()
         } else if (MarkdownCoordinator::isMarkdown(rec)) {
             m_markdown->syncForDoc(rec, false);
         } else {
-            m_runCoord->scheduleLspDidChange();
+            m_runCoord->scheduleLspDidChange(id, rev);
         }
     });
 
@@ -219,7 +235,7 @@ void MainWindow::wireCoordinators()
             updateBannersForDoc(m_docs->record(id));
     });
 
-    connect(m_docs, &DocumentController::documentSaved, this, [this](DocumentId id, const QString &) {
+    connect(m_docs, &DocumentController::documentSaved, this, [this](DocumentId id, const QString &savedPath) {
         DocumentRecord *d = m_docs->record(id);
         if (!d)
             return;
@@ -229,7 +245,11 @@ void MainWindow::wireCoordinators()
             updateTopBar();
         }
         if (d->editor && d->editor->isLatex()) {
-            if (isProjectTrusted() || d->isBuiltinSample || m_project->isScratch())
+            // #20: notifica salvataggio SOLO se il documento è attendibile e appartiene al target LaTeX corrente!
+            const QString targetProj = m_latex->preview()->projectDir();
+            const bool inCurrentTarget =
+                !targetProj.isEmpty() && !savedPath.isEmpty() && ProjectContext::isPathInsideDir(savedPath, targetProj);
+            if (m_latex->isDocTrustedForCompile(d) && inCurrentTarget)
                 m_latex->preview()->notifySaved();
         } else {
             m_runCoord->notifyLspDidSave(d);
@@ -827,8 +847,17 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         return;
 
     const QString absPath = fi.absoluteFilePath();
-    if (!m_project->isScratch() && trusted && !m_project->isTrusted())
+    const QString canonPath = m_docs->canonicalizePath(absPath);
+    const bool insideActiveProject =
+        !m_project->isScratch() && ProjectContext::isPathInsideDir(canonPath, projectDir());
+    if (insideActiveProject && trusted && !m_project->isTrusted())
         m_project->grantTrust(true);
+
+    // Determina il proprietario REALE dal percorso canonico: un file esterno al progetto attivo
+    // (es. aperto da un link Markdown) NON riceve l'ID del progetto attivo né viene inviato al suo LSP!
+    const ProjectId ownerId = insideActiveProject ? m_project->id() : 0;
+    const QString ownerDir =
+        insideActiveProject ? projectDir() : ProjectContext::canonicalizeDir(fi.absolutePath());
 
     const DocumentId reuseId = m_tabs->findReusableDocForOpen(preview);
     QWidget *fw = QApplication::focusWidget();
@@ -836,11 +865,14 @@ void MainWindow::openFile(const QString &path, bool trusted, bool preview, int t
         fw && ((m_bottomPanel && m_bottomPanel->isAncestorOf(fw)) ||
                (m_focus && m_focus->findReplaceBar() && m_focus->findReplaceBar()->isAncestorOf(fw)));
     const DocumentId id =
-        m_docs->openFile(m_project->id(), projectDir(), absPath, projectDir(), preview, targetLine, targetCol, reuseId);
+        m_docs->openFile(ownerId, ownerDir, absPath, insideActiveProject ? projectDir() : ownerDir, preview,
+                         targetLine, targetCol, reuseId);
     if (id == 0)
         return;
 
     DocumentRecord *d = m_docs->record(id);
+    if (d && !insideActiveProject && trusted)
+        d->explicitFileTrusted = true;
     if (d && d->loadState == LoadState::Loading)
         m_focusOnReady.insert(id, !userInOtherPanel);
     const int visIdx = m_tabs->visualIndexOfDoc(id);
@@ -891,7 +923,7 @@ void MainWindow::activateReadyDocument(DocumentRecord *d, bool interactiveAmbigu
     if (d->loadState != LoadState::Ready || !d->editor)
         return;
     if (d->editor->isLatex()) {
-        const bool allowed = d->filePath.isEmpty() || isProjectTrusted() || d->isBuiltinSample || m_project->isScratch();
+        const bool allowed = m_latex->isDocTrustedForCompile(d);
         m_latex->preview()->setEnabled(allowed);
         if (allowed)
             m_latex->configureProjectForDoc(d, interactiveAmbiguity);
@@ -1135,12 +1167,23 @@ void MainWindow::onRunOrCompile()
     if (!d || !d->editor)
         return;
     if (d->editor->isLatex()) {
-        if (!d->filePath.isEmpty() && !d->isBuiltinSample && !isProjectTrusted() && !m_project->isScratch() &&
-            !askProjectTrustInteractive())
-            return;
-        // N8 (d2.sh / c3.sh): abilita e configura il target privato per fogli LaTeX scratch / senza progetto!
-        if (d->filePath.isEmpty() || m_project->isScratch())
-            m_latex->configureProjectForDoc(d, false);
+        if (!m_latex->isDocTrustedForCompile(d)) {
+            const QString trustDir =
+                !d->ownerProjectDir.isEmpty()
+                    ? d->ownerProjectDir
+                    : ProjectContext::canonicalizeDir(QFileInfo(d->filePath).absolutePath());
+            if (d->ownerProjectId != 0 && d->ownerProjectId == m_project->id() && !m_project->isScratch()) {
+                if (!askProjectTrustInteractive())
+                    return;
+            } else {
+                if (!DocumentDialogs::askProjectTrust(this, trustDir))
+                    return;
+                ProjectContext::persistDirTrust(trustDir, true);
+                d->explicitFileTrusted = true;
+            }
+        }
+        // Riconfigura sempre il target se scratch, vuoto o percorso cambiato (#20 / N8)
+        m_latex->configureProjectForDoc(d, false);
         m_latex->preview()->requestFull();
         return;
     }
@@ -1154,11 +1197,13 @@ void MainWindow::setTrusted(bool trusted, bool refreshProjectTools)
         m_project->grantTrust(true);
     const bool isTrusted = isProjectTrusted();
     const DocumentRecord *cur = activeTab();
-    const bool sampleOrScratchLatex =
-        cur && cur->editor && cur->editor->isLatex() &&
-        (cur->isBuiltinSample || cur->filePath.isEmpty() || m_project->isScratch());
-    m_latex->preview()->setEnabled(isTrusted || sampleOrScratchLatex);
-    m_banners->setTrustBannerVisible(!m_project->isScratch() && !isTrusted && !(cur && cur->isBuiltinSample));
+    const bool latexAllowed =
+        cur && cur->editor && cur->editor->isLatex() ? m_latex->isDocTrustedForCompile(cur) : isTrusted;
+    m_latex->preview()->setEnabled(latexAllowed);
+    const bool needTrustBanner =
+        (!m_project->isScratch() && !isTrusted && !(cur && cur->isBuiltinSample)) ||
+        (cur && cur->editor && cur->editor->isLatex() && !cur->filePath.isEmpty() && !latexAllowed);
+    m_banners->setTrustBannerVisible(needTrustBanner);
     if (isTrusted && !m_project->isScratch()) {
         if (refreshProjectTools) {
             const QString dir = m_project->canonicalRoot();

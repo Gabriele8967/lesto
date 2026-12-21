@@ -68,8 +68,14 @@ WorkspaceRunCoordinator::WorkspaceRunCoordinator(DocumentController *docs,
     m_lspChangeTimer.setSingleShot(true);
     m_lspChangeTimer.setInterval(150);
     connect(&m_lspChangeTimer, &QTimer::timeout, this, [this] {
-        if (DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr)
-            notifyLspDidChange(d);
+        const QHash<DocumentId, quint64> pending = m_pendingLspChanges;
+        m_pendingLspChanges.clear();
+        if (!m_docs)
+            return;
+        for (auto it = pending.constBegin(); it != pending.constEnd(); ++it) {
+            if (DocumentRecord *d = m_docs->record(it.key()))
+                notifyLspDidChange(d);
+        }
     });
 }
 
@@ -190,14 +196,23 @@ void WorkspaceRunCoordinator::notifyLspDidClose(const QString &filePath,
         c->didClose(filePath);
 }
 
-void WorkspaceRunCoordinator::scheduleLspDidChange()
+void WorkspaceRunCoordinator::scheduleLspDidChange(DocumentId id, quint64 rev)
 {
+    if (id == 0)
+        return;
+    m_pendingLspChanges.insert(id, rev);
     m_lspChangeTimer.start();
+}
+
+void WorkspaceRunCoordinator::cancelPendingLspChange(DocumentId id)
+{
+    m_pendingLspChanges.remove(id);
 }
 
 void WorkspaceRunCoordinator::shutdownAllLsp()
 {
     m_lspChangeTimer.stop();
+    m_pendingLspChanges.clear();
     if (m_lsp)
         m_lsp->shutdownAll();
 }
