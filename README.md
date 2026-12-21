@@ -220,37 +220,37 @@ e garantisce piena fedeltà tipografica.
 
 | Operazione | Prove | `offscreen` med / p95 | `xcb` (Xvfb) med / p95 | Obiettivo p95 | Esito |
 |---|---:|---:|---:|---:|---|
-| Digitazione durante build | 100 | 3,2 / 4,6 ms | 3,8 / 5,4 ms | ≤ 33 ms | OK |
-| Suggerimenti locali LaTeX | 200 | 0,8 / 1,5 ms | 1,2 / 1,9 ms | ≤ 50 ms | OK |
-| Cambio linguaggio (500 righe) | 100 | 15,5 / 25,5 ms | 16,5 / 28,5 ms | ≤ 50 ms | OK |
-| Riapertura del terminale | 100 | 2,3 / 2,4 ms | 2,9 / 3,2 ms | ≤ 50 ms | OK |
-| Apertura file 100 KB | 100 | 20,1 / 26,4 ms | 19,9 / 32,8 ms | ≤ 100 ms | OK |
-| Stato Git locale (5.000 file, 10 mod.) | 20 | 31,0 / 36,1 ms | 10,7 / 12,2 ms | ≤ 300 ms | OK |
-| Avvio a caldo (finestra + primo carattere) | 20 | 92,6 / 106,5 ms | 151,9 / 156,7 ms | ≤ 500 ms | OK |
-| Anteprima LaTeX breve (2 pagine) | 20 | 284,0 / 287,7 ms | 284,5 / 294,9 ms | ≤ 400 ms | OK |
-| Albero file 2.500 voci (pausa max GUI) | 5 | 5,5 / 6,3 ms | 6,1 / 25,1 ms | ≤ 33 ms | OK |
+| Digitazione durante build | 100 | 4,6 / 4,9 ms | 5,3 / 5,8 ms | ≤ 33 ms | OK |
+| Suggerimenti locali LaTeX | 200 | 0,8 / 1,5 ms | 1,1 / 1,8 ms | ≤ 50 ms | OK |
+| Cambio linguaggio (500 righe) | 100 | 14,0 / 25,2 ms | 16,6 / 27,4 ms | ≤ 50 ms | OK |
+| Riapertura del terminale | 100 | 2,2 / 2,3 ms | 2,7 / 2,8 ms | ≤ 50 ms | OK |
+| Apertura file 100 KB | 100 | 19,5 / 25,7 ms | 20,0 / 26,1 ms | ≤ 100 ms | OK |
+| Stato Git locale (5.000 file, 10 mod.) | 20 | 25,3 / 32,4 ms | 26,4 / 34,4 ms | ≤ 300 ms | OK |
+| Avvio a caldo (finestra + primo carattere) | 20 | 69,5 / 77,7 ms | 77,1 / 88,0 ms | ≤ 500 ms | OK |
+| Anteprima LaTeX breve (2 pagine) | 20 | 283,9 / 289,2 ms | 284,2 / 288,3 ms | ≤ 400 ms | OK |
+| Albero file 2.500 voci (pausa max GUI) | 5 | 6,7 / 9,0 ms | 7,2 / 8,4 ms | ≤ 33 ms | OK |
 | AutoIndent parola completa (Invio) | 100 | 0,3 / 0,3 ms | 0,3 / 0,3 ms | ≤ 5 ms | OK |
 | Snapshot profili linguaggio O(1) | 200 | 0,0 / 0,0 ms | 0,0 / 0,0 ms | ≤ 1 ms | OK |
-| Apertura barra Trova | 30 | 2,4 / 2,5 ms | 3,4 / 4,2 ms | ≤ 50 ms | OK |
-| Primo risultato file 10 MB | 20 | 12,0 / 49,2 ms | 13,1 / 14,2 ms | ≤ 100 ms | OK |
-| Digitazione con tutte le occorrenze evidenziate | 100 | 2,0 / 2,1 ms | 2,1 / 2,3 ms | ≤ 16 ms | OK |
-| Prima pagina PDF 200 pagine | 15 | 24,0 / 31,2 ms | 21,8 / 37,3 ms | ≤ 200 ms | OK |
-| Cambio pagina PDF già in cache | 50 | 6,4 / 7,7 ms | 3,6 / 8,2 ms | ≤ 16 ms | OK |
-| Anteprima Markdown aggiornata (500 righe) | 20 | 59,3 / 62,4 ms | 61,1 / 65,7 ms | ≤ 100 ms | OK |
-| Digitazione Markdown 5.000 righe con anteprima | 100 | 2,7 / 2,9 ms | 3,1 / 3,7 ms | ≤ 16 ms | OK |
-| `Alt+Z` a capo automatico (10.000 righe) | 20 | 29,9 / 49,6 ms | 30,6 / 57,3 ms | ≤ 100 ms | OK |
+| Apertura barra Trova | 30 | 2,3 / 2,4 ms | 3,4 / 8,9 ms | ≤ 50 ms | OK |
+| Primo risultato file 10 MB | 20 | 4,7 / 7,8 ms | 4,7 / 7,4 ms | ≤ 100 ms | OK |
+| Digitazione con tutte le occorrenze evidenziate | 100 | 1,0 / 1,0 ms | 1,0 / 1,1 ms | ≤ 16 ms | OK |
+| Prima pagina PDF 200 pagine | 15 | 22,1 / 31,5 ms | 25,2 / 34,6 ms | ≤ 200 ms | OK |
+| Cambio pagina PDF già in cache | 50 | 2,6 / 5,5 ms | 3,1 / 3,5 ms | ≤ 16 ms | OK |
+| Anteprima Markdown aggiornata (500 righe) | 20 | 60,7 / 64,5 ms | 58,5 / 64,0 ms | ≤ 100 ms | OK |
+| Digitazione Markdown 5.000 righe con anteprima | 100 | 1,9 / 2,1 ms | 2,0 / 2,3 ms | ≤ 16 ms | OK |
+| `Alt+Z` a capo automatico (10.000 righe) | 20 | 13,7 / 20,0 ms | 15,1 / 21,3 ms | ≤ 100 ms | OK |
 
 - **Indagine e ottimizzazione anteprima LaTeX breve**: con la cache asincrona del **formato precompilato non
   compresso del preambolo con convalida `-recorder` (`.fls`)** (SHA-256 di tutti gli input del progetto
   incluse bozze non salvate, impronta anti-shadowing dei file locali, mtime/dimensione di `pdflatex` e di
   tutti gli input TeX Live, data per `\today`, esclusione di `\jobname`/pacchetti con `OUTPUT` imprevisti e
   ripiego automatico su `pdflatex` standard), in misura isolata a sistema scarico il solo `pdflatex` resta
-  intorno a **141 / 146 ms** (totale **288 ms p95 `offscreen` / 295 ms p95 `xcb`**, pausa `120,5 / 121,1 ms`).
+  intorno a **140 / 145 ms** (totale **289 ms p95 `offscreen` / 288 ms p95 `xcb`**, pausa `120,6 / 121,1 ms`).
   Sotto carico o nel transitorio mentre la cache viene costruita in background su `texlive-full`, il p95 può
   comunque avvicinarsi o superare i 400 ms.
 - **Memoria PSS** (`/proc/<pid>/smaps_rollup`):
-  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **38,7 MiB PSS `offscreen` / 40,8 MiB PSS `xcb`** (obiettivo ≤ 180 MiB — OK).
-  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **177,8 MiB PSS `offscreen` / 174,8 MiB PSS `xcb`**.
+  - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **34,9 MiB PSS `offscreen` / 31,2 MiB PSS `xcb`** (obiettivo ≤ 180 MiB — OK).
+  - Consumo aggregato con visualizzatore PDF, terminale e processi attivi: **171,9 MiB PSS `offscreen` / 165,7 MiB PSS `xcb`**.
 
 ---
 
