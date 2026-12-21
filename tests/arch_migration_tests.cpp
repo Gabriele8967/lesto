@@ -2701,6 +2701,32 @@ private slots:
 
     // G1 (py1.sh): `lesto programma.py` aperto da solo senza progetto -> F5 DEVE eseguire
     // nella cartella del file (con o senza fiducia) e mostrare un errore chiaro se manca l'interprete!
+    // Nessuna scorciatoia della finestra può appartenere a due azioni: Qt le considera ambigue e non ne esegue nessuna
+    // (è successo con Ctrl+W e con F5).
+    void noAmbiguousWindowShortcuts()
+    {
+        MainWindow win;
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win));
+        QHash<QString, QString> owner;
+        QStringList clashes;
+        for (QAction *a : win.findChildren<QAction *>()) {
+            if (a->shortcutContext() == Qt::WidgetShortcut || a->shortcutContext() == Qt::WidgetWithChildrenShortcut)
+                continue;
+            for (const QKeySequence &ks : a->shortcuts()) {
+                if (ks.isEmpty())
+                    continue;
+                const QString key = ks.toString(QKeySequence::PortableText);
+                const QString name = a->text().isEmpty() ? a->objectName() : a->text();
+                if (owner.contains(key) && owner.value(key) != QString::number(quintptr(a)))
+                    clashes << key + QStringLiteral(" (") + name + QStringLiteral(")");
+                else
+                    owner.insert(key, QString::number(quintptr(a)));
+            }
+        }
+        QVERIFY2(clashes.isEmpty(), qPrintable(QStringLiteral("Scorciatoie ambigue: ") + clashes.join(QStringLiteral(", "))));
+    }
+
     void g1_standalonePythonFileF5RunsWithoutProject()
     {
         QTemporaryDir dir;
@@ -2736,7 +2762,10 @@ private slots:
                                  exitCode = code;
                                  finished = true;
                              });
-            runAct->trigger();
+            // Tasto reale sulla finestra: un trigger diretto non rileva una scorciatoia F5 ambigua.
+            win.activateWindow();
+            QVERIFY(QTest::qWaitForWindowActive(&win));
+            QTest::keyClick(win.editor(), Qt::Key_F5);
             QVERIFY2(spinUntil([&] { return finished; }, 8000),
                      "py1: F5 su file Python aperto da solo senza progetto non ha avviato l'esecuzione!");
             QVERIFY(started);

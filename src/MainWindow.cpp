@@ -629,7 +629,8 @@ void MainWindow::buildMenus()
         this);
 
     auto *runMenu = menuBar()->addMenu(tr("&Esegui"));
-    runMenu->addAction(tr("Esegui / Compila"), this, &MainWindow::onRunOrCompile)->setShortcut(Qt::Key_F5);
+    // Una sola azione per F5 (pulsante e menu): due azioni con la stessa scorciatoia rendono F5 ambiguo e Qt non ne esegue nessuna.
+    runMenu->addAction(m_runAction);
     m_stopAction = runMenu->addAction(tr("Interrompi"), this, &MainWindow::stopExecution);
     m_stopAction->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F5));
     m_stopAction->setEnabled(false);
