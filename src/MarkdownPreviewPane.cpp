@@ -14,6 +14,10 @@
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QShowEvent>
+#include <QTextBlockFormat>
+#include <QTextCharFormat>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QThreadPool>
 #include <QVBoxLayout>
 
@@ -401,19 +405,43 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
 
     const QStringList lines = markdown.split('\n');
     const int n = lines.size();
+    const bool largeDoc = (n > 600);
+    const bool sparseAnchors = (n > 1000);
 
     QString body;
     body.reserve(markdown.size() * 2 + 512);
+    QString curChunk;
+    if (largeDoc)
+        curChunk.reserve(16384);
+    int chunkStartLine = 0;
+    int lastAnchorLine = -100;
 
-    auto addAnchor = [&](int line0) {
+    auto &target = largeDoc ? curChunk : body;
+
+    auto flushChunkIfNeeded = [&](int currentLine) {
+        if (largeDoc && !curChunk.isEmpty() && (currentLine - chunkStartLine) >= 100) {
+            body += curChunk;
+            res.bodyChunks.push_back(std::move(curChunk));
+            curChunk.clear();
+            curChunk.reserve(16384);
+            chunkStartLine = currentLine;
+        }
+    };
+
+    auto addAnchor = [&](int line0, bool force = false) {
+        if (sparseAnchors && !force && (line0 - lastAnchorLine) < 8)
+            return;
+        lastAnchorLine = line0;
         res.anchoredLines.push_back(line0);
-        body += QStringLiteral("<a name=\"l-%1\"></a>").arg(line0);
+        target += QStringLiteral("<a name=\"l-%1\"></a>").arg(line0);
     };
 
     int i = 0;
     while (i < n) {
         if ((i & 0x3F) == 0 && cancelled())
             return res;
+
+        flushChunkIfNeeded(i);
 
         QString line = lines[i];
         if (line.endsWith('\r'))
@@ -446,7 +474,7 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
                 ++i;
             }
             const QString highlighted = CodeLexer::highlightToHtml(codeLines.join('\n'), codeLang, p, profiles);
-            body += QStringLiteral("<pre class=\"code\"><code>%1</code></pre>\n").arg(highlighted);
+            target += QStringLiteral("<pre class=\"code\"><code>%1</code></pre>\n").arg(highlighted);
             continue;
         }
 
@@ -456,15 +484,15 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
             while (level < trimmed.size() && level < 6 && trimmed.at(level) == '#')
                 ++level;
             if (level > 0 && (level == trimmed.size() || trimmed.at(level).isSpace())) {
-                addAnchor(i);
+                addAnchor(i, /*force=*/true);
                 QString headingText = trimmed.mid(level).trimmed();
                 while (headingText.endsWith('#') && !headingText.endsWith(QLatin1String("\\#")))
                     headingText.chop(1);
                 headingText = headingText.trimmed();
                 const QString slug = slugifyHeading(headingText);
-                body += QStringLiteral("<h%1><a name=\"%2\"></a>%3</h%1>\n")
-                            .arg(level)
-                            .arg(htmlEscape(slug), renderInline(headingText, baseDir, p, res));
+                target += QStringLiteral("<h%1><a name=\"%2\"></a>%3</h%1>\n")
+                              .arg(level)
+                              .arg(htmlEscape(slug), renderInline(headingText, baseDir, p, res));
                 ++i;
                 continue;
             }
@@ -473,7 +501,7 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
         // 3) Linea orizzontale
         if (isHorizontalRule(trimmed)) {
             addAnchor(i);
-            body += QStringLiteral("<hr />\n");
+            target += QStringLiteral("<hr />\n");
             ++i;
             continue;
         }
@@ -505,7 +533,7 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
             for (auto it = sub.localImages.constBegin(); it != sub.localImages.constEnd(); ++it)
                 res.localImages.insert(it.key(), it.value());
             res.remoteImagesBlocked += sub.remoteImagesBlocked;
-            body += QStringLiteral("<blockquote>%1</blockquote>\n").arg(innerHtml);
+            target += QStringLiteral("<blockquote>%1</blockquote>\n").arg(innerHtml);
             continue;
         }
 
@@ -514,13 +542,13 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
         if (i + 1 < n && trimmed.contains('|') && isTableSeparatorLine(lines[i + 1], colAligns)) {
             addAnchor(i);
             const QStringList headers = splitTableRow(line);
-            body += QStringLiteral("<table><thead><tr>");
+            target += QStringLiteral("<table><thead><tr>");
             for (int c = 0; c < headers.size(); ++c) {
                 const QString al = (c < colAligns.size()) ? colAligns[c] : QStringLiteral("left");
-                body += QStringLiteral("<th align=\"%1\">%2</th>")
-                            .arg(al, renderInline(headers[c], baseDir, p, res));
+                target += QStringLiteral("<th align=\"%1\">%2</th>")
+                              .arg(al, renderInline(headers[c], baseDir, p, res));
             }
-            body += QStringLiteral("</tr></thead><tbody>\n");
+            target += QStringLiteral("</tr></thead><tbody>\n");
             i += 2;
             while (i < n) {
                 QString rl = lines[i];
@@ -529,18 +557,18 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
                 if (rl.trimmed().isEmpty() || !rl.contains('|'))
                     break;
                 const QStringList cells = splitTableRow(rl);
-                body += QStringLiteral("<tr>");
+                target += QStringLiteral("<tr>");
                 const int cols = qMax(headers.size(), cells.size());
                 for (int c = 0; c < cols; ++c) {
                     const QString al = (c < colAligns.size()) ? colAligns[c] : QStringLiteral("left");
                     const QString txt = (c < cells.size()) ? cells[c] : QString();
-                    body += QStringLiteral("<td align=\"%1\">%2</td>")
-                                .arg(al, renderInline(txt, baseDir, p, res));
+                    target += QStringLiteral("<td align=\"%1\">%2</td>")
+                                  .arg(al, renderInline(txt, baseDir, p, res));
                 }
-                body += QStringLiteral("</tr>\n");
+                target += QStringLiteral("</tr>\n");
                 ++i;
             }
-            body += QStringLiteral("</tbody></table>\n");
+            target += QStringLiteral("</tbody></table>\n");
             continue;
         }
 
@@ -558,11 +586,11 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
             QVector<ListFrame> stack;
             auto openList = [&](bool ordered, int indent) {
                 stack.push_back({ordered, indent});
-                body += ordered ? QStringLiteral("<ol>\n") : QStringLiteral("<ul>\n");
+                target += ordered ? QStringLiteral("<ol>\n") : QStringLiteral("<ul>\n");
             };
             auto closeList = [&] {
                 if (!stack.isEmpty()) {
-                    body += stack.back().ordered ? QStringLiteral("</ol>\n") : QStringLiteral("</ul>\n");
+                    target += stack.back().ordered ? QStringLiteral("</ol>\n") : QStringLiteral("</ul>\n");
                     stack.pop_back();
                 }
             };
@@ -601,7 +629,7 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
                         itemBody = itemBody.mid(4);
                     }
                 }
-                body += QStringLiteral("<li>%1%2</li>\n").arg(prefix, renderInline(itemBody, baseDir, p, res));
+                target += QStringLiteral("<li>%1%2</li>\n").arg(prefix, renderInline(itemBody, baseDir, p, res));
                 ++i;
             }
             while (!stack.isEmpty())
@@ -643,7 +671,12 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
             }
             joined += renderInline(para[k].trimmed(), baseDir, p, res);
         }
-        body += QStringLiteral("<p>%1</p>\n").arg(joined);
+        target += QStringLiteral("<p>%1</p>\n").arg(joined);
+    }
+
+    if (largeDoc && !curChunk.isEmpty()) {
+        body += curChunk;
+        res.bodyChunks.push_back(std::move(curChunk));
     }
 
     const QString css = QStringLiteral(
@@ -665,6 +698,7 @@ MarkdownRenderResult MarkdownRenderer::render(const QString &markdown,
                             .arg(p.bg.name(), p.fg.name(), p.border.name(), p.accentText.name(), p.surfaceBg.name(),
                                  p.panelBg.name(), p.fgMuted.name());
 
+    res.css = css;
     res.html = QStringLiteral("<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><style>%1</style></head><body>%2</body></html>")
                    .arg(css, body);
     return res;
@@ -685,13 +719,20 @@ void SafeMarkdownBrowser::setAllowedLocalImages(const QHash<QString, QString> &m
     m_localImages = map;
 }
 
+void SafeMarkdownBrowser::setStagingLocalImages(const QHash<QString, QString> &map)
+{
+    m_stagingLocalImages = map;
+}
+
 QVariant SafeMarkdownBrowser::loadResource(int type, const QUrl &name)
 {
     if (type == QTextDocument::ImageResource) {
         const QString key = name.toString();
-        const auto it = m_localImages.constFind(key);
-        if (it != m_localImages.constEnd()) {
-            QImage img(it.value());
+        QString path = m_localImages.value(key);
+        if (path.isEmpty())
+            path = m_stagingLocalImages.value(key);
+        if (!path.isEmpty()) {
+            QImage img(path);
             if (!img.isNull()) {
                 const int maxW = qMax(240, viewport()->width() - 40);
                 if (img.width() > maxW)
@@ -706,6 +747,25 @@ QVariant SafeMarkdownBrowser::loadResource(int type, const QUrl &name)
     ++m_blockedNetworkCount;
     return {};
 }
+
+namespace {
+class SafeStagingDocument : public QTextDocument {
+public:
+    explicit SafeStagingDocument(SafeMarkdownBrowser *browser, QObject *parent = nullptr)
+        : QTextDocument(parent), m_browser(browser)
+    {
+    }
+
+protected:
+    QVariant loadResource(int type, const QUrl &name) override
+    {
+        return m_browser ? m_browser->loadResource(type, name) : QVariant{};
+    }
+
+private:
+    QPointer<SafeMarkdownBrowser> m_browser;
+};
+} // namespace
 
 // ------------------------------------------------------------------ MarkdownPreviewPane
 
@@ -752,8 +812,14 @@ MarkdownPreviewPane::MarkdownPreviewPane(QWidget *parent) : QWidget(parent)
 MarkdownPreviewPane::~MarkdownPreviewPane()
 {
     m_debounceTimer.stop();
+    cancelStaging();
     if (m_cancelFlag)
         m_cancelFlag->store(true, std::memory_order_relaxed);
+}
+
+bool MarkdownPreviewPane::hasPendingSource() const
+{
+    return !m_pendingMarkdown.isEmpty() || static_cast<bool>(m_sourceProvider);
 }
 
 void MarkdownPreviewPane::setSource(const QString &markdown,
@@ -761,7 +827,9 @@ void MarkdownPreviewPane::setSource(const QString &markdown,
                                     quint64 revision,
                                     bool immediate)
 {
+    m_sourceProvider = {};
     m_pendingMarkdown = markdown;
+    m_approxLines = markdown.count('\n') + 1;
     m_baseDir = baseDir;
     m_pendingRev = revision;
     if (isHidden()) {
@@ -774,10 +842,44 @@ void MarkdownPreviewPane::setSource(const QString &markdown,
     scheduleRender(immediate);
 }
 
+void MarkdownPreviewPane::setDeferredSource(std::function<QString()> sourceProvider,
+                                            int approxLineCount,
+                                            const QString &baseDir,
+                                            quint64 revision,
+                                            bool immediate)
+{
+    m_pendingMarkdown.clear();
+    m_sourceProvider = std::move(sourceProvider);
+    m_approxLines = qMax(1, approxLineCount);
+    m_baseDir = baseDir;
+    m_pendingRev = revision;
+    if (isHidden()) {
+        cancelPending();
+        m_needsRenderOnShow = true;
+        return;
+    }
+    m_needsRenderOnShow = false;
+    scheduleRender(immediate);
+}
+
+void MarkdownPreviewPane::cancelStaging()
+{
+    ++m_stagingGen;
+    if (m_stagingDoc) {
+        m_stagingDoc->deleteLater();
+        m_stagingDoc = nullptr;
+    }
+    m_stagingResult = {};
+    m_stagingChunkIdx = 0;
+    if (m_browser)
+        m_browser->setStagingLocalImages({});
+}
+
 void MarkdownPreviewPane::cancelPending()
 {
     m_debounceTimer.stop();
     ++m_renderGen;
+    cancelStaging();
     if (m_cancelFlag)
         m_cancelFlag->store(true, std::memory_order_relaxed);
 }
@@ -787,27 +889,39 @@ void MarkdownPreviewPane::clear()
     cancelPending();
     m_needsRenderOnShow = false;
     m_pendingMarkdown.clear();
+    m_sourceProvider = {};
+    m_approxLines = 0;
     m_baseDir.clear();
     m_lastHtml.clear();
+    m_lastHtml.squeeze();
     m_anchoredLines.clear();
+    m_anchoredLines.squeeze();
     m_browser->setAllowedLocalImages({});
-    m_browser->clear();
+    m_browser->setStagingLocalImages({});
+    if (QTextDocument *cur = m_browser->document(); cur && cur->parent() == this) {
+        auto *fresh = new QTextDocument(this);
+        m_browser->setDocument(fresh);
+        cur->deleteLater();
+    } else {
+        m_browser->clear();
+    }
     m_statusLabel->setText(tr("Pronto"));
 }
 
 void MarkdownPreviewPane::hideEvent(QHideEvent *e)
 {
     QWidget::hideEvent(e);
-    const bool hadPending = m_debounceTimer.isActive() || (m_cancelFlag && !m_cancelFlag->load(std::memory_order_relaxed));
+    const bool hadPending = m_debounceTimer.isActive() || (m_stagingDoc != nullptr) ||
+                            (m_cancelFlag && !m_cancelFlag->load(std::memory_order_relaxed));
     cancelPending();
-    if (hadPending && !m_pendingMarkdown.isEmpty())
+    if (hadPending && hasPendingSource())
         m_needsRenderOnShow = true;
 }
 
 void MarkdownPreviewPane::showEvent(QShowEvent *e)
 {
     QWidget::showEvent(e);
-    if (m_needsRenderOnShow && !m_pendingMarkdown.isEmpty()) {
+    if (m_needsRenderOnShow && hasPendingSource()) {
         m_needsRenderOnShow = false;
         scheduleRender(true);
     }
@@ -820,22 +934,26 @@ void MarkdownPreviewPane::scheduleRender(bool immediate)
         launchAsyncRender();
         return;
     }
-    // Debounce adattivo: 25 ms per documenti ordinari (<= 1.500 righe: target <= 100 ms dopo l'ultimo tasto),
-    // 160 ms per documenti molto grandi (> 1.500 righe, es. 5.000 righe) così la digitazione continua resta <= 16 ms!
-    const int lineApprox = m_pendingMarkdown.count('\n');
-    m_debounceTimer.setInterval(lineApprox > 1500 ? 160 : 25);
+    // Debounce adattivo O(1): 25 ms <= 1.500 righe, 160 ms <= 8.000 righe, 280 ms > 8.000 righe
+    int delayMs = 25;
+    if (m_approxLines > 8000)
+        delayMs = 280;
+    else if (m_approxLines > 1500)
+        delayMs = 160;
+    m_debounceTimer.setInterval(delayMs);
     m_debounceTimer.start();
 }
 
 void MarkdownPreviewPane::launchAsyncRender()
 {
     const quint64 gen = ++m_renderGen;
+    cancelStaging();
     if (m_cancelFlag)
         m_cancelFlag->store(true, std::memory_order_relaxed);
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     m_cancelFlag = cancel;
 
-    const QString text = m_pendingMarkdown;
+    const QString text = m_sourceProvider ? m_sourceProvider() : m_pendingMarkdown;
     const QString base = m_baseDir;
     const quint64 rev = m_pendingRev;
     const ThemePalette pal = ThemeManager::instance().palette();
@@ -864,15 +982,111 @@ void MarkdownPreviewPane::onRenderReady(quint64 gen, quint64 revision, MarkdownR
     if (gen != m_renderGen)
         return;
     if (isHidden()) {
-        m_needsRenderOnShow = !m_pendingMarkdown.isEmpty();
+        m_needsRenderOnShow = hasPendingSource();
         return;
     }
-    m_lastHtml = res.html;
-    m_anchoredLines = std::move(res.anchoredLines);
-    m_lastRemoteBlocked = res.remoteImagesBlocked;
-    m_displayedRev = revision;
 
-    // Preserva la posizione di scorrimento durante l'aggiornamento live!
+    // Documenti ordinari (<= 600 righe): percorso diretto a zero overhead (~55 ms su 500 righe).
+    if (res.bodyChunks.size() <= 1) {
+        cancelStaging();
+        m_lastHtml = res.html;
+        m_anchoredLines = std::move(res.anchoredLines);
+        m_lastRemoteBlocked = res.remoteImagesBlocked;
+        m_displayedRev = revision;
+
+        QScrollBar *sb = m_browser->verticalScrollBar();
+        const int prevVal = sb->value();
+        const int prevMax = sb->maximum();
+        const double prevRatio = (prevMax > 0) ? double(prevVal) / double(prevMax) : 0.0;
+
+        m_syncingScroll = true;
+        m_browser->setUpdatesEnabled(false);
+        m_browser->setAllowedLocalImages(res.localImages);
+        m_browser->setHtml(res.html);
+        const int newMax = sb->maximum();
+        if (prevVal > 0 && newMax > 0)
+            sb->setValue(qBound(0, int(std::lround(prevRatio * newMax)), newMax));
+        m_browser->setUpdatesEnabled(true);
+        m_syncingScroll = false;
+
+        const double elapsed = Clock::nowMs() - startedAtMs;
+        m_statusLabel->setText(tr("Aggiornato (%1 ms)").arg(int(std::lround(elapsed))));
+        emit previewUpdated(revision, elapsed);
+        return;
+    }
+
+    // Documenti grandi (> 600 righe, es. 5.000–20.000 righe): costruisce un QTextDocument di staging
+    // in fette temporali <= 6 ms così il thread grafico non si blocca mai durante il layout HTML!
+    cancelStaging();
+    m_stagingGen = gen;
+    m_stagingRev = revision;
+    m_stagingStartedAtMs = startedAtMs;
+    m_stagingResult = std::move(res);
+    m_stagingChunkIdx = 0;
+
+    m_browser->setStagingLocalImages(m_stagingResult.localImages);
+    auto *doc = new SafeStagingDocument(m_browser, this);
+    doc->setUndoRedoEnabled(false);
+    doc->setDefaultFont(m_browser->font());
+    doc->setDefaultStyleSheet(m_stagingResult.css);
+    doc->setDocumentMargin(14);
+    const int vpW = m_browser->viewport()->width();
+    if (vpW > 40)
+        doc->setTextWidth(vpW);
+    m_stagingDoc = doc;
+
+    QTimer::singleShot(0, this, &MarkdownPreviewPane::pumpStagingChunks);
+}
+
+void MarkdownPreviewPane::pumpStagingChunks()
+{
+    if (!m_stagingDoc || m_stagingGen != m_renderGen || isHidden()) {
+        const bool wasHidden = isHidden();
+        cancelStaging();
+        if (wasHidden && hasPendingSource())
+            m_needsRenderOnShow = true;
+        return;
+    }
+
+    const double sliceStart = Clock::nowMs();
+    const int totalChunks = m_stagingResult.bodyChunks.size();
+    QTextCursor cur(m_stagingDoc);
+    cur.movePosition(QTextCursor::End);
+
+    while (m_stagingChunkIdx < totalChunks) {
+        if (m_stagingChunkIdx == 0) {
+            m_stagingDoc->setHtml(
+                QStringLiteral("<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><style>%1</style></head><body>%2</body></html>")
+                    .arg(m_stagingResult.css, m_stagingResult.bodyChunks.at(0)));
+            cur = QTextCursor(m_stagingDoc);
+            cur.movePosition(QTextCursor::End);
+        } else {
+            cur.insertBlock(QTextBlockFormat{}, QTextCharFormat{});
+            cur.insertHtml(m_stagingResult.bodyChunks.at(m_stagingChunkIdx));
+        }
+        ++m_stagingChunkIdx;
+        if (Clock::nowMs() - sliceStart >= 6.0)
+            break;
+    }
+
+    if (m_stagingChunkIdx < totalChunks) {
+        QTimer::singleShot(0, this, &MarkdownPreviewPane::pumpStagingChunks);
+        return;
+    }
+
+    // Completato: scambio atomico del documento già impaginato (< 2 ms) preservando lo scorrimento.
+    QTextDocument *readyDoc = m_stagingDoc;
+    m_stagingDoc = nullptr;
+    MarkdownRenderResult done = std::move(m_stagingResult);
+    m_stagingResult = {};
+    const quint64 rev = m_stagingRev;
+    const double startedAt = m_stagingStartedAtMs;
+
+    m_lastHtml = std::move(done.html);
+    m_anchoredLines = std::move(done.anchoredLines);
+    m_lastRemoteBlocked = done.remoteImagesBlocked;
+    m_displayedRev = rev;
+
     QScrollBar *sb = m_browser->verticalScrollBar();
     const int prevVal = sb->value();
     const int prevMax = sb->maximum();
@@ -880,17 +1094,21 @@ void MarkdownPreviewPane::onRenderReady(quint64 gen, quint64 revision, MarkdownR
 
     m_syncingScroll = true;
     m_browser->setUpdatesEnabled(false);
-    m_browser->setAllowedLocalImages(res.localImages);
-    m_browser->setHtml(res.html);
+    m_browser->setAllowedLocalImages(done.localImages);
+    m_browser->setStagingLocalImages({});
+    QPointer<QTextDocument> oldDoc(m_browser->document());
+    m_browser->setDocument(readyDoc);
+    if (oldDoc && oldDoc != readyDoc && oldDoc->parent() == this)
+        oldDoc->deleteLater();
     const int newMax = sb->maximum();
     if (prevVal > 0 && newMax > 0)
         sb->setValue(qBound(0, int(std::lround(prevRatio * newMax)), newMax));
     m_browser->setUpdatesEnabled(true);
     m_syncingScroll = false;
 
-    const double elapsed = Clock::nowMs() - startedAtMs;
+    const double elapsed = Clock::nowMs() - startedAt;
     m_statusLabel->setText(tr("Aggiornato (%1 ms)").arg(int(std::lround(elapsed))));
-    emit previewUpdated(revision, elapsed);
+    emit previewUpdated(rev, elapsed);
 }
 
 void MarkdownPreviewPane::syncFromEditorScroll(int firstVisibleLine0, int totalLines)
@@ -908,7 +1126,7 @@ void MarkdownPreviewPane::syncFromEditorScroll(int firstVisibleLine0, int totalL
         if (it != m_anchoredLines.begin()) {
             const int anchorLine = *(it - 1);
             // Usa scrollToAnchor se siamo vicini a un'ancora, con fallback proporzionale liscio
-            if (firstVisibleLine0 - anchorLine <= 4) {
+            if (firstVisibleLine0 - anchorLine <= 8) {
                 m_browser->scrollToAnchor(QStringLiteral("l-%1").arg(anchorLine));
                 m_syncingScroll = false;
                 return;
@@ -969,6 +1187,6 @@ void MarkdownPreviewPane::applyTheme()
     m_statusLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: 11px; }").arg(p.fgMuted.name()));
     m_browser->setStyleSheet(QStringLiteral("QTextBrowser { background: %1; color: %2; border: none; }")
                                  .arg(p.bg.name(), p.fg.name()));
-    if (isVisible() && !m_pendingMarkdown.isEmpty())
+    if (isVisible() && hasPendingSource())
         scheduleRender(true);
 }

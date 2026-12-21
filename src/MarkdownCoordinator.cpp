@@ -66,7 +66,9 @@ void MarkdownCoordinator::syncForDoc(const DocumentRecord *doc, bool immediate)
     MarkdownPreviewPane *p = ensurePane();
     const QString fallbackDir = m_fallbackBaseDir ? m_fallbackBaseDir() : QString();
     const QString baseDir = !doc->filePath.isEmpty() ? QFileInfo(doc->filePath).absolutePath() : fallbackDir;
-    p->setSource(doc->editor->text(), baseDir, doc->editor->revision(), immediate);
+    QPointer<LatexEditor> ed = doc->editor;
+    p->setDeferredSource([ed]() -> QString { return ed ? ed->text() : QString(); },
+                         ed->lines(), baseDir, ed->revision(), immediate);
 }
 
 void MarkdownCoordinator::attachEditorScroll(LatexEditor *ed)

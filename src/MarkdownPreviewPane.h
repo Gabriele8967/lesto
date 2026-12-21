@@ -17,9 +17,12 @@
 #include <memory>
 
 class QLabel;
+class QTextDocument;
 
 struct MarkdownRenderResult {
     QString html;
+    QString css;
+    QStringList bodyChunks;              // popolato per documenti grandi (> 600 righe) per inserimento incrementale
     QHash<QString, QString> localImages; // key ("localimg:0") -> percorso canonico locale
     QVector<int> anchoredLines;          // righe sorgente (0-based) con ancora "l-<N>"
     int remoteImagesBlocked = 0;
@@ -44,13 +47,13 @@ public:
     explicit SafeMarkdownBrowser(QWidget *parent = nullptr);
 
     void setAllowedLocalImages(const QHash<QString, QString> &map);
+    void setStagingLocalImages(const QHash<QString, QString> &map);
     int blockedNetworkRequestsForTest() const { return m_blockedNetworkCount; }
-
-protected:
     QVariant loadResource(int type, const QUrl &name) override;
 
 private:
     QHash<QString, QString> m_localImages;
+    QHash<QString, QString> m_stagingLocalImages;
     mutable int m_blockedNetworkCount = 0;
 };
 
@@ -62,6 +65,12 @@ public:
     ~MarkdownPreviewPane() override;
 
     void setSource(const QString &markdown, const QString &baseDir, quint64 revision, bool immediate = false);
+    // Percorso pigro: evita di copiare editor->text() ad ogni tasto durante la digitazione continua su file grandi.
+    void setDeferredSource(std::function<QString()> sourceProvider,
+                           int approxLineCount,
+                           const QString &baseDir,
+                           quint64 revision,
+                           bool immediate = false);
     void cancelPending();
     void clear();
     void syncFromEditorScroll(int firstVisibleLine0, int totalLines);
@@ -91,6 +100,9 @@ private:
     void scheduleRender(bool immediate);
     void launchAsyncRender();
     void onRenderReady(quint64 gen, quint64 revision, MarkdownRenderResult res, double startedAtMs);
+    void pumpStagingChunks();
+    void cancelStaging();
+    bool hasPendingSource() const;
     void onAnchorClicked(const QUrl &url);
 
     QWidget *m_header = nullptr;
@@ -99,12 +111,22 @@ private:
     SafeMarkdownBrowser *m_browser = nullptr;
 
     QString m_pendingMarkdown;
+    std::function<QString()> m_sourceProvider;
+    int m_approxLines = 0;
     QString m_baseDir;
     quint64 m_pendingRev = 0;
     quint64 m_displayedRev = 0;
     quint64 m_renderGen = 0;
     std::shared_ptr<std::atomic<bool>> m_cancelFlag;
     QTimer m_debounceTimer;
+
+    // Stato per costruzione incrementale del QTextDocument su file grandi (> 600 righe)
+    QTextDocument *m_stagingDoc = nullptr;
+    quint64 m_stagingGen = 0;
+    quint64 m_stagingRev = 0;
+    double m_stagingStartedAtMs = 0.0;
+    MarkdownRenderResult m_stagingResult;
+    int m_stagingChunkIdx = 0;
 
     QString m_lastHtml;
     QVector<int> m_anchoredLines;
