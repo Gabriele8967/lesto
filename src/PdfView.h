@@ -26,7 +26,8 @@ struct PdfSearchHit {
 class PdfRenderWorker : public QObject {
     Q_OBJECT
 public:
-    explicit PdfRenderWorker(std::shared_ptr<std::atomic<quint64>> generation);
+    explicit PdfRenderWorker(std::shared_ptr<std::atomic<quint64>> generation,
+                             std::shared_ptr<std::atomic<bool>> abortAll);
     ~PdfRenderWorker() override;
 
 public slots:
@@ -45,6 +46,7 @@ signals:
 private:
     QHash<int, QPdfDocument *> m_docs;
     std::shared_ptr<std::atomic<quint64>> m_generation;
+    std::shared_ptr<std::atomic<bool>> m_abortAll;
 };
 
 // Visualizzatore PDF: mantiene la pagina vecchia finché la nuova è pronta,
@@ -192,9 +194,10 @@ private:
     QPair<int, double> anchor() const;
     int scrollYFor(const Doc &doc, int page, double fraction) const;
 
-    QThread m_thread;
+    QThread *m_thread = nullptr;
     PdfRenderWorker *m_worker = nullptr;
     std::shared_ptr<std::atomic<quint64>> m_generation;
+    std::shared_ptr<std::atomic<bool>> m_abortAll;
 
     Doc m_cur;
     std::optional<Doc> m_next;

@@ -23,8 +23,9 @@ Q_DECLARE_METATYPE(std::shared_ptr<std::atomic<bool>>)
 
 // ---------------------------------------------------------------- lavoratore
 
-PdfRenderWorker::PdfRenderWorker(std::shared_ptr<std::atomic<quint64>> generation)
-    : m_generation(std::move(generation))
+PdfRenderWorker::PdfRenderWorker(std::shared_ptr<std::atomic<quint64>> generation,
+                                 std::shared_ptr<std::atomic<bool>> abortAll)
+    : m_generation(std::move(generation)), m_abortAll(std::move(abortAll))
 {
 }
 
@@ -35,6 +36,8 @@ PdfRenderWorker::~PdfRenderWorker()
 
 void PdfRenderWorker::open(int docId, const QString &path, const QString &password)
 {
+    if (m_abortAll && m_abortAll->load(std::memory_order_relaxed))
+        return;
     const double t0 = Clock::nowMs();
     auto *doc = new QPdfDocument(this);
     if (!password.isEmpty())
@@ -75,7 +78,8 @@ void PdfRenderWorker::open(int docId, const QString &path, const QString &passwo
 
 void PdfRenderWorker::render(int docId, int page, QSize pixelSize, quint64 generation)
 {
-    if (generation < m_generation->load(std::memory_order_relaxed))
+    if ((m_abortAll && m_abortAll->load(std::memory_order_relaxed)) ||
+        generation < m_generation->load(std::memory_order_relaxed))
         return;
     QPdfDocument *doc = m_docs.value(docId);
     if (!doc)
@@ -102,7 +106,8 @@ void PdfRenderWorker::search(int docId,
     const int qLen = query.size();
     constexpr int kMaxHits = 5000;
     for (int p = 0; p < pages; ++p) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed))
+        if ((m_abortAll && m_abortAll->load(std::memory_order_relaxed)) ||
+            (cancelFlag && cancelFlag->load(std::memory_order_relaxed)))
             return;
         const QString pageText = doc->getAllText(p).text();
         if (pageText.isEmpty())
@@ -152,6 +157,8 @@ void PdfRenderWorker::selectText(int docId, quint64 selGen, int page, QPointF st
             int i = 0;
             const int n = all.size();
             while (i < n) {
+                if (m_abortAll && m_abortAll->load(std::memory_order_relaxed))
+                    return;
                 while (i < n && all.at(i).isSpace())
                     ++i;
                 if (i >= n)
@@ -186,7 +193,9 @@ void PdfRenderWorker::close(int docId)
 // ---------------------------------------------------------------- vista
 
 PdfView::PdfView(QWidget *parent)
-    : QAbstractScrollArea(parent), m_generation(std::make_shared<std::atomic<quint64>>(1))
+    : QAbstractScrollArea(parent),
+      m_generation(std::make_shared<std::atomic<quint64>>(1)),
+      m_abortAll(std::make_shared<std::atomic<bool>>(false))
 {
     qRegisterMetaType<QVector<PdfSearchHit>>();
     qRegisterMetaType<QList<QPolygonF>>();
@@ -209,29 +218,41 @@ PdfView::PdfView(QWidget *parent)
     m_selThrottle.setSingleShot(true);
     m_selThrottle.setInterval(25);
     connect(&m_selThrottle, &QTimer::timeout, this, [this] {
-        if (m_selecting && m_selPage >= 0)
+        if (m_selecting && m_selPage >= 0 && m_selPage < m_cur.sizes.size())
             requestSelectionAt(m_selPage, m_selStartPt, m_selEndPt);
     });
 
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, &PdfView::applyTheme);
 
-    m_worker = new PdfRenderWorker(m_generation);
-    m_worker->moveToThread(&m_thread);
-    connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
+    m_thread = new QThread;
+    m_worker = new PdfRenderWorker(m_generation, m_abortAll);
+    m_worker->moveToThread(m_thread);
+    connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
     connect(m_worker, &PdfRenderWorker::opened, this, &PdfView::onOpened);
     connect(m_worker, &PdfRenderWorker::rendered, this, &PdfView::onRendered);
     connect(m_worker, &PdfRenderWorker::searchCompleted, this, &PdfView::onSearchCompleted);
     connect(m_worker, &PdfRenderWorker::textSelected, this, &PdfView::onTextSelected);
-    m_thread.setObjectName("pdf-render");
-    m_thread.start();
+    m_thread->setObjectName("pdf-render");
+    m_thread->start();
 }
 
 PdfView::~PdfView()
 {
+    if (m_abortAll)
+        m_abortAll->store(true, std::memory_order_relaxed);
     if (m_searchCancel)
         m_searchCancel->store(true, std::memory_order_relaxed);
-    m_thread.quit();
-    m_thread.wait();
+    if (m_worker)
+        m_worker->disconnect(this);
+    if (m_thread) {
+        m_thread->quit();
+        // Attesa breve e limitata: se il worker è in una chiamata PDFium lenta, si pulisce da solo
+        // su finished -> deleteLater() senza mai bloccare la chiusura della scheda nella GUI!
+        m_thread->wait(20);
+        m_thread = nullptr;
+    }
+    m_worker = nullptr;
 }
 
 void PdfView::applyTheme()
@@ -491,6 +512,14 @@ void PdfView::maybeSwap()
         if (it == m_next->images.constEnd() || it->size() != pixelSizeFor(*m_next, p))
             return;
     }
+    // Prima dello swap azzera selezione, drag e generazione così Copia non restituisce MAI testo
+    // della revisione precedente e un drag non può indicizzare pagine inesistenti!
+    m_selThrottle.stop();
+    ++m_selGen;
+    m_selecting = false;
+    m_selPage = -1;
+    clearSelection();
+
     const int oldId = m_cur.id;
     m_cur = std::move(*m_next);
     m_next.reset();
@@ -1076,7 +1105,7 @@ void PdfView::mousePressEvent(QMouseEvent *e)
 
 void PdfView::mouseMoveEvent(QMouseEvent *e)
 {
-    if (m_selecting && m_textSelectionEnabled && m_cur.id && m_selPage >= 0) {
+    if (m_selecting && m_textSelectionEnabled && m_cur.id && m_selPage >= 0 && m_selPage < m_cur.sizes.size()) {
         const QRectF r = pageRect(m_cur, m_selPage);
         const double cx = e->position().x() + horizontalScrollBar()->value();
         const double cy = e->position().y() + verticalScrollBar()->value();
@@ -1095,7 +1124,7 @@ void PdfView::mouseReleaseEvent(QMouseEvent *e)
     if (m_selecting && e->button() == Qt::LeftButton) {
         m_selecting = false;
         m_selThrottle.stop();
-        if (m_cur.id && m_selPage >= 0) {
+        if (m_cur.id && m_selPage >= 0 && m_selPage < m_cur.sizes.size()) {
             const QRectF r = pageRect(m_cur, m_selPage);
             const double cx = e->position().x() + horizontalScrollBar()->value();
             const double cy = e->position().y() + verticalScrollBar()->value();

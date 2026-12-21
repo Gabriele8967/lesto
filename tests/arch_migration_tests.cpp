@@ -110,15 +110,21 @@ private slots:
         win.resize(1000, 700);
         win.show();
         QVERIFY(QTest::qWaitForWindowExposed(&win));
+        DocumentId expectedId = 0;
         bool loadCompleted = false;
         QObject::connect(win.documentController(), &DocumentController::documentLoadCompleted, &win,
-                         [&](DocumentId) { loadCompleted = true; });
+                         [&](DocumentId doneId) {
+                             if (expectedId != 0 && doneId == expectedId)
+                                 loadCompleted = true;
+                         });
         // Simula main.cpp: apre il file da riga di comando e recupera bozze
         win.openFile(file, true, false);
+        expectedId = win.activeTab() ? win.activeTab()->id : 0;
+        QVERIFY(expectedId != 0);
         win.recoverDraftsIfAny();
-        // Attende esplicitamente il completamento reale del caricamento asincrono dal disco!
+        // Attende esplicitamente il completamento reale del caricamento asincrono dal disco per quell'ID!
         QVERIFY2(spinUntil([&] { return loadCompleted; }, 5000),
-                 "Il caricamento asincrono dal disco non ha emesso documentLoadCompleted!");
+                 "Il caricamento asincrono dal disco non ha emesso documentLoadCompleted per il documento atteso!");
 
         QVERIFY(win.editor() != nullptr);
         QVERIFY2(win.editor()->text().contains("BOZZA_RECUPERATA_DOC1"),
@@ -428,25 +434,29 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(&win));
         win.editor()->setFocus();
 
-        // Digita un carattere ogni 250 ms per 5,75 s (23 battute: mai una pausa >= 800 ms)
+        // Digita un carattere ogni 250 ms (mai una pausa >= 800 ms) e misura QUANDO diventa leggibile
+        // la prima generazione valida su disco (deve avvenire entro max-wait 5 s + tolleranza I/O!).
+        writeBytes(SessionManager::instancesDir() + '/' + win.instanceId() + ".pid", "999998");
+        QElapsedTimer elapsed;
+        elapsed.start();
+        qint64 firstSavedAtMs = -1;
         for (int i = 0; i < 23; ++i) {
             QTest::keyClick(win.editor(), Qt::Key_A);
             QTest::qWait(250);
-        }
-
-        // Verifica non solo la presenza di file, ma che la bozza sia realmente caricabile e valida!
-        writeBytes(SessionManager::instancesDir() + '/' + win.instanceId() + ".pid", "999998");
-        const auto drafts = SessionManager::loadRecoverableDrafts(QStringLiteral("other-verifier-inst"));
-        bool validFound = false;
-        for (const auto &d : drafts) {
-            if (d.instanceId == win.instanceId() && d.generation > 0 && !d.contentSha256.isEmpty() &&
-                d.content.contains("aaaaaaaaaa")) {
-                validFound = true;
+            if (firstSavedAtMs < 0) {
+                const auto drafts = SessionManager::loadRecoverableDrafts(QStringLiteral("other-verifier-inst"));
+                for (const auto &d : drafts) {
+                    if (d.instanceId == win.instanceId() && d.generation > 0 && !d.contentSha256.isEmpty() &&
+                        d.content.contains("aaaaaaaaaa")) {
+                        firstSavedAtMs = elapsed.elapsed();
+                        break;
+                    }
+                }
             }
         }
         SessionManager::clearAllDrafts();
-        QVERIFY2(validFound,
-                 "Nessuna bozza valida e caricabile salvata su disco durante 5,75 s di digitazione continua!");
+        QVERIFY2(firstSavedAtMs > 0 && firstSavedAtMs <= 5500,
+                 qPrintable(QStringLiteral("Prima bozza valida salvata a %1 ms (atteso <= 5500 ms)!").arg(firstSavedAtMs)));
     }
 
     // #13: Rinominare un file con modifiche non salvate deve aggiornare subito i metadati della bozza e la sessione!
@@ -1140,6 +1150,9 @@ private slots:
     void explorer24_largeTreeRefreshNonBlocking()
     {
         QTemporaryDir dir;
+        QDir().mkpath(dir.path() + QStringLiteral("/cartella_espansa"));
+        for (int i = 0; i < 20; ++i)
+            writeBytes(dir.path() + QStringLiteral("/cartella_espansa/sotto_%1.txt").arg(i), "x\n");
         for (int i = 0; i < 2500; ++i) {
             const QString p = dir.path() + QStringLiteral("/file_%1.txt").arg(i, 4, 10, QLatin1Char('0'));
             QFile f(p);
@@ -1179,12 +1192,28 @@ private slots:
                                 .arg(immediateCount)
                                 .arg(syncMs)));
         QVERIFY2(syncMs < 20, qPrintable(QStringLiteral("setRootPath() ha bloccato la GUI per %1 ms!").arg(syncMs)));
-        QVERIFY2(spinUntil([&] { return finished && explorer.tree()->topLevelItemCount() == 2500; }, 8000),
-                 qPrintable(QStringLiteral("Popolamento a lotti incompleto: %1/2500")
+        QVERIFY2(spinUntil([&] { return finished && explorer.tree()->topLevelItemCount() == 2501; }, 8000),
+                 qPrintable(QStringLiteral("Popolamento a lotti incompleto: %1/2501")
                                 .arg(explorer.tree()->topLevelItemCount())));
+
+        // Espande la cartella e misura anche il SECONDO refresh su albero pieno ed espanso (#24),
+        // lasciando il watchdog attivo per alcuni tick DOPO refreshFinished (copre distruzione/ripristino)!
+        QTreeWidgetItem *folderItem = explorer.tree()->topLevelItem(0);
+        QVERIFY(folderItem && folderItem->text(0) == QLatin1String("cartella_espansa"));
+        folderItem->setExpanded(true);
+        QVERIFY(spinUntil([&] { return folderItem->childCount() == 20; }, 3000));
+
+        finished = false;
+        maxGapMs = 0;
+        tickCount = 0;
+        tickTimer.restart();
+        explorer.refresh();
+        QVERIFY(spinUntil([&] { return finished && explorer.tree()->topLevelItemCount() == 2501; }, 8000));
+        const int ticksAtFinish = tickCount;
+        QVERIFY(spinUntil([&] { return tickCount >= ticksAtFinish + 4; }, 2000));
         watchdog.stop();
-        QVERIFY2(tickCount > 0 && maxGapMs < 50,
-                 qPrintable(QStringLiteral("Il popolamento dell'albero ha bloccato il ciclo eventi GUI per %1 ms (ticks=%2)!")
+        QVERIFY2(maxGapMs < 50,
+                 qPrintable(QStringLiteral("Il secondo refresh su albero pieno ed espanso ha bloccato la GUI per %1 ms (ticks=%2)!")
                                 .arg(maxGapMs)
                                 .arg(tickCount)));
 

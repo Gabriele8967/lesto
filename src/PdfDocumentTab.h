@@ -63,6 +63,8 @@ protected:
 
 private:
     void watchPath();
+    bool hasDiskFileChanged() const;
+    void recordLoadedFileStat();
     void updatePageControls(int page0, int totalPages);
     void updateZoomLabel(double zoom);
     void updateSearchCount(int currentIdx, int total);
@@ -73,6 +75,9 @@ private:
     QString m_password;
     QString m_lastError;
     quint64 m_rev = 0;
+    qint64 m_loadedSize = -1;
+    qint64 m_loadedMtimeNs = 0;
+    quint64 m_loadedInode = 0;
 
     QWidget *m_toolbar = nullptr;
     QSpinBox *m_pageSpin = nullptr;

@@ -216,6 +216,8 @@ FileExplorer::~FileExplorer()
     // #24: sgancia la chiusura dalle scansioni pendenti (mai waitForDone() bloccante nel distruttore!)
     ++m_treeGen;
     m_pendingBatches.clear();
+    qDeleteAll(m_garbageItems);
+    m_garbageItems.clear();
     if (m_cancelFlag)
         m_cancelFlag->store(true, std::memory_order_relaxed);
 }
@@ -420,6 +422,34 @@ QTreeWidgetItem *FileExplorer::findItemByPath(const QString &absPath) const
     return m_itemByPath.value(absPath, nullptr);
 }
 
+void FileExplorer::scheduleGarbageDrain(QList<QTreeWidgetItem *> items)
+{
+    if (items.isEmpty())
+        return;
+    m_garbageItems.append(items);
+    if (!m_garbageDrainScheduled) {
+        m_garbageDrainScheduled = true;
+        QTimer::singleShot(0, this, &FileExplorer::drainGarbageItems);
+    }
+}
+
+void FileExplorer::drainGarbageItems()
+{
+    m_garbageDrainScheduled = false;
+    constexpr double kBudgetMs = 4.0;
+    const double t0 = Clock::nowMs();
+    int deleted = 0;
+    while (!m_garbageItems.isEmpty()) {
+        delete m_garbageItems.takeLast();
+        if ((++deleted & 0x3F) == 0 && (Clock::nowMs() - t0) >= kBudgetMs)
+            break;
+    }
+    if (!m_garbageItems.isEmpty()) {
+        m_garbageDrainScheduled = true;
+        QTimer::singleShot(0, this, &FileExplorer::drainGarbageItems);
+    }
+}
+
 void FileExplorer::enqueueBatchJob(BatchJob job)
 {
     m_pendingBatches.push_back(std::move(job));
@@ -459,14 +489,17 @@ void FileExplorer::processNextBatchChunk()
 
         m_tree->setUpdatesEnabled(false);
         if (!job.cleared) {
+            // #24: stacca i vecchi elementi in un colpo O(1) sul modello e li distrugge a lotti asincroni
+            // fuori dal tick corrente, evitando blocchi GUI sul secondo refresh di alberi grandi!
             if (!parentItem) {
-                m_tree->clear();
+                QList<QTreeWidgetItem *> old = m_tree->invisibleRootItem()->takeChildren();
                 m_itemByPath.clear();
+                scheduleGarbageDrain(std::move(old));
             } else {
-                const QList<QTreeWidgetItem *> old = parentItem->takeChildren();
+                QList<QTreeWidgetItem *> old = parentItem->takeChildren();
                 for (QTreeWidgetItem *ch : old)
                     unregisterSubtree(ch);
-                qDeleteAll(old);
+                scheduleGarbageDrain(std::move(old));
             }
             job.cleared = true;
         }
@@ -514,11 +547,17 @@ void FileExplorer::processNextBatchChunk()
         const QString selectAfter = job.selectAfter;
         m_pendingBatches.removeFirst();
 
+        // #24: ripristina le cartelle espanse in O(|m_wantedExpanded|) tramite m_itemByPath
+        // invece di scandire tutti i N figli dell'albero in un solo turno GUI!
         if (!m_wantedExpanded.isEmpty()) {
-            const int count = parentItem ? parentItem->childCount() : m_tree->topLevelItemCount();
-            for (int i = 0; i < count; ++i) {
-                QTreeWidgetItem *ch = parentItem ? parentItem->child(i) : m_tree->topLevelItem(i);
-                applyExpanded(ch, m_wantedExpanded);
+            const QSet<QString> wantedCopy = m_wantedExpanded;
+            for (const QString &absWanted : wantedCopy) {
+                QTreeWidgetItem *it = findItemByPath(absWanted);
+                if (it && it->data(0, kIsDirRole).toBool() && !it->isExpanded()) {
+                    const bool belongsHere = parentItem ? (it->parent() == parentItem) : (it->parent() == nullptr);
+                    if (belongsHere)
+                        it->setExpanded(true);
+                }
             }
         }
         if (!selectAfter.isEmpty()) {

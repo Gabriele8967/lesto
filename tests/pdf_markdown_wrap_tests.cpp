@@ -231,20 +231,50 @@ private slots:
             QVERIFY2(QApplication::clipboard()->text().contains(QStringLiteral("Lesto")),
                      qPrintable("Testo copiato dal PDF: " + QApplication::clipboard()->text()));
 
-            // Salto a pagina 50 + zoom 1.35 + ricarica su modifica disco mantenendo posizione e zoom!
+            // Salto a pagina 50 + zoom 1.35 + ricarica AUTOMATICA dal watcher (senza reloadFromDisk() diretto!)
+            // verificando anche che la selezione precedente venga azzerata al cambio revisione!
+            QVERIFY(pdfTab->pdfView()->hasSelection());
             pdfTab->pdfView()->setZoomFactor(1.35);
             pdfTab->pdfView()->scrollToPage(50, 0.0);
             QVERIFY(spinUntil([&] { return pdfTab->currentPage() == 50 && pdfTab->pdfView()->visiblePagesReady(); }, 5000));
 
+            // Creare un file vicino nella stessa directory NON deve ricaricare il PDF!
+            const quint64 revBeforeNeighbor = pdfTab->pdfView()->displayedRevision();
+            writeFile(proj.path() + QStringLiteral("/vicino_estraneo.txt"), "non tocca il pdf\n");
+            QTest::qWait(350);
+            QCOMPARE(pdfTab->pdfView()->displayedRevision(), revBeforeNeighbor);
+
+            // Sostituzione reale del PDF su disco -> il watcher deve rilevarla automaticamente!
             const quint64 revBefore = pdfTab->pdfView()->displayedRevision();
             const QString tmpNew = proj.path() + "/tmp_reload.pdf";
             QVERIFY(generateMultiPagePdf(tmpNew, 220, QStringLiteral("AGGIORNATO")));
             QFile::remove(bigPdf);
             QVERIFY(QFile::rename(tmpNew, bigPdf));
-            pdfTab->reloadFromDisk();
-            QVERIFY(spinUntil([&] { return pdfTab->pdfView()->displayedRevision() > revBefore; }, 8000));
+            QVERIFY2(spinUntil([&] { return pdfTab->pdfView()->displayedRevision() > revBefore; }, 8000),
+                     "Il watcher di PdfDocumentTab non ha ricaricato automaticamente il PDF modificato su disco!");
             QCOMPARE(pdfTab->currentPage(), 50);
             QVERIFY(qAbs(pdfTab->zoomFactor() - 1.35) < 0.05);
+            QVERIFY2(!pdfTab->pdfView()->hasSelection(),
+                     "La selezione testo della vecchia revisione PDF è sopravvissuta allo swap!");
+
+            // Reload fallito sopra una revisione valida -> banner errore visibile sopra la vecchia pagina!
+            const QByteArray backupGoodPdf = [&] {
+                QFile f(bigPdf);
+                return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+            }();
+            QSignalSpy failReloadSpy(pdfTab, &PdfDocumentTab::loadErrorOccurred);
+            writeFile(bigPdf, "%PDF-1.7 troncato_corrotto");
+            QVERIFY2(spinUntil([&] { return failReloadSpy.count() >= 1; }, 6000),
+                     "Reload fallito su PDF troncato non ha emesso loadErrorOccurred!");
+            QVERIFY2(pdfTab->errorBannerWidget() && pdfTab->errorBannerWidget()->isVisible(),
+                     "Un reload PDF fallito deve mostrare un banner errore persistente sopra la vecchia pagina!");
+            // Ripristina il PDF valido per il salvataggio sessione
+            const quint64 revBeforeRestore = pdfTab->pdfView()->displayedRevision();
+            writeFile(bigPdf, backupGoodPdf);
+            QVERIFY(spinUntil([&] {
+                return pdfTab->pdfView()->displayedRevision() > revBeforeRestore &&
+                       !pdfTab->errorBannerWidget()->isVisible();
+            }, 8000));
 
             // Salva sessione (pagina 50, zoom 1.35) prima di aprire altri file
             win.persistSession();
@@ -263,14 +293,17 @@ private slots:
                          corruptTab->lastError().contains(QStringLiteral("valido"), Qt::CaseInsensitive),
                      qPrintable("Errore PDF corrotto: " + corruptTab->lastError()));
 
-            // 1d) PDF con password: prima prompt password, password sbagliata rifiutata, password giusta apre!
+            // 1d) PDF con password: prima prompt password, password sbagliata segnala errore identificato, password giusta apre!
             if (hasEncryptedPdf) {
                 win.openFile(lockedPdf, true, false);
                 PdfDocumentTab *pwdTab = win.activePdfTab();
                 QVERIFY(pwdTab != nullptr);
                 QVERIFY(spinUntil([&] { return pwdTab->isPasswordPromptVisible(); }, 5000));
+                QSignalSpy pwdErrSpy(pwdTab, &PdfDocumentTab::loadErrorOccurred);
                 pwdTab->submitPassword(QStringLiteral("sbagliata"));
-                QTest::qWait(250);
+                QVERIFY2(spinUntil([&] { return pwdErrSpy.count() >= 1; }, 5000),
+                         "Il tentativo con password errata non ha emesso loadErrorOccurred!");
+                QVERIFY(pwdErrSpy.last().at(2).toBool()); // passwordRequired == true
                 QVERIFY(!pwdTab->pdfView()->hasDocument());
                 QVERIFY(pwdTab->isPasswordPromptVisible());
                 pwdTab->submitPassword(QStringLiteral("lesto123"));

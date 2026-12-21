@@ -18,6 +18,7 @@
 #include <QVBoxLayout>
 
 #include <cmath>
+#include <sys/stat.h>
 
 namespace {
 
@@ -273,12 +274,15 @@ PdfDocumentTab::PdfDocumentTab(const QString &filePath, bool detectedByContent, 
 
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this](const QString &) {
         watchPath();
-        m_reloadDebounce.start();
+        if (hasDiskFileChanged())
+            m_reloadDebounce.start();
     });
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &) {
         if (QFileInfo::exists(m_filePath)) {
             watchPath();
-            m_reloadDebounce.start();
+            // Ricarica SOLO se il PDF stesso è cambiato (mai per file vicini nella stessa cartella!)
+            if (hasDiskFileChanged())
+                m_reloadDebounce.start();
         }
     });
 
@@ -338,10 +342,38 @@ bool PdfDocumentTab::fitWidth() const
     return m_pdf ? m_pdf->fitWidth() : true;
 }
 
+bool PdfDocumentTab::hasDiskFileChanged() const
+{
+    if (m_filePath.isEmpty())
+        return false;
+    struct stat st {};
+    if (::stat(QFile::encodeName(m_filePath).constData(), &st) != 0)
+        return true;
+    const qint64 mtimeNs = qint64(st.st_mtim.tv_sec) * 1000000000LL + qint64(st.st_mtim.tv_nsec);
+    return m_loadedSize != qint64(st.st_size) || m_loadedMtimeNs != mtimeNs ||
+           m_loadedInode != quint64(st.st_ino);
+}
+
+void PdfDocumentTab::recordLoadedFileStat()
+{
+    m_loadedSize = -1;
+    m_loadedMtimeNs = 0;
+    m_loadedInode = 0;
+    if (m_filePath.isEmpty())
+        return;
+    struct stat st {};
+    if (::stat(QFile::encodeName(m_filePath).constData(), &st) == 0) {
+        m_loadedSize = qint64(st.st_size);
+        m_loadedMtimeNs = qint64(st.st_mtim.tv_sec) * 1000000000LL + qint64(st.st_mtim.tv_nsec);
+        m_loadedInode = quint64(st.st_ino);
+    }
+}
+
 void PdfDocumentTab::reloadFromDisk()
 {
     if (m_filePath.isEmpty() || !m_pdf)
         return;
+    recordLoadedFileStat();
     m_pdf->showRevision(m_filePath, ++m_rev, 0.0, 0, m_password);
 }
 

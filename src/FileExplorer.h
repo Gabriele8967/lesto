@@ -106,6 +106,8 @@ private:
                                 const QString &selectAfter = {});
     void enqueueBatchJob(BatchJob job);
     void processNextBatchChunk();
+    void scheduleGarbageDrain(QList<QTreeWidgetItem *> items);
+    void drainGarbageItems();
     void unregisterSubtree(QTreeWidgetItem *item);
     QTreeWidgetItem *findItemByPath(const QString &absPath) const;
     void onItemExpanded(QTreeWidgetItem *item);
@@ -128,6 +130,8 @@ private:
     std::shared_ptr<std::atomic<bool>> m_cancelFlag;
     QVector<BatchJob> m_pendingBatches;
     bool m_batchScheduled = false;
+    QList<QTreeWidgetItem *> m_garbageItems;
+    bool m_garbageDrainScheduled = false;
     QSet<QString> m_wantedExpanded;
     QHash<QString, QTreeWidgetItem *> m_itemByPath;
 
