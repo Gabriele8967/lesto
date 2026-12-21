@@ -491,6 +491,12 @@ void LatexEditor::setUtf8Text(const QByteArray &utf8, bool markModified)
     const bool wasRo = isReadOnly();
     if (wasRo)
         sci(SCI_SETREADONLY, 0);
+    // Su file grandi (> 64 KB) con a capo automatico attivo, disabilitare temporaneamente il wrap
+    // durante SCI_SETTEXT evita che Scintilla misuri tutte le 20.000 righe sincronamente in un blocco
+    // da ~460 ms: riattivandolo subito dopo, Scintilla avvolge in modo incrementale sui tick idle (~13 ms)!
+    const long prevWrap = (m_wordWrapEnabled && utf8.size() > 65536) ? sci(SCI_GETWRAPMODE) : long(SC_WRAP_NONE);
+    if (prevWrap != SC_WRAP_NONE)
+        sci(SCI_SETWRAPMODE, SC_WRAP_NONE);
     if (!markModified) {
         sci(SCI_SETUNDOCOLLECTION, 0);
         SendScintilla(SCI_SETTEXT, static_cast<unsigned long>(0), utf8.constData());
@@ -503,6 +509,8 @@ void LatexEditor::setUtf8Text(const QByteArray &utf8, bool markModified)
         sci(SCI_SETUNDOCOLLECTION, 1);
         SendScintilla(SCI_SETTEXT, static_cast<unsigned long>(0), utf8.constData());
     }
+    if (prevWrap != SC_WRAP_NONE)
+        sci(SCI_SETWRAPMODE, prevWrap);
     if (wasRo)
         sci(SCI_SETREADONLY, 1);
 }

@@ -898,6 +898,7 @@ void MarkdownPreviewPane::clear()
     m_anchoredLines.squeeze();
     m_browser->setAllowedLocalImages({});
     m_browser->setStagingLocalImages({});
+    m_browser->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     if (QTextDocument *cur = m_browser->document(); cur && cur->parent() == this) {
         auto *fresh = new QTextDocument(this);
         m_browser->setDocument(fresh);
@@ -989,6 +990,7 @@ void MarkdownPreviewPane::onRenderReady(quint64 gen, quint64 revision, MarkdownR
     // Documenti ordinari (<= 600 righe): percorso diretto a zero overhead (~55 ms su 500 righe).
     if (res.bodyChunks.size() <= 1) {
         cancelStaging();
+        m_browser->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         m_lastHtml = res.html;
         m_anchoredLines = std::move(res.anchoredLines);
         m_lastRemoteBlocked = res.remoteImagesBlocked;
@@ -1024,6 +1026,9 @@ void MarkdownPreviewPane::onRenderReady(quint64 gen, quint64 revision, MarkdownR
     m_stagingResult = std::move(res);
     m_stagingChunkIdx = 0;
 
+    // Su documenti > 600 righe la barra verticale è sempre necessaria: fissarla prima dello staging
+    // impedisce a setDocument() di restringere il viewport e scatenare un re-layout sincrono dell'intero documento!
+    m_browser->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
     m_browser->setStagingLocalImages(m_stagingResult.localImages);
     auto *doc = new SafeStagingDocument(m_browser, this);
     doc->setUndoRedoEnabled(false);
