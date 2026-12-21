@@ -20,12 +20,21 @@
 class QLabel;
 class QTextDocument;
 
+struct MarkdownChunk {
+    int startLine0 = 0;           // prima riga sorgente (0-based) coperta dal blocco
+    int endLine0 = 0;             // ultima riga sorgente (0-based, inclusa)
+    quint64 contentHash = 0;      // hash FNV-1a 64-bit dell'HTML del chunk (diff O(1))
+    bool hasComplexContainer = false; // true se contiene table/ul/ol/blockquote
+    QString html;                 // HTML pulito senza <a name="..."> (evita O(N^2) in QTextFormatCollection)
+};
+
 struct MarkdownRenderResult {
     QString html;
     QString css;
-    QStringList bodyChunks;              // popolato per documenti grandi (> 600 righe) per inserimento incrementale
+    QVector<MarkdownChunk> chunks;
+    QHash<QString, int> headingSlugs;    // slug titolo -> prima riga sorgente (0-based)
     QHash<QString, QString> localImages; // key ("localimg:0") -> percorso canonico locale
-    QVector<int> anchoredLines;          // righe sorgente (0-based) con ancora "l-<N>"
+    int totalSourceLines = 0;
     int remoteImagesBlocked = 0;
 };
 
@@ -80,7 +89,7 @@ public:
                            const QString &allowedRootDir = {});
     void cancelPending();
     void clear();
-    void syncFromEditorScroll(int firstVisibleLine0, int totalLines);
+    void syncFromEditorScroll(int firstVisibleLine0, int totalLines, bool atBottom = false);
     void applyTheme();
 
     // Accessori e hook per test e benchmark
@@ -94,6 +103,9 @@ public:
     }
 
 signals:
+    // Emesso appena la parte visibile dell'anteprima è aggiornata sullo schermo.
+    void visiblePreviewUpdated(quint64 revision, double visibleMs);
+    // Emesso quando l'intero documento (incluso layout completo) è aggiornato.
     void previewUpdated(quint64 revision, double totalMs);
     void scrolledToFraction(double fraction);
     void localFileLinkClicked(const QString &absFilePath);
@@ -104,20 +116,34 @@ protected:
     void showEvent(QShowEvent *e) override;
 
 private:
-    void scheduleRender(bool immediate);
-    void launchAsyncRender();
-    void onRenderReady(quint64 gen, quint64 revision, MarkdownRenderResult res, double startedAtMs);
-    void pumpStagingChunks();
-    void cancelStaging();
-    bool hasPendingSource() const;
-    void onAnchorClicked(const QUrl &url);
-
     struct RenderJobOutput {
         quint64 gen = 0;
         quint64 rev = 0;
         double startedAtMs = 0.0;
         MarkdownRenderResult result;
     };
+
+    struct RenderedChunk {
+        int startLine0 = 0;
+        int endLine0 = 0;
+        quint64 contentHash = 0;
+        bool hasComplexContainer = false;
+        int firstBlock = 0;
+        int blockCount = 0;
+    };
+
+    void scheduleRender(bool immediate);
+    void launchAsyncRender();
+    void onRenderReady(quint64 gen, quint64 revision, MarkdownRenderResult res, double startedAtMs);
+    bool tryPatchInPlace(quint64 revision, MarkdownRenderResult &res, double startedAtMs);
+    void pumpStagingChunks();
+    void commitStagingDocument();
+    void pumpBackgroundLayout();
+    void cancelStaging();
+    void stopBackgroundLayout();
+    bool hasPendingSource() const;
+    void scrollToSourceLine(int line0, int totalLines, bool atBottom);
+    void onAnchorClicked(const QUrl &url);
 
     QWidget *m_header = nullptr;
     QLabel *m_titleLabel = nullptr;
@@ -136,16 +162,42 @@ private:
     QFutureWatcher<RenderJobOutput> m_renderWatcher;
     QTimer m_debounceTimer;
 
-    // Stato per costruzione incrementale del QTextDocument su file grandi (> 600 righe)
+    // Stato documento live per diff-patch in-place e sincronizzazione scorrimento O(log N)
+    bool m_renderedDocOwned = false;
+    QString m_renderedCss;
+    QVector<RenderedChunk> m_renderedChunks;
+    QHash<QString, int> m_headingSlugs;
+    int m_totalSourceLines = 0;
+
+    // Stato costruzione incrementale off-screen (fase 1: inserimento chunk <= 3,5 ms/fetta)
     QTextDocument *m_stagingDoc = nullptr;
     quint64 m_stagingGen = 0;
     quint64 m_stagingRev = 0;
     double m_stagingStartedAtMs = 0.0;
     MarkdownRenderResult m_stagingResult;
+    QVector<RenderedChunk> m_stagingChunks;
     int m_stagingChunkIdx = 0;
+    double m_stagingRestoreRatio = 0.0;
+    bool m_stagingRestoreAtBottom = false;
+    bool m_stagingRestoreScroll = false;
+
+    // Fase 2: completamento layout dei blocchi sul documento live a fette <= 3,5 ms
+    bool m_bgLayoutActive = false;
+    quint64 m_bgLayoutGen = 0;
+    quint64 m_bgLayoutRev = 0;
+    double m_bgLayoutStartedAtMs = 0.0;
+    int m_bgLayoutBlockIdx = 0;
+    bool m_bgRestoreScroll = false;
+    bool m_bgRestoreAtBottom = false;
+    double m_bgRestoreRatio = 0.0;
+
+    // Ultimo scorrimento dall'editor arrivato durante staging/render iniziale
+    bool m_pendingScrollValid = false;
+    int m_pendingScrollLine0 = 0;
+    int m_pendingScrollTotalLines = 0;
+    bool m_pendingScrollAtBottom = false;
 
     QString m_lastHtml;
-    QVector<int> m_anchoredLines;
     int m_lastRemoteBlocked = 0;
     bool m_syncingScroll = false;
     bool m_needsRenderOnShow = false;

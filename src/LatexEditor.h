@@ -87,6 +87,7 @@ public:
     void clearErrors();
     void goToLine(int line, int col = 0); // 1-based line, 0-based col
     int firstVisibleDocLine() const;
+    bool isScrolledToBottom() const;
     void scrollToDocLine(int line0);
 
     // Supporto Trova / Sostituisci (evidenziazione virtualizzata sulla sola viewport + 1 undo su Sostituisci tutto).

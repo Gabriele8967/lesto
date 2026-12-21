@@ -1690,6 +1690,18 @@ int LatexEditor::firstVisibleDocLine() const
     return qBound(0, int(sci(SCI_DOCLINEFROMVISIBLE, firstVis)), qMax(0, lines() - 1));
 }
 
+bool LatexEditor::isScrolledToBottom() const
+{
+    const int lineCount = lines();
+    if (lineCount <= 1)
+        return true;
+    const int firstVis = int(sci(SCI_GETFIRSTVISIBLELINE));
+    const int onScreen = qMax(1, int(sci(SCI_LINESONSCREEN)));
+    const int lastVis = int(sci(SCI_VISIBLEFROMDOCLINE, lineCount - 1)) +
+                        qMax(1, int(sci(SCI_WRAPCOUNT, lineCount - 1)));
+    return firstVis + onScreen >= lastVis;
+}
+
 void LatexEditor::scrollToDocLine(int line0)
 {
     const int l = qBound(0, line0, qMax(0, lines() - 1));

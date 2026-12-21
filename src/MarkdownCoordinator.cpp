@@ -86,7 +86,7 @@ void MarkdownCoordinator::attachEditorScroll(LatexEditor *ed)
         const DocumentRecord *cur = m_activeDoc ? m_activeDoc() : nullptr;
         if (!cur || cur->editor.data() != ed)
             return;
-        m_pane->syncFromEditorScroll(ed->firstVisibleDocLine(), ed->lines());
+        m_pane->syncFromEditorScroll(ed->firstVisibleDocLine(), ed->lines(), ed->isScrolledToBottom());
     });
 }
 

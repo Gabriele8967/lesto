@@ -627,6 +627,9 @@ int main(int argc, char **argv)
     std::vector<double> pdfCachedPageSwitchTimes;
     std::vector<double> md500UpdateTimes;
     std::vector<double> md5000TypingTimes;
+    std::vector<double> md5000SecVisTimes;
+    std::vector<double> md5000SecFullTimes;
+    std::vector<double> md5000SecGuiStallTimes;
     std::vector<double> wrap10kToggleTimes;
     {
         QTemporaryDir dDir;
@@ -771,6 +774,79 @@ int main(int argc, char **argv)
         win.closeTab(win.activeTabIndex());
         QCoreApplication::processEvents();
 
+        // 11f) Anteprima Markdown aggiornata su 5.000 sezioni (= 10.000 righe, ~350 KB, scenario m5/m6):
+        //      visibile <= 150 ms, documento completo <= 500 ms, pausa GUI max <= 16 ms (p95 & max).
+        const QString md5000SecPath = dDir.path() + QStringLiteral("/doc5000sec.md");
+        {
+            QStringList lines;
+            lines.reserve(5000);
+            for (int i = 0; i < 5000; ++i)
+                lines << QStringLiteral("## Sezione %1\nParagrafo con **testo** numero %1.").arg(i);
+            writeFile(md5000SecPath, lines.join('\n'));
+        }
+        win.openFile(md5000SecPath, true, false);
+        spinUntil([&] { return win.editor() && win.fileLoaded() && win.markdownPreview() && win.markdownPreview()->isVisible(); }, 5000);
+        MarkdownPreviewPane *mdSecPane = win.markdownPreview();
+        bool secVisDone = false;
+        bool secFullDone = false;
+        double secVisWall = -1.0;
+        double secT0 = 0.0;
+        auto cVis = QObject::connect(mdSecPane, &MarkdownPreviewPane::visiblePreviewUpdated, [&](quint64, double) {
+            if (!secVisDone) {
+                secVisDone = true;
+                secVisWall = Clock::nowMs() - secT0;
+            }
+        });
+        auto cFull = QObject::connect(mdSecPane, &MarkdownPreviewPane::previewUpdated, [&](quint64, double) {
+            secFullDone = true;
+        });
+        spinUntil([&] { return secFullDone; }, 5000);
+
+        LatexEditor *mdSecEd = win.editor();
+        mdSecEd->setFocus();
+        QCoreApplication::processEvents();
+        for (int i = 0; i < 20; ++i) {
+            if (i == 0) {
+                mdSecEd->setCursorPosition(0, 0);
+                mdSecEd->scrollToDocLine(0);
+                QCoreApplication::processEvents();
+            } else if (i == 10) {
+                const int lastLine = qMax(0, mdSecEd->lines() - 1);
+                mdSecEd->setCursorPosition(lastLine, mdSecEd->text(lastLine).size());
+                mdSecEd->scrollToDocLine(lastLine);
+                QCoreApplication::processEvents();
+            }
+            secVisDone = false;
+            secFullDone = false;
+            secVisWall = -1.0;
+            double lastTick = Clock::nowMs();
+            double maxGap = 0.0;
+            QTimer wd;
+            wd.setTimerType(Qt::PreciseTimer);
+            wd.setInterval(2);
+            QObject::connect(&wd, &QTimer::timeout, [&] {
+                const double now = Clock::nowMs();
+                const double gap = now - lastTick;
+                lastTick = now;
+                if (gap > maxGap)
+                    maxGap = gap;
+            });
+            wd.start();
+            secT0 = Clock::nowMs();
+            QTest::keyClick(mdSecEd, (i % 2 == 0) ? Qt::Key_X : Qt::Key_Backspace);
+            spinUntil([&] { return secFullDone; }, 5000);
+            const double fullWall = Clock::nowMs() - secT0;
+            wd.stop();
+            md5000SecVisTimes.push_back(secVisWall >= 0.0 ? secVisWall : fullWall);
+            md5000SecFullTimes.push_back(fullWall);
+            md5000SecGuiStallTimes.push_back(maxGap);
+        }
+        QObject::disconnect(cVis);
+        QObject::disconnect(cFull);
+        win.saveTab(win.activeTabIndex(), false);
+        win.closeTab(win.activeTabIndex());
+        QCoreApplication::processEvents();
+
         // 11e) Alt+Z (A capo automatico) su 10.000 righe
         const QString wrap10kPath = dDir.path() + QStringLiteral("/r10k.py");
         {
@@ -829,6 +905,9 @@ int main(int argc, char **argv)
            << fmtRow(QStringLiteral("Cambio pagina PDF già in cache"), computeStats(pdfCachedPageSwitchTimes), 16, failedThresholds)
            << fmtRow(QStringLiteral("Anteprima Markdown aggiornata (500 righe)"), computeStats(md500UpdateTimes), 100, failedThresholds)
            << fmtRow(QStringLiteral("Digitazione Markdown 5.000 righe con anteprima"), computeStats(md5000TypingTimes), 16, failedThresholds)
+           << fmtRow(QStringLiteral("Anteprima Markdown aggiornata (5.000 sezioni)"), computeStats(md5000SecVisTimes), 150, failedThresholds)
+           << fmtRow(QStringLiteral("Anteprima Markdown completa (5.000 sezioni)"), computeStats(md5000SecFullTimes), 500, failedThresholds)
+           << fmtRow(QStringLiteral("Anteprima Markdown 5.000 sezioni (pausa max GUI)"), computeStats(md5000SecGuiStallTimes), 16, failedThresholds)
            << fmtRow(QStringLiteral("Alt+Z a capo automatico (10.000 righe)"), computeStats(wrap10kToggleTimes), 100, failedThresholds)
            << ""
            << QStringLiteral("- Dettaglio anteprima LaTeX (mediana / p95): pausa `%1 / %2 ms`, pdfLaTeX `%3 / %4 ms`.")
