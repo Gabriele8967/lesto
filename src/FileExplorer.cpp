@@ -551,7 +551,10 @@ void FileExplorer::processNextBatchChunk()
         // invece di scandire tutti i N figli dell'albero in un solo turno GUI!
         if (!m_wantedExpanded.isEmpty()) {
             const QSet<QString> wantedCopy = m_wantedExpanded;
-            for (const QString &absWanted : wantedCopy) {
+            const QDir rootDir(m_rootPath);
+            for (const QString &relWanted : wantedCopy) {
+                const QString absWanted =
+                    QFileInfo(relWanted).isAbsolute() ? relWanted : QDir::cleanPath(rootDir.filePath(relWanted));
                 QTreeWidgetItem *it = findItemByPath(absWanted);
                 if (it && it->data(0, kIsDirRole).toBool() && !it->isExpanded()) {
                     const bool belongsHere = parentItem ? (it->parent() == parentItem) : (it->parent() == nullptr);
