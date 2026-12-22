@@ -22,6 +22,7 @@
 #include <QPdfDocument>
 #include <QPdfSelection>
 #include <QPdfWriter>
+#include <QElapsedTimer>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSignalSpy>
@@ -494,6 +495,107 @@ private slots:
         int line, col;
         win.editor()->getCursorPosition(&line, &col);
         QCOMPARE(line, 4);
+    }
+
+    void pdfClickLandsOnWord_data()
+    {
+        QTest::addColumn<QString>("word");   // parola cliccata nel PDF
+        QTest::addColumn<int>("occurrence"); // quale, contando nella pagina
+        QTest::addColumn<QString>("marker"); // testo del sorgente che comincia dove deve andare il cursore
+        QTest::newRow("prima parola") << "supponiamo" << 0 << "Supponiamo che";
+        QTest::newRow("legatura") << "finitezza" << 0 << "finitezza conta";
+        QTest::newRow("accento") << "perche" << 0 << "perché la";
+        QTest::newRow("ripetuta, prima") << "riga" << 0 << "riga del paragrafo";
+        QTest::newRow("ripetuta, seconda") << "riga" << 1 << "riga con";
+        QTest::newRow("ripetuta sulla stessa riga") << "uno" << 1 << "uno tre";
+        QTest::newRow("dentro un comando") << "appartenente" << 0 << "appartenente} al";
+        QTest::newRow("sezione") << "regolari" << 0 << "regolari}\\label";
+        QTest::newRow("equazione") << "mathrm" << 0 << "mathrm + 1";
+        QTest::newRow("altro file") << "capitolo" << 0 << "capitolo separato";
+    }
+
+    void pdfClickLandsOnWord()
+    {
+        QFETCH(QString, word);
+        QFETCH(int, occurrence);
+        QFETCH(QString, marker);
+        if (!SyncTexRunner::isAvailable())
+            QSKIP("synctex non installato");
+        const QByteArray body =
+            "\\section{Linguaggi regolari}\\label{sec:reg}\n"
+            "Supponiamo che $L_{PAL}$ sia regolare, perché la finitezza conta e % riga commentata\n"
+            "questa è la seconda riga del paragrafo con altre parole molto lunghe,\n"
+            "che continua nella terza riga con \\textbf{appartenente} al linguaggio.\n\n"
+            "Due uno due uno tre.\n\\begin{equation}\n  x = \\mathit{mathrm + 1}\n\\end{equation}\n";
+        QTemporaryDir dir;
+        const QString path = dir.filePath("main.tex");
+        QVERIFY(writeFile(dir.filePath("cap.tex"), "Un capitolo separato.\n"));
+        QVERIFY(writeFile(path, "\\documentclass{article}\n\\usepackage[T1]{fontenc}\n\\begin{document}\n" + body +
+                                    "\\input{cap}\n\\end{document}\n"));
+        MainWindow win;
+        win.openFolder(dir.path(), true);
+        openTex(win, path);
+        PdfView *view = win.pdfView();
+        QTRY_VERIFY_WITH_TIMEOUT(view->hasDocument(), 30000);
+        // Testo aggiunto dopo la compilazione: le righe di SyncTeX sono vecchie, la parola si trova lo stesso.
+        win.editor()->insertAt("% una\n% due\n% tre\n% quattro\n% cinque\n", 3, 0);
+        const QString edited = win.editor()->text();
+
+        QPdfDocument pdf;
+        QCOMPARE(pdf.load(win.lastResult().pdfPath), QPdfDocument::Error::None);
+        const QString text = pdf.getAllText(0).text();
+        QRectF box;
+        int seen = 0;
+        for (const auto &w : SyncTexRunner::pdfWords(text)) {
+            if (SyncTexRunner::plainWord(text.mid(w.first, w.second)) == word && seen++ == occurrence)
+                box = pdf.getSelectionAtIndex(0, w.first, w.second).boundingRectangle();
+        }
+        QVERIFY2(!box.isNull(), qPrintable(text));
+        const double scale = view->zoomFactor() * 96.0 / 72.0;
+        const double left = qMax(12.0, (view->viewport()->width() - pdf.pagePointSize(0).width() * scale) / 2);
+        const QPoint page = (box.center() * scale + QPointF(left, 12)).toPoint();
+        view->verticalScrollBar()->setValue(page.y() - view->viewport()->height() / 2);
+        const QPoint pos = page - QPoint(view->horizontalScrollBar()->value(), view->verticalScrollBar()->value());
+        QVERIFY(view->viewport()->rect().contains(pos));
+
+        // Trascinare non è cliccare.
+        QSignalSpy clicked(view, &PdfView::syncTexClicked);
+        QTest::mousePress(view->viewport(), Qt::LeftButton, Qt::NoModifier, pos);
+        QTest::mouseRelease(view->viewport(), Qt::LeftButton, Qt::NoModifier, pos + QPoint(0, 60));
+        QTest::qWait(60);
+        QCOMPARE(clicked.size(), 0);
+
+        QElapsedTimer timer;
+        timer.start();
+        QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, pos);
+        const bool other = word == "capitolo";
+        const auto landed = [&] {
+            LatexEditor *ed = win.editor();
+            if (!ed || (other && !ed->text().startsWith("Un capitolo")))
+                return false;
+            int line, col;
+            ed->getCursorPosition(&line, &col);
+            return ed->text(line).mid(col).startsWith(marker);
+        };
+        const bool ok = QTest::qWaitFor(landed, 5000);
+        int line, col;
+        win.editor()->getCursorPosition(&line, &col);
+        QVERIFY2(ok, qPrintable(QString("cursore a %1:%2 «%3»").arg(line + 1).arg(col).arg(win.editor()->text(line))));
+        qInfo("dal clic al cursore: %lld ms", timer.elapsed());
+        if (!other)
+            QCOMPARE(win.editor()->text(), edited);
+        QVERIFY(win.editor()->hasFocus() || !win.isActiveWindow());
+    }
+
+    void locateWordIgnoresUnrelatedMatches()
+    {
+        const QString src = "Teorema di prova.\n\n\n\n\n\n\n\nAltro testo qui.\n";
+        // Numero di pagina, o parola uguale ma lontana e in un altro contesto: resta la riga di SyncTeX.
+        QCOMPARE(SyncTexRunner::locateWord(src, 9, {"1", {"qui", "testo"}, {}}), -1);
+        QCOMPARE(SyncTexRunner::locateWord(src, 9, {"prova", {"pippo"}, {"pluto"}}), -1);
+        QCOMPARE(SyncTexRunner::locateWord(src, 9, {}), -1);
+        QCOMPARE(SyncTexRunner::locateWord("che $L_{PAL}$ sia", 1, {"lpal", {"che"}, {"sia"}}), 5);
+        QCOMPARE(SyncTexRunner::locateWord("la citt\\`a \\`e bella", 1, {"citta", {"la"}, {"e"}}), 3);
     }
 
     void findAndReplace()

@@ -1,5 +1,7 @@
 #include "SyncTex.h"
 
+#include "LatexContext.h"
+
 #include <QDir>
 #include <QFileInfo>
 #include <QProcess>
@@ -95,6 +97,108 @@ SyncTexInverseResult SyncTexRunner::parseEditOutput(const QString &stdoutText,
     res.line1Based = line;
     res.col0Based = col;
     return res;
+}
+
+QString SyncTexRunner::plainWord(const QString &raw)
+{
+    QString out;
+    for (const QChar c : raw.normalized(QString::NormalizationForm_KD)) {
+        if (c.isLetterOrNumber())
+            out += c.toLower();
+    }
+    return out;
+}
+
+QVector<QPair<int, int>> SyncTexRunner::pdfWords(const QString &pageText)
+{
+    // Una parola divisa a fine riga resta una sola; gli accenti possono essere glifi separati.
+    static const QRegularExpression re(QStringLiteral(
+        "[\\p{L}\\p{N}\\p{M}´`¨]+(?:[-\\x{2}\\x{ad}\\x{fffe}]\\s*[\\r\\n]+\\s*[\\p{L}\\p{M}´`¨]+)?"));
+    QVector<QPair<int, int>> out;
+    for (auto it = re.globalMatch(pageText); it.hasNext();) {
+        const auto m = it.next();
+        out.push_back({int(m.capturedStart()), int(m.capturedLength())});
+    }
+    return out;
+}
+
+int SyncTexRunner::locateWord(const QString &source, int line1Based, const PdfWordContext &context)
+{
+    if (context.word.isEmpty())
+        return -1;
+    // Stessa lunghezza dell'originale: le posizioni restano valide.
+    const QString text = LatexContext::withoutComments(source);
+    if (text.size() != source.size())
+        return -1;
+    struct Token {
+        QString word;
+        int pos;
+        int line;
+    };
+    QVector<Token> tokens;
+    static const QRegularExpression re(QStringLiteral(
+        "\\\\[A-Za-z]+\\*?|(?:[\\p{L}\\p{N}\\p{M}]|\\\\['`\"^~=.]\\{?\\\\?\\p{L}\\}?)+"));
+    int line = 1;
+    int scanned = 0;
+    for (auto it = re.globalMatch(text); it.hasNext();) {
+        const auto m = it.next();
+        const int pos = int(m.capturedStart());
+        for (; scanned < pos; ++scanned)
+            line += text.at(scanned) == QLatin1Char('\n');
+        const QString raw = m.captured();
+        if (raw.size() > 1 && raw.at(0) == QLatin1Char('\\') && raw.at(1).isLetter())
+            continue; // un comando non si legge nel PDF
+        tokens.push_back({plainWord(raw), pos, line});
+    }
+
+    constexpr int kNear = 4;  // parole vicine considerate per lato
+    constexpr int kReach = 7; // tra due parole del PDF il sorgente può averne altre (\label, \ref, ambienti)
+    const auto affinity = [&](int before, int after) {
+        int score = 0;
+        for (int k = 0; k < qMin(kNear, int(context.before.size())); ++k) {
+            for (int j = before; j >= qMax(0, before - kReach + 1); --j) {
+                if (tokens[j].word == context.before[k]) {
+                    score += kNear - k;
+                    break;
+                }
+            }
+        }
+        for (int k = 0; k < qMin(kNear, int(context.after.size())); ++k) {
+            for (int j = after; j < qMin(int(tokens.size()), after + kReach); ++j) {
+                if (tokens[j].word == context.after[k]) {
+                    score += kNear - k;
+                    break;
+                }
+            }
+        }
+        return score;
+    };
+    int best = -1;
+    double bestScore = 0;
+    const auto consider = [&](int target, int before, int after, bool exact) {
+        const int distance = qAbs(tokens[target].line - line1Based);
+        const int near = affinity(before, after);
+        // Lontano dalla riga indicata serve una prova forte: altrimenti è solo una parola uguale.
+        if ((distance > 3 && near < 11) || (!exact && near < 4))
+            return;
+        const double score = near - qMin(distance, 20) * 0.25;
+        if (best < 0 || score > bestScore) {
+            best = target;
+            bestScore = score;
+        }
+    };
+    for (int i = 0; i < tokens.size(); ++i) {
+        if (tokens[i].word == context.word)
+            consider(i, i - 1, i + 1, true);
+    }
+    if (best < 0) {
+        // Nel sorgente è scritta in altro modo (L_{PAL}, \alpha, una macro): sta subito dopo la precedente.
+        for (int i = 0; i + 1 < tokens.size(); ++i) {
+            if (!context.before.isEmpty() && tokens[i].word == context.before.first())
+                consider(i + 1, i, i + 1, false);
+        }
+    }
+    return best < 0 ? -1 : tokens[best].pos;
 }
 
 void SyncTexRunner::forwardSearch(const QString &projectDir,

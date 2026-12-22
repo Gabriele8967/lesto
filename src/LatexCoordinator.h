@@ -1,5 +1,7 @@
 #pragma once
 
+#include "SyncTex.h"
+
 #include "DocumentController.h"
 #include "PreviewController.h"
 
@@ -67,7 +69,7 @@ public:
 
     bool isSyncTexMapStale() const;
     void syncTexForwardAt(int line1Based, int col0Based, bool isAutomatic = false);
-    void syncTexInverseAt(int page1Based, double xPt, double yPt);
+    void syncTexInverseAt(int page1Based, double xPt, double yPt, const PdfWordContext &word = {});
 
     void exportPdf();
     void handleErrorLinkClicked();
@@ -95,6 +97,8 @@ private:
     ProjectContext *m_project = nullptr;
     PdfView *m_pdf = nullptr;
     QWidget *m_host = nullptr;
+    QString sourceText(const QString &path) const;
+    PdfWordContext m_clickedWord; // ultima parola cliccata nel PDF, in attesa della riga da SyncTeX
     std::function<DocumentRecord *()> m_activeDocProvider;
 
     PreviewController *m_preview = nullptr;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "SyncTex.h"
+
 #include <QAbstractScrollArea>
 #include <QHash>
 #include <QImage>
@@ -38,6 +40,8 @@ public slots:
     void open(int docId, const QString &path, const QString &password = {});
     void render(int docId, int page, QSize pixelSize, quint64 generation);
     void search(int docId, quint64 searchGen, const QString &query, std::shared_ptr<std::atomic<bool>> cancelFlag);
+    // La parola sotto pt e le sue vicine (vuota se il punto non è su del testo).
+    void findWord(int docId, quint64 clickGen, int page, QPointF pt);
     void selectText(int docId, quint64 selGen, int page, QPointF startPt, QPointF endPt);
     void close(int docId);
 
@@ -45,6 +49,7 @@ signals:
     void opened(int docId, const QVector<QSizeF> &pointSizes, const QString &error, bool passwordRequired, double ms);
     void rendered(int docId, int page, const QImage &image, quint64 generation, double ms);
     void searchCompleted(int docId, quint64 searchGen, const QVector<PdfSearchHit> &hits);
+    void wordFound(int docId, quint64 clickGen, int page, QPointF pt, const PdfWordContext &word);
     void textSelected(int docId, quint64 selGen, int page, const QString &text, const QList<QPolygonF> &bounds);
 
 private:
@@ -133,8 +138,9 @@ signals:
     void zoomChanged(double zoomFactor);
     void searchResultsChanged(int currentIndex, int totalCount);
     void selectionChanged(bool hasSelection);
-    // SyncTeX inverse: Ctrl+clic su una pagina (page 1-based, x/y in punti tipografici dall'angolo in alto a sinistra).
-    void syncTexClicked(int page1Based, double xPt, double yPt);
+    // Dal PDF al sorgente: clic su una pagina, o Ctrl+clic dove il clic serve a selezionare il testo
+    // (page 1-based, x/y in punti tipografici dall'angolo in alto a sinistra).
+    void syncTexClicked(int page1Based, double xPt, double yPt, const PdfWordContext &word);
 
 protected:
     void paintEvent(QPaintEvent *) override;
@@ -192,6 +198,7 @@ private:
     void clearDocInvertedImages(Doc &doc);
     void bumpGeneration();
     void scrollToSearchHit(int index);
+    void requestSourceAt(const QPointF &viewportPos);
     void requestSelectionAt(int page, QPointF startPt, QPointF endPt);
     bool pointToPagePt(const QPointF &viewportPos, int &outPage, QPointF &outPt) const;
     void emitPageIfChanged();
@@ -231,6 +238,8 @@ private:
     int m_searchIndex = -1;
 
     // Selezione testo (Qt PDF 6.4)
+    std::optional<QPointF> m_clickStart; // pressione che può diventare un clic verso il sorgente
+    quint64 m_clickGen = 0;
     bool m_textSelectionEnabled = false;
     bool m_selecting = false;
     int m_selPage = -1;

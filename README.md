@@ -230,7 +230,7 @@ con i pacchetti equivalenti (vedi [Compilazione per sviluppatori](#installazione
     ambigue e pacchetti che aprono file di output nel preambolo, più ripiego automatico su `pdflatex`
     standard) e compilazione completa/esportazione PDF (`F5` / `Ctrl+E`, `latexmk -norc`,
     `-no-shell-escape`).
-  - **SyncTeX bidirezionale** (`Ctrl+clic` sul PDF e sul sorgente), segnalazione mappa vecchia con
+  - **SyncTeX bidirezionale** (un clic su una parola del PDF porta alla stessa parola nel sorgente; `Ctrl+clic` sul sorgente porta al PDF), segnalazione mappa vecchia con
     aggiornamento e precedenza allo scorrimento manuale.
 - **Git in un solo pannello (`Ctrl+Shift+G`)**: lettura locale asincrona (`git --no-optional-locks
   status --porcelain=v2 --branch -z`), Inizializza/Clona, spunta a tre stati (con conservazione dello
@@ -313,7 +313,8 @@ cmake --install build --prefix ~/.local    # installazione utente (bin, .desktop
 | `Ctrl+\` | Mostra / nasconde l'anteprima accanto al testo (LaTeX/Markdown) |
 | `F6` | Vista singola sorgente↔anteprima (LaTeX/Markdown) |
 | `Ctrl+M` | Inserisci formula: elenco delle formule pronte con ricerca (LaTeX) |
-| `Ctrl+clic` (LaTeX / PDF / Codice) | SyncTeX bidirezionale o vai a definizione LSP |
+| Clic su una parola del PDF (LaTeX) | Vai alla parola nel sorgente |
+| `Ctrl+clic` (LaTeX / Codice) | Vai al punto nel PDF o a definizione LSP |
 | `Ctrl+/` | Commenta / scommenta la riga o la selezione corrente secondo il linguaggio |
 | `Ctrl+S` / `Ctrl+Shift+S` | Salva (scrittura atomica) / Salva con nome |
 

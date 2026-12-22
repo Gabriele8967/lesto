@@ -74,9 +74,20 @@ LatexCoordinator::LatexCoordinator(DocumentController *docs,
     });
     connect(m_syncTex, &SyncTexRunner::inverseReady, this, [this](const SyncTexInverseResult &r) {
         if (r.ok && QFileInfo::exists(r.absSourcePath)) {
-            emit openLocationRequested(r.absSourcePath, r.line1Based, r.col0Based);
-            emit statusMessage(
-                tr("SyncTeX: %1, riga %2").arg(QFileInfo(r.absSourcePath).fileName()).arg(r.line1Based), 2500);
+            int line = r.line1Based;
+            int col = r.col0Based;
+            const QString source = sourceText(r.absSourcePath);
+            const int at = SyncTexRunner::locateWord(source, line, m_clickedWord);
+            if (at >= 0) {
+                const int lineStart = at > 0 ? int(source.lastIndexOf(QLatin1Char('\n'), at - 1)) + 1 : 0;
+                line = int(QStringView(source).left(at).count(QLatin1Char('\n'))) + 1;
+                col = int(QStringView(source).mid(lineStart, at - lineStart).toUcs4().size());
+            }
+            emit openLocationRequested(r.absSourcePath, line, col);
+            emit statusMessage(tr("%1, riga %2").arg(QFileInfo(r.absSourcePath).fileName()).arg(line), 2500);
+        } else if (r.ok) {
+            emit statusMessage(tr("Questo testo lo genera LaTeX (indice o bibliografia): non ha una riga nel sorgente."),
+                               4000);
         } else if (!r.error.isEmpty()) {
             emit statusMessage(r.error, 3000);
         }
@@ -416,8 +427,19 @@ void LatexCoordinator::syncTexForwardAt(int line1Based, int col0Based, bool isAu
                              m_displayedPdfPath, d->filePath, line1Based, col0Based);
 }
 
-void LatexCoordinator::syncTexInverseAt(int page1Based, double xPt, double yPt)
+QString LatexCoordinator::sourceText(const QString &path) const
 {
+    // Il testo aperto nell'editor vale più di quello su disco: può avere modifiche non salvate.
+    if (const DocumentRecord *open = m_docs->record(m_docs->findByCanonicalPath(m_docs->canonicalizePath(path)));
+        open && open->loadState == LoadState::Ready && open->editor)
+        return open->editor->text();
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+}
+
+void LatexCoordinator::syncTexInverseAt(int page1Based, double xPt, double yPt, const PdfWordContext &word)
+{
+    m_clickedWord = word;
     if (m_displayedPdfPath.isEmpty())
         return;
     if (isSyncTexMapStale()) {

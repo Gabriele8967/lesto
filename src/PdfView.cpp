@@ -182,6 +182,56 @@ void PdfRenderWorker::search(int docId,
     emit searchCompleted(docId, searchGen, hits);
 }
 
+void PdfRenderWorker::findWord(int docId, quint64 clickGen, int page, QPointF pt)
+{
+    PdfWordContext found;
+    QPdfDocument *doc = m_docs.value(docId);
+    if (doc && page >= 0 && page < doc->pageCount()) {
+        constexpr double kTolerance = 3.0; // punti: basta cliccare vicino alla parola
+        constexpr int kNeighbours = 4;
+        const QString text = doc->getAllText(page).text();
+        const auto words = SyncTexRunner::pdfWords(text);
+        const auto distance = [&](int from, int to) { // dal punto alle parole [from, to)
+            const int start = words[from].first;
+            const int length = words[to - 1].first + words[to - 1].second - start;
+            double nearest = 1e9;
+            for (const QPolygonF &poly : doc->getSelectionAtIndex(page, start, length).bounds()) {
+                const QRectF r = poly.boundingRect();
+                const double dx = qMax(0.0, qMax(r.left() - pt.x(), pt.x() - r.right()));
+                const double dy = qMax(0.0, qMax(r.top() - pt.y(), pt.y() - r.bottom()));
+                nearest = qMin(nearest, dx + dy);
+            }
+            return nearest;
+        };
+        // Qt ricarica la pagina a ogni richiesta (alcuni ms): si dimezza l'intervallo, non si provano tutte.
+        int lo = 0;
+        int hi = int(words.size());
+        int best = -1;
+        if (hi > 0 && distance(lo, hi) <= kTolerance) {
+            while (hi - lo > 1) {
+                if (m_abortAll && m_abortAll->load(std::memory_order_relaxed))
+                    return;
+                const int mid = (lo + hi) / 2;
+                const double left = distance(lo, mid);
+                if (left <= 0 || left < distance(mid, hi))
+                    hi = mid;
+                else
+                    lo = mid;
+            }
+            best = lo;
+        }
+        const auto word = [&](int i) { return SyncTexRunner::plainWord(text.mid(words[i].first, words[i].second)); };
+        if (best >= 0) {
+            found.word = word(best);
+            for (int i = best - 1; i >= qMax(0, best - kNeighbours); --i)
+                found.before << word(i);
+            for (int i = best + 1; i < qMin(int(words.size()), best + 1 + kNeighbours); ++i)
+                found.after << word(i);
+        }
+    }
+    emit wordFound(docId, clickGen, page, pt, found);
+}
+
 void PdfRenderWorker::selectText(int docId, quint64 selGen, int page, QPointF startPt, QPointF endPt)
 {
     QPdfDocument *doc = m_docs.value(docId);
@@ -245,6 +295,7 @@ PdfView::PdfView(QWidget *parent)
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
     qRegisterMetaType<QVector<PdfSearchHit>>();
     qRegisterMetaType<QList<QPolygonF>>();
+    qRegisterMetaType<PdfWordContext>();
     qRegisterMetaType<std::shared_ptr<std::atomic<bool>>>();
 
     setFocusPolicy(Qt::StrongFocus);
@@ -279,6 +330,11 @@ PdfView::PdfView(QWidget *parent)
     connect(m_worker, &PdfRenderWorker::rendered, this, &PdfView::onRendered);
     connect(m_worker, &PdfRenderWorker::searchCompleted, this, &PdfView::onSearchCompleted);
     connect(m_worker, &PdfRenderWorker::textSelected, this, &PdfView::onTextSelected);
+    connect(m_worker, &PdfRenderWorker::wordFound, this,
+            [this](int, quint64 clickGen, int page, QPointF pt, const PdfWordContext &word) {
+                if (clickGen == m_clickGen)
+                    emit syncTexClicked(page + 1, pt.x(), pt.y(), word);
+            });
     m_thread->setObjectName("pdf-render");
     m_thread->start();
 }
@@ -1006,6 +1062,16 @@ bool PdfView::pointToPagePt(const QPointF &viewportPos, int &outPage, QPointF &o
     return false;
 }
 
+void PdfView::requestSourceAt(const QPointF &viewportPos)
+{
+    int page = -1;
+    QPointF pt;
+    if (!pointToPagePt(viewportPos, page, pt))
+        return;
+    QMetaObject::invokeMethod(m_worker, "findWord", Qt::QueuedConnection, Q_ARG(int, m_cur.id),
+                              Q_ARG(quint64, ++m_clickGen), Q_ARG(int, page), Q_ARG(QPointF, pt));
+}
+
 void PdfView::requestSelectionAt(int page, QPointF startPt, QPointF endPt)
 {
     if (!m_cur.id || page < 0 || page >= m_cur.sizes.size())
@@ -1122,12 +1188,13 @@ void PdfView::keyPressEvent(QKeyEvent *e)
 
 void PdfView::mousePressEvent(QMouseEvent *e)
 {
+    m_clickStart.reset();
     if (e->button() == Qt::LeftButton && m_cur.id) {
         int page = -1;
         QPointF pt;
         if (pointToPagePt(e->position(), page, pt)) {
             if (e->modifiers() & Qt::ControlModifier) {
-                emit syncTexClicked(page + 1, pt.x(), pt.y());
+                requestSourceAt(e->position());
                 e->accept();
                 return;
             }
@@ -1139,6 +1206,11 @@ void PdfView::mousePressEvent(QMouseEvent *e)
                 clearSelection();
                 m_selecting = true;
                 m_selPage = page;
+                e->accept();
+                return;
+            }
+            if (e->modifiers() == Qt::NoModifier) {
+                m_clickStart = e->position();
                 e->accept();
                 return;
             }
@@ -1167,6 +1239,14 @@ void PdfView::mouseMoveEvent(QMouseEvent *e)
 
 void PdfView::mouseReleaseEvent(QMouseEvent *e)
 {
+    if (m_clickStart && e->button() == Qt::LeftButton) {
+        const QPointF start = *m_clickStart;
+        m_clickStart.reset();
+        if ((e->position() - start).manhattanLength() < QApplication::startDragDistance())
+            requestSourceAt(start);
+        e->accept();
+        return;
+    }
     if (m_selecting && e->button() == Qt::LeftButton) {
         m_selecting = false;
         m_selThrottle.stop();
