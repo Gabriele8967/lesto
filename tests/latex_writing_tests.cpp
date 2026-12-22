@@ -118,6 +118,7 @@ private slots:
         win.openFile(path, true);
         QTRY_VERIFY_WITH_TIMEOUT(win.pdfView()->hasDocument(), 30000);
         PdfView *pdf = win.pdfView();
+        QWidget *home = pdf->parentWidget();
         int worst = 0, worstH = 0;
         for (int h = 560; h <= 700; h += 2) {
             pdf->setParent(nullptr);
@@ -132,7 +133,7 @@ private slots:
             }
         }
         qInfo() << "ridimensionamenti spontanei a vista ferma:" << worst << "altezza" << worstH;
-        delete pdf;
+        pdf->setParent(home); // la finestra lo usa ancora: lo distrugge lei
         QCOMPARE(worst, 0);
     }
 

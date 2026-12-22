@@ -57,19 +57,29 @@ PdfPreviewPane::PdfPreviewPane(QWidget *parent)
 
 void PdfPreviewPane::setStatusChip(const QString &text, const QColor &color)
 {
+    // Chiamata a ogni tasto: stile e spazi si ricalcolano solo quando cambia davvero qualcosa.
+    if (color != m_statusColor) {
+        m_statusColor = color;
+        m_statusChip->setStyleSheet(QStringLiteral("QToolButton { font-weight: 600; color: %1; }").arg(color.name()));
+    }
+    if (m_statusChip->text() == text)
+        return;
     m_statusChip->setText(text);
-    m_statusChip->setStyleSheet(QStringLiteral("QToolButton { font-weight: 600; color: %1; }").arg(color.name()));
     fitHeader();
 }
 
 void PdfPreviewPane::setInfoText(const QString &text)
 {
+    if (m_info->text() == text)
+        return;
     m_info->setText(text);
     fitHeader();
 }
 
 void PdfPreviewPane::setSyncStaleVisible(bool visible)
 {
+    if (m_syncStaleWanted == visible)
+        return;
     m_syncStaleWanted = visible;
     fitHeader();
 }

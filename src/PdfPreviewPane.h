@@ -4,6 +4,7 @@
 
 #include <QLabel>
 #include <QToolButton>
+#include <QColor>
 #include <QWidget>
 
 // Pannello di anteprima PDF con barra di stato compilazione, avviso SyncTeX
@@ -42,5 +43,6 @@ private:
     QToolButton *m_syncStaleBtn = nullptr;
     QToolButton *m_invertBtn = nullptr;
     QLabel *m_info = nullptr;
+    QColor m_statusColor;
     PdfView *m_pdf = nullptr;
 };
