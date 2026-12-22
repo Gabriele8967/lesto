@@ -32,6 +32,22 @@ PdfPreviewPane::PdfPreviewPane(QWidget *parent)
 
     hl->addStretch();
 
+    m_zoom = new QWidget;
+    auto *zl = new QHBoxLayout(m_zoom);
+    zl->setContentsMargins(0, 0, 0, 0);
+    zl->setSpacing(2);
+    const auto zoomButton = [this, zl](const QString &text, const QString &tip, int direction) {
+        auto *b = new QToolButton;
+        b->setText(text);
+        b->setToolTip(tip);
+        connect(b, &QToolButton::clicked, this, [this, direction] { m_pdf->zoomStep(direction); });
+        zl->addWidget(b);
+    };
+    zoomButton(QStringLiteral("−"), tr("Riduci la pagina (Ctrl e rotella sul PDF)"), -1);
+    zoomButton(QStringLiteral("+"), tr("Ingrandisci la pagina (Ctrl e rotella sul PDF)"), 1);
+    zoomButton(tr("Adatta"), tr("Pagina larga quanto il pannello"), 0);
+    hl->addWidget(m_zoom);
+
     m_invertBtn = new QToolButton;
     m_invertBtn->setText(tr("Inverti pagina"));
     m_invertBtn->setCheckable(true);
@@ -105,8 +121,9 @@ void PdfPreviewPane::fitHeader()
     };
     place(m_statusChip, true);
     place(m_syncStaleBtn, m_syncStaleWanted);
-    place(m_invertBtn, true);
+    place(m_zoom, true);
     place(m_info, true);
+    place(m_invertBtn, true); // è anche nel menu Visualizza
 }
 
 void PdfPreviewPane::setInvertPagesChecked(bool on)

@@ -101,6 +101,7 @@ LatexCoordinator::LatexCoordinator(DocumentController *docs,
             emit statusChanged();
         });
         connect(m_pdf->verticalScrollBar(), &QScrollBar::valueChanged, this, &LatexCoordinator::statusChanged);
+        connect(m_pdf, &PdfView::zoomChanged, this, &LatexCoordinator::statusChanged);
         connect(m_pdf, &PdfView::loadFailed, this, [this](quint64 rev, const QString &err) {
             const ThemePalette &pal = ThemeManager::instance().palette();
             emit errorBannerChanged(tr("Revisione %1: %2").arg(rev).arg(err).toHtmlEscaped(), pal.errorFg);

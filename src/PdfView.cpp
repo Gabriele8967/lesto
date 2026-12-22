@@ -870,16 +870,16 @@ double PdfView::zoomFactor() const
     return m_scale / (96.0 / 72.0);
 }
 
-void PdfView::setZoomFactor(double z)
+void PdfView::applyZoom(double z, const std::function<QPoint()> &scrollAfter)
 {
-    z = qBound(0.25, z, 6.0);
-    auto [page, frac] = anchor();
     m_fitMode = FitMode::Custom;
-    m_scale = z * 96.0 / 72.0;
+    m_scale = qBound(0.25, z, 6.0) * 96.0 / 72.0;
     bumpGeneration();
     updateLayout();
+    const QPoint to = scrollAfter();
     m_programmaticScroll = true;
-    verticalScrollBar()->setValue(scrollYFor(m_cur, page, frac));
+    horizontalScrollBar()->setValue(to.x());
+    verticalScrollBar()->setValue(to.y());
     m_programmaticScroll = false;
     pruneOffscreenStaleImages();
     requestPages(m_cur, true);
@@ -887,6 +887,44 @@ void PdfView::setZoomFactor(double z)
         requestPages(*m_next, false);
     emit zoomChanged(zoomFactor());
     viewport()->update();
+}
+
+void PdfView::setZoomFactor(double z)
+{
+    // In verticale resta la riga in alto, in orizzontale il centro.
+    const auto [page, frac] = anchor();
+    const double half = viewport()->width() / 2.0;
+    const double center = (horizontalScrollBar()->value() + half) / qMax(1.0, contentWidth(m_cur));
+    applyZoom(z, [&, page = page, frac = frac] {
+        return QPoint(qRound(center * contentWidth(m_cur) - half), scrollYFor(m_cur, page, frac));
+    });
+}
+
+void PdfView::zoomAround(double z, const QPointF &pos)
+{
+    if (!m_cur.id || m_cur.sizes.isEmpty()) {
+        setZoomFactor(z);
+        return;
+    }
+    ensureLayoutCache(m_cur);
+    const QPointF at = pos + QPointF(horizontalScrollBar()->value(), verticalScrollBar()->value());
+    const auto it = std::upper_bound(m_cur.pageTops.begin(), m_cur.pageTops.end(), at.y());
+    const int page = qMax(0, int(it - m_cur.pageTops.begin()) - 1);
+    const QRectF before = pageRect(m_cur, page);
+    const double fx = (at.x() - before.x()) / qMax(1.0, before.width());
+    const double fy = (at.y() - before.y()) / qMax(1.0, before.height());
+    applyZoom(z, [&] {
+        const QRectF now = pageRect(m_cur, page);
+        return QPoint(qRound(now.x() + fx * now.width() - pos.x()), qRound(now.y() + fy * now.height() - pos.y()));
+    });
+}
+
+void PdfView::zoomStep(int direction)
+{
+    if (direction == 0)
+        setFitWidth();
+    else
+        zoomAround(zoomFactor() * (direction > 0 ? 1.2 : 1 / 1.2), QRectF(viewport()->rect()).center());
 }
 
 void PdfView::setFitWidth()
@@ -1150,11 +1188,25 @@ void PdfView::scrollContentsBy(int dx, int dy)
     viewport()->update();
 }
 
+bool PdfView::viewportEvent(QEvent *e)
+{
+    // Pizzico con due dita sul touchpad.
+    if (e->type() == QEvent::NativeGesture) {
+        auto *g = static_cast<QNativeGestureEvent *>(e);
+        if (g->gestureType() == Qt::ZoomNativeGesture) {
+            zoomAround(zoomFactor() * qBound(0.5, 1.0 + g->value(), 2.0), g->position());
+            e->accept();
+            return true;
+        }
+    }
+    return QAbstractScrollArea::viewportEvent(e);
+}
+
 void PdfView::wheelEvent(QWheelEvent *e)
 {
     if (e->modifiers() & Qt::ControlModifier) {
         const double steps = e->angleDelta().y() / 120.0;
-        setZoomFactor(zoomFactor() * std::pow(1.1, steps));
+        zoomAround(zoomFactor() * std::pow(1.1, steps), e->position());
         e->accept();
         return;
     }
@@ -1167,15 +1219,15 @@ void PdfView::keyPressEvent(QKeyEvent *e)
 {
     if (e->modifiers() & Qt::ControlModifier) {
         if (e->key() == Qt::Key_Plus || e->key() == Qt::Key_Equal) {
-            setZoomFactor(zoomFactor() * 1.2);
+            zoomStep(1);
             return;
         }
         if (e->key() == Qt::Key_Minus) {
-            setZoomFactor(zoomFactor() / 1.2);
+            zoomStep(-1);
             return;
         }
         if (e->key() == Qt::Key_0) {
-            setFitWidth();
+            zoomStep(0);
             return;
         }
         if (e->key() == Qt::Key_C && !m_selectedText.isEmpty()) {

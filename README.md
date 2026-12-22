@@ -307,6 +307,7 @@ cmake --install build --prefix ~/.local    # installazione utente (bin, .desktop
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Passa tra schede recenti (MRU) conservando cursore, console e PDF |
 | `Ctrl+B` | Mostra / nasconde la barra laterale (File / Ricerca / Git / Sezioni). Mentre scrivi in LaTeX: grassetto |
 | `Ctrl+I` / `Ctrl+Invio` (LaTeX) | Corsivo / Ricompila |
+| `Ctrl`+rotella o pizzico sul PDF, pulsanti `−` `+` `Adatta` | Ingrandisce / rimpicciolisce la pagina attorno al puntatore; `Adatta` la riporta alla larghezza del pannello |
 | `Ctrl+J` | Mostra / nasconde il pannello inferiore (Terminale / Esecuzione) |
 | `F5` / `Shift+F5` | Esegui programma o compila LaTeX / Ferma processo e figli |
 | `Ctrl+E` | Esporta PDF della compilazione completa |

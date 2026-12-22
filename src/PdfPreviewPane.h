@@ -43,6 +43,7 @@ private:
     QToolButton *m_syncStaleBtn = nullptr;
     QToolButton *m_invertBtn = nullptr;
     QLabel *m_info = nullptr;
+    QWidget *m_zoom = nullptr; // −, +, Adatta
     QColor m_statusColor;
     PdfView *m_pdf = nullptr;
 };

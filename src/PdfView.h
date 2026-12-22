@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <memory>
+#include <functional>
 #include <optional>
 
 class QPdfDocument;
@@ -121,6 +122,10 @@ public:
     bool fitWidth() const { return m_fitMode == FitMode::FitWidth; }
     bool fitPage() const { return m_fitMode == FitMode::FitPage; }
     void setZoomFactor(double z);
+    // Ingrandisce tenendo fermo il punto della pagina che sta in `pos` (coordinate della vista).
+    void zoomAround(double z, const QPointF &pos);
+    // Pulsanti e tasti: un passo in su o in giù attorno al centro della vista, 0 = larghezza del pannello.
+    void zoomStep(int direction);
     void setFitWidth();
     void setFitPage();
     void scrollToPage(int page, double fraction = 0);
@@ -146,6 +151,7 @@ protected:
     void paintEvent(QPaintEvent *) override;
     void resizeEvent(QResizeEvent *) override;
     void scrollContentsBy(int dx, int dy) override;
+    bool viewportEvent(QEvent *) override;
     void wheelEvent(QWheelEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
@@ -181,6 +187,7 @@ private:
     void onTextSelected(int docId, quint64 selGen, int page, const QString &text, const QList<QPolygonF> &bounds);
     void ensureLayoutCache(const Doc &doc) const;
     void updateLayout();
+    void applyZoom(double z, const std::function<QPoint()> &scrollAfter);
     void requestPages(Doc &doc, bool prefetch);
     QPair<int, int> visibleRange(const Doc &doc, int scrollY) const;
     QSize pixelSizeFor(const Doc &doc, int page) const;

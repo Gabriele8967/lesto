@@ -75,7 +75,7 @@ PdfDocumentTab::PdfDocumentTab(const QString &filePath, bool detectedByContent, 
     m_zoomOutBtn = new QToolButton;
     m_zoomOutBtn->setText(QStringLiteral("−"));
     m_zoomOutBtn->setToolTip(tr("Riduci zoom (Ctrl+-)"));
-    connect(m_zoomOutBtn, &QToolButton::clicked, this, [this] { m_pdf->setZoomFactor(m_pdf->zoomFactor() / 1.2); });
+    connect(m_zoomOutBtn, &QToolButton::clicked, this, [this] { m_pdf->zoomStep(-1); });
     tb->addWidget(m_zoomOutBtn);
 
     m_zoomLabel = new QLabel(QStringLiteral("100%"));
@@ -86,7 +86,7 @@ PdfDocumentTab::PdfDocumentTab(const QString &filePath, bool detectedByContent, 
     m_zoomInBtn = new QToolButton;
     m_zoomInBtn->setText(QStringLiteral("+"));
     m_zoomInBtn->setToolTip(tr("Aumenta zoom (Ctrl++)"));
-    connect(m_zoomInBtn, &QToolButton::clicked, this, [this] { m_pdf->setZoomFactor(m_pdf->zoomFactor() * 1.2); });
+    connect(m_zoomInBtn, &QToolButton::clicked, this, [this] { m_pdf->zoomStep(1); });
     tb->addWidget(m_zoomInBtn);
 
     m_fitWidthBtn = new QToolButton;

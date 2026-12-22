@@ -8,6 +8,11 @@
 #include "PdfView.h"
 #include "PreviewController.h"
 
+#include <QNativeGestureEvent>
+#include <QPageSize>
+#include <QPdfWriter>
+#include <QSignalSpy>
+#include <QWheelEvent>
 #include <QApplication>
 #include <QAction>
 #include <QDialog>
@@ -458,7 +463,9 @@ private slots:
                 page.save(out + QString("/motore-%1.png").arg(width));
             }
             // La posizione esatta può variare di un pixel: conta che una corrispondenza perfetta esista.
-            const QPoint guess(qRound(qMax(12 * dpr, (shown.width() - page.width()) / 2.0)), qRound((12 - 37) * dpr));
+            // Una pagina più larga della vista resta centrata: si toglie lo scorrimento orizzontale.
+            const int sx = view.horizontalScrollBar()->value();
+            const QPoint guess(qRound(qMax(12 * dpr, (shown.width() - page.width()) / 2.0) - sx * dpr), qRound((12 - 37) * dpr));
             const QRect probe(QPoint(page.width() / 8, 60), QSize(page.width() / 2, 400));
             qint64 best = std::numeric_limits<qint64>::max();
             for (int dy = -1; dy <= 1; ++dy) {
@@ -477,6 +484,65 @@ private slots:
             qInfo() << "larghezza" << width << "dpr" << dpr << "differenza" << best << "ridisegno ms" << t.nsecsElapsed() / 1e8;
             QCOMPARE(best, 0);
         }
+    }
+
+    // Il punto sotto il puntatore resta fermo con rotella e pizzico; i pulsanti ingrandiscono attorno al centro.
+    void pdfZoomKeepsThePointUnderThePointer()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("segno.pdf"));
+        {
+            QPdfWriter out(path);
+            out.setPageSize(QPageSize(QPageSize::A4));
+            out.setResolution(72);
+            QPainter p(&out);
+            p.fillRect(300, 300, 40, 40, Qt::black);
+        }
+        PdfView v;
+        v.resize(700, 700);
+        v.show();
+        v.showRevision(path, 1, 0);
+        QTRY_VERIFY(v.hasDocument() && v.visiblePagesReady());
+        auto mark = [&]() -> QRect { // riquadro nero nella vista
+            QTest::qWait(30);
+            const QImage img = v.viewport()->grab().toImage().convertToFormat(QImage::Format_RGB32);
+            QRect r;
+            for (int y = 0; y < img.height(); ++y)
+                for (int x = 0; x < img.width(); ++x)
+                    if (img.pixel(x, y) == qRgb(0, 0, 0))
+                        r |= QRect(x, y, 1, 1);
+            return r;
+        };
+        QTRY_VERIFY(!mark().isEmpty());
+        const QPoint at = mark().center();
+        const double z0 = v.zoomFactor();
+        QSignalSpy zoomed(&v, &PdfView::zoomChanged);
+        for (int i = 0; i < 4; ++i) {
+            QWheelEvent w(at, v.viewport()->mapToGlobal(at), {}, {0, 120}, Qt::NoButton, Qt::ControlModifier,
+                          Qt::NoScrollPhase, false);
+            QCoreApplication::sendEvent(v.viewport(), &w);
+        }
+        QCOMPARE(zoomed.count(), 4);
+        QVERIFY(v.zoomFactor() > z0 * 1.4);
+        QTRY_VERIFY(v.visiblePagesReady());
+        QVERIFY2((mark().center() - at).manhattanLength() <= 6,
+                 qPrintable(QStringLiteral("%1,%2").arg(mark().center().x() - at.x()).arg(mark().center().y() - at.y())));
+
+        const double z1 = v.zoomFactor();
+        QNativeGestureEvent pinch(Qt::ZoomNativeGesture, QPointingDevice::primaryPointingDevice(), 2, at, at,
+                                  v.viewport()->mapToGlobal(at), 0.25, {});
+        QCoreApplication::sendEvent(v.viewport(), &pinch);
+        QVERIFY(qAbs(v.zoomFactor() - z1 * 1.25) < 0.01);
+        QTRY_VERIFY(v.visiblePagesReady());
+        QVERIFY((mark().center() - at).manhattanLength() <= 8);
+
+        v.zoomStep(0);
+        QVERIFY(v.fitWidth());
+        QVERIFY(qAbs(v.zoomFactor() - z0) < 0.01);
+        // Più largo del pannello: il centro della pagina resta al centro.
+        v.setZoomFactor(z0 * 2);
+        const QScrollBar *h = v.horizontalScrollBar();
+        QVERIFY(h->maximum() > 0 && qAbs(h->value() - h->maximum() / 2) <= 2);
     }
 
     // Ogni formula della libreria deve compilare davvero, senza errori, nel testo.
