@@ -1,4 +1,5 @@
 #include "LatexCoordinator.h"
+#include "LatexContext.h"
 
 #include "LatexEditor.h"
 #include "LatexProject.h"
@@ -231,6 +232,50 @@ bool LatexCoordinator::isDocTrustedForCompile(const DocumentRecord *doc) const
         return true;
     const QString fileDir = ProjectContext::canonicalizeDir(QFileInfo(doc->filePath).absolutePath());
     return !fileDir.isEmpty() && ProjectContext::isDirPersistedTrusted(fileDir);
+}
+
+QString LatexCoordinator::baseDirFor(const DocumentRecord *doc) const
+{
+    if (!doc || doc->filePath.isEmpty())
+        return {};
+    const QFileInfo fi(doc->filePath);
+    const QDir project(m_preview->projectDir());
+    if (!m_preview->projectDir().isEmpty() && !m_preview->mainRelPath().isEmpty() &&
+        fi.absoluteFilePath().startsWith(project.absolutePath() + '/'))
+        return QFileInfo(project.filePath(m_preview->mainRelPath())).absolutePath();
+    return fi.absolutePath();
+}
+
+void LatexCoordinator::ensureMainPackage(const DocumentRecord *chapter, const QString &package)
+{
+    if (!chapter || chapter->filePath.isEmpty() || m_preview->projectDir().isEmpty() || m_preview->mainRelPath().isEmpty())
+        return;
+    const QString path = QDir(m_preview->projectDir()).absoluteFilePath(m_preview->mainRelPath());
+    const QString name = QFileInfo(path).fileName();
+    if (m_docs->canonicalizePath(path) == chapter->filePath)
+        return;
+    if (DocumentRecord *open = m_docs->record(m_docs->findByCanonicalPath(m_docs->canonicalizePath(path)))) {
+        if (open->loadState == LoadState::Ready && open->editor && !open->editor->isReadOnly() &&
+            !LatexContext::usesPackage(open->editor->text(), package) && open->editor->ensurePackage(package))
+            emit statusMessage(tr("Aggiunto \\usepackage{%1} a %2").arg(package, name), 10000);
+        return;
+    }
+    // A livello di byte: codifica e fine riga del file non cambiano.
+    QFile in(path);
+    if (!in.open(QIODevice::ReadOnly))
+        return;
+    QByteArray bytes = in.readAll();
+    in.close();
+    const QString source = QString::fromLatin1(bytes);
+    const int at = LatexContext::packageInsertPoint(source);
+    if (at < 0 || LatexContext::usesPackage(source, package))
+        return;
+    bytes.insert(at, (bytes.contains("\r\n") ? "\r\n" : "\n") + ("\\usepackage{" + package.toUtf8() + "}"));
+    QSaveFile out(path);
+    const bool ok = out.open(QIODevice::WriteOnly) && out.write(bytes) == bytes.size() && out.commit();
+    emit statusMessage(ok ? tr("Aggiunto \\usepackage{%1} a %2").arg(package, name)
+                          : tr("Aggiungi \\usepackage{%1} a %2: il file non è scrivibile").arg(package, name),
+                       10000);
 }
 
 void LatexCoordinator::configureProjectForDoc(DocumentRecord *doc, bool interactiveAmbiguity)

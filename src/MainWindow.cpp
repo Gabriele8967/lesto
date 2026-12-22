@@ -11,6 +11,8 @@
 #include "GitPanel.h"
 #include "LanguageProfile.h"
 #include "LatexCoordinator.h"
+#include "SpellChecker.h"
+#include "LatexContext.h"
 #include "LatexEditor.h"
 #include "LspClient.h"
 #include "MarkdownCoordinator.h"
@@ -30,6 +32,9 @@
 #include "WorkspaceRunCoordinator.h"
 #include "WorkspaceSidebar.h"
 
+#include <QSettings>
+#include <QLocale>
+#include <QScopeGuard>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
@@ -117,6 +122,11 @@ void MainWindow::wireCoordinators()
             if (m_editMenu)
                 d->editor->setAutoCloseEnabled(m_editMenu->isAutoCloseChecked());
             connect(d->editor, &LatexEditor::formulaPaletteRequested, m_focus, &FocusCoordinator::openFormulaPalette);
+            connect(d->editor, &LatexEditor::compileRequested, m_runAction, &QAction::trigger);
+            connect(d->editor, &LatexEditor::packageNeeded, this, [this, id](const QString &package) {
+                m_latex->ensureMainPackage(m_docs->record(id), package);
+            });
+            connect(d->editor, &LatexEditor::notice, this, [this](const QString &t) { statusBar()->showMessage(t, 8000); });
             m_runCoord->wireEditorLspSignals(d, [this](int line, int col) { syncTexForwardAt(line, col, false); });
         } else if (auto *pdfTab = PdfCoordinator::pdfTabOf(d)) {
             m_pdf->wirePdfTab(pdfTab);
@@ -678,6 +688,27 @@ void MainWindow::buildMenus()
     edit->addSeparator();
     edit->addAction(tr("Inserisci formula…"), this, [this] { m_focus->openFormulaPalette(); })
         ->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_M));
+    edit->addAction(tr("Conta le parole"), this, [this] {
+        const LatexEditor *ed = editor();
+        if (!ed)
+            return;
+        const bool selection = ed->hasSelectedText();
+        const auto n = LatexContext::countWords(selection ? ed->selectedText() : ed->text());
+        const QLocale loc;
+        statusBar()->showMessage((selection ? tr("Selezione: ") : QString()) +
+                                     tr("%1 parole · %2 caratteri · %3 formule")
+                                         .arg(loc.toString(n.words), loc.toString(n.characters), loc.toString(n.formulas)),
+                                 15000);
+    });
+    m_spellAction = edit->addAction(tr("Controllo ortografico"));
+    m_spellAction->setCheckable(true);
+    m_spellAction->setChecked(QSettings().value(QStringLiteral("editor/spelling"), true).toBool());
+    connect(m_spellAction, &QAction::toggled, this, [this](bool on) {
+        QSettings().setValue(QStringLiteral("editor/spelling"), on);
+        for (DocumentId id : m_docs->allDocumentIds())
+            if (DocumentRecord *d = m_docs->record(id); d && d->editor && d->editor->isLatex())
+                d->editor->spelling()->setEnabled(on);
+    });
 
     auto *runMenu = menuBar()->addMenu(tr("&Esegui"));
     // Una sola azione per F5 (pulsante e menu): due azioni con la stessa scorciatoia rendono F5 ambiguo e Qt non ne esegue nessuna.
@@ -977,6 +1008,14 @@ void MainWindow::activateReadyDocument(DocumentRecord *d, bool interactiveAmbigu
     updateBannersForDoc(d);
     m_pdf->updateVisibilityForCurrentTab();
     m_focus->syncFindBarForDocument(d);
+    // Dopo la configurazione del progetto LaTeX qui sotto: da lì dipende la cartella dei percorsi.
+    const auto latexHelpers = qScopeGuard([this, d] {
+        if (d->editor && d->editor->isLatex()) {
+            d->editor->setBaseDir(m_latex->baseDirFor(d));
+            d->editor->spelling()->setEnabled(m_spellAction->isChecked());
+        }
+        m_sidebar->outline()->setEditor(d->editor);
+    });
     if (m_editMenu)
         m_editMenu->refreshEnabledState();
     if (d->loadState != LoadState::Ready || !d->editor)

@@ -30,13 +30,19 @@ WorkspaceSidebar::WorkspaceSidebar(QWidget *parent)
     m_gitBtn->setText(tr("Git"));
     m_gitBtn->setCheckable(true);
 
+    m_outlineBtn = new QToolButton;
+    m_outlineBtn->setText(tr("Sezioni"));
+    m_outlineBtn->setToolTip(tr("Struttura del documento LaTeX"));
+    m_outlineBtn->setCheckable(true);
+
     auto *sbCloseBtn = new QToolButton;
     Icons::bind(sbCloseBtn, Icons::Id::Close);
-    sbCloseBtn->setToolTip(tr("Chiudi barra laterale (Ctrl+B)"));
+    sbCloseBtn->setToolTip(tr("Chiudi barra laterale"));
 
     swl->addWidget(m_filesBtn);
     swl->addWidget(m_searchBtn);
     swl->addWidget(m_gitBtn);
+    swl->addWidget(m_outlineBtn);
     swl->addStretch();
     swl->addWidget(sbCloseBtn);
     sbl->addWidget(sbSwitch);
@@ -48,11 +54,14 @@ WorkspaceSidebar::WorkspaceSidebar(QWidget *parent)
     m_stack->addWidget(m_explorer);
     m_stack->addWidget(m_searchPanel);
     m_stack->addWidget(m_gitPanel);
+    m_outline = new OutlinePanel;
+    m_stack->addWidget(m_outline);
     sbl->addWidget(m_stack, 1);
 
     connect(m_filesBtn, &QToolButton::clicked, this, [this] { showView(View::Files); });
     connect(m_searchBtn, &QToolButton::clicked, this, [this] { showView(View::Search); });
     connect(m_gitBtn, &QToolButton::clicked, this, [this] { showView(View::Git); });
+    connect(m_outlineBtn, &QToolButton::clicked, this, [this] { showView(View::Outline); });
     connect(sbCloseBtn, &QToolButton::clicked, this, &WorkspaceSidebar::closeRequested);
 }
 
@@ -62,6 +71,7 @@ void WorkspaceSidebar::showView(View view)
     m_filesBtn->setChecked(view == View::Files);
     m_searchBtn->setChecked(view == View::Search);
     m_gitBtn->setChecked(view == View::Git);
+    m_outlineBtn->setChecked(view == View::Outline);
     if (view == View::Search)
         m_searchPanel->focusSearchInput();
 }

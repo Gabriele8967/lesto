@@ -2,6 +2,7 @@
 
 #include "FileExplorer.h"
 #include "GitPanel.h"
+#include "OutlinePanel.h"
 #include "SearchPanel.h"
 
 #include <QStackedWidget>
@@ -12,7 +13,7 @@
 class WorkspaceSidebar : public QWidget {
     Q_OBJECT
 public:
-    enum class View { Files = 0, Search = 1, Git = 2 };
+    enum class View { Files = 0, Search = 1, Git = 2, Outline = 3 };
 
     explicit WorkspaceSidebar(QWidget *parent = nullptr);
 
@@ -22,6 +23,7 @@ public:
     FileExplorer *explorer() const { return m_explorer; }
     SearchPanel *searchPanel() const { return m_searchPanel; }
     GitPanel *gitPanel() const { return m_gitPanel; }
+    OutlinePanel *outline() const { return m_outline; }
 
 signals:
     void closeRequested();
@@ -34,4 +36,6 @@ private:
     FileExplorer *m_explorer = nullptr;
     SearchPanel *m_searchPanel = nullptr;
     GitPanel *m_gitPanel = nullptr;
+    QToolButton *m_outlineBtn = nullptr;
+    OutlinePanel *m_outline = nullptr;
 };

@@ -77,12 +77,14 @@ add_library(lesto_core STATIC
   src/LatexCoordinator.cpp
   src/LatexEditor.cpp
   src/LatexProject.cpp
+  src/LatexTyping.cpp
   src/LogParser.cpp
   src/LspClient.cpp
   src/MainWindow.cpp
   src/MarkdownCoordinator.cpp
   src/MarkdownPreviewPane.cpp
   src/NotificationBanners.cpp
+  src/OutlinePanel.cpp
   src/PdfCoordinator.cpp
   src/PdfDocumentTab.cpp
   src/PdfPreviewPane.cpp
@@ -96,6 +98,7 @@ add_library(lesto_core STATIC
   src/SearchPanel.cpp
   src/SessionCoordinator.cpp
   src/SessionManager.cpp
+  src/SpellChecker.cpp
   src/SyncTex.cpp
   src/TerminalWidget.cpp
   src/ThemeManager.cpp
@@ -149,7 +152,7 @@ else()
   set(CPACK_DEBIAN_PACKAGE_SECTION "devel")
   set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
   set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT) # nome standard: lesto_<versione>_<arch>.deb
-  set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "git, ripgrep, gcc, python3, latexmk, texlive-latex-base")
+  set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "git, ripgrep, gcc, python3, latexmk, texlive-latex-base, libhunspell-1.7-0, hunspell-it")
 endif()
 include(CPack)
 
@@ -214,6 +217,9 @@ add_test(NAME pdf_markdown_wrap_tests COMMAND pdf_markdown_wrap_tests)
 add_executable(latex_writing_tests tests/latex_writing_tests.cpp)
 target_link_libraries(latex_writing_tests PRIVATE lesto_core Qt6::Test)
 add_test(NAME latex_writing_tests COMMAND latex_writing_tests)
+add_executable(overleaf_parity_tests tests/overleaf_parity_tests.cpp)
+target_link_libraries(overleaf_parity_tests PRIVATE lesto_core Qt6::Test)
+add_test(NAME overleaf_parity_tests COMMAND overleaf_parity_tests)
 
 add_executable(bench_suite tests/bench_suite.cpp)
 target_link_libraries(bench_suite PRIVATE lesto_core Qt6::Test)
@@ -221,5 +227,5 @@ target_link_libraries(bench_suite PRIVATE lesto_core Qt6::Test)
 add_executable(gui_visual_check tests/gui_visual_check.cpp)
 target_link_libraries(gui_visual_check PRIVATE lesto_core Qt6::Test)
 
-set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests regression_tests phase2_all_languages_live item10_edgecases_tests language_indent_tests arch_migration_tests find_edit_tests pdf_markdown_wrap_tests latex_writing_tests PROPERTIES
+set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests regression_tests phase2_all_languages_live item10_edgecases_tests language_indent_tests arch_migration_tests find_edit_tests pdf_markdown_wrap_tests latex_writing_tests overleaf_parity_tests PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

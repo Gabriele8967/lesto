@@ -53,7 +53,7 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     using ViewMode = PdfCoordinator::ViewMode;
-    enum class SidebarView { Files = 0, Search = 1, Git = 2 };
+    enum class SidebarView { Files = 0, Search = 1, Git = 2, Outline = 3 };
 
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
@@ -208,6 +208,7 @@ private:
     QToolButton *m_logButton = nullptr;
 
     QAction *m_sidebarAction = nullptr;
+    QAction *m_spellAction = nullptr;
     QAction *m_bottomPanelAction = nullptr;
     QAction *m_stopAction = nullptr;
 

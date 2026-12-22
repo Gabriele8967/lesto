@@ -15,6 +15,7 @@
 #include <vector>
 
 class CompletionPopup;
+class SpellMarker;
 
 struct LspCompletionItem {
     QString label;
@@ -70,6 +71,16 @@ public:
     void setEmptyHint(const QString &hint);
     void applyTheme();
 
+    bool isMathAt(int pos) const;
+    // Cartella rispetto a cui LaTeX risolve i percorsi (vuota per un foglio senza nome).
+    void setBaseDir(const QString &dir) { m_baseDir = dir; }
+    QString baseDir() const { return m_baseDir; }
+    // Aggiunge \usepackage dopo \documentclass, se manca. false se il documento non ha \documentclass.
+    bool ensurePackage(const QString &package);
+    // Nomi di \begin/\end evidenziati (inizio in byte), {-1,-1} se nessuno.
+    QPair<int, int> highlightedEnvironment() const { return m_environmentRange; }
+    SpellMarker *spelling();
+
     quint64 revision() const { return m_rev; }
     QByteArray utf8Text() const;
     void setUtf8Text(const QByteArray &utf8, bool markModified = false);
@@ -120,12 +131,18 @@ public:
     void resetLatencies();
     void setLatencyTag(const QString &tag) { m_latencyTag = tag; }
 
+public slots:
+    void paste() override;
+
 signals:
     void revisionChanged(quint64 rev);
     void lspCompletionRequested(quint64 rev, int cursorPos, int line0, int byteCol);
     void ctrlClicked(int line1Based, int byteCol0Based);
     void hoverRequested(int line0, int byteCol, const QPoint &globalPos);
     void viewportChanged();
+    void compileRequested();        // Ctrl+Invio in LaTeX
+    void notice(const QString &text);
+    void packageNeeded(const QString &package);
     void formulaPaletteRequested(); // Ctrl+Spazio in LaTeX, senza nulla da completare
 
 protected:
@@ -134,6 +151,7 @@ protected:
     void paintEvent(QPaintEvent *e) override;
     void resizeEvent(QResizeEvent *e) override;
     void focusOutEvent(QFocusEvent *e) override;
+    void contextMenuEvent(QContextMenuEvent *e) override;
     void mousePressEvent(QMouseEvent *e) override;
     bool focusNextPrevChild(bool next) override;
 
@@ -173,7 +191,28 @@ private:
     void acceptCompletion();
     void insertSnippet(int from, int to, const QString &snippet);
     void insertEntry(int from, int to, const CompletionEntry &entry);
-    bool isMathAt(int pos) const;
+    bool enterAcceptsCompletion() const;
+    bool closeEnvironmentOnEnter();
+    int unclosedEnvironments(const QString &env) const;
+
+    // scrittura assistita (LatexTyping.cpp)
+    struct EnvironmentPair {
+        QString name;
+        int start = 0;     // byte: inizio del nome
+        int partner = -1;  // byte: inizio dello stesso nome all'altro capo
+        bool isBegin = false;
+    };
+    bool isLatexShortcut(int key, Qt::KeyboardModifiers mods) const;
+    bool handleLatexKey(QKeyEvent *e);
+    bool typeDollar();
+    void toggleStyle(bool bold);
+    bool continueList();
+    bool pasteClipboardImage();
+    EnvironmentPair environmentAt(int pos) const;
+    void syncEnvironment(const EnvironmentPair &before, int oldLength);
+    void highlightEnvironment();
+    std::vector<Item> pathItems() const;
+    void processKey(QKeyEvent *e);
     void refreshDocumentMacros();
 
     // campi del modello
@@ -221,6 +260,10 @@ private:
     int m_visibleFindHighlightCount = 0;
 
     // misure
+    SpellMarker *m_spelling = nullptr;
+    QString m_baseDir;
+    QPair<int, int> m_environmentRange{-1, -1};
+    bool m_renamingEnvironment = false;
     double m_keyTime = -1;
     double m_completionKeyTime = -1;
     std::vector<double> m_keyLatencies;

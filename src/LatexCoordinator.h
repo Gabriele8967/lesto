@@ -56,6 +56,11 @@ public:
     void setRememberedMain(const QString &chapterRelPath, const QString &mainRelPath);
     void loadBibKeysForDoc(DocumentRecord *doc);
     QHash<QString, QByteArray> openLatexOverlays() const;
+    // Cartella da cui LaTeX risolve i percorsi relativi: quella del documento principale (vuota se senza nome).
+    QString baseDirFor(const DocumentRecord *doc) const;
+    // Per un capitolo: aggiunge il pacchetto al documento principale (nella sua scheda se è aperto, altrimenti
+    // nel file) e lo dice nella barra di stato. Senza, la compilazione si fermerebbe.
+    void ensureMainPackage(const DocumentRecord *chapter, const QString &package);
     quint64 currentTargetRev() const { return m_targetSourceRev; }
     bool hasPendingExport() const { return m_pendingExport.has_value(); }
     void cancelPendingExport() { m_pendingExport.reset(); }

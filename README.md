@@ -208,6 +208,14 @@ con i pacchetti equivalenti (vedi [Compilazione per sviluppatori](#installazione
     bastano le prime lettere del nome o una parola chiave (`\pila`, `\riduzione`), poi `Tab`. `Ctrl+M`
     apre l'elenco con la ricerca; **Le mie formule…** apre `~/.config/Lesto/formule.txt`, dove
     aggiungerne altre (`nome ;; formula ;; descrizione ;; parole chiave`).
+  - **Scrittura assistita**: `\begin` si chiude da solo con `Tab`, `Invio` o scritto a mano; `Invio` in un
+    elenco aggiunge `\item` e su una voce vuota esce; `$` si comporta come una parentesi; `Ctrl+B` e
+    `Ctrl+I` per grassetto e corsivo; il nome di un ambiente si corregge insieme in `\begin` e `\end`;
+    `Ctrl+Invio` ricompila. `\input{`, `\includegraphics{` e `\usepackage{` propongono file del progetto e
+    pacchetti. Un'immagine incollata diventa un file in `immagini/` e una figura.
+  - **Sezioni** nella barra laterale, **Conta le parole** e **Controllo ortografico** (menu Modifica) nella
+    lingua di `babel`, con suggerimenti dal tasto destro. Servono `libhunspell` e i dizionari
+    (`sudo apt install libhunspell-1.7-0 hunspell-it hunspell-en-us`).
   - **PDF a richiesta**: il documento si compila all'apertura e poi solo con **Ricompila** (`F5`). Dalla
     barra di stato si può scegliere «Quando salvo» o «Mentre scrivo». Il pannello si stringe trascinando
     il bordo e si nasconde con `Ctrl+\`, con ✕ o trascinandolo fino in fondo; la scelta è ricordata.
@@ -297,7 +305,8 @@ cmake --install build --prefix ~/.local    # installazione utente (bin, .desktop
 | `Ctrl+Shift+F` | Ricerca nel contenuto del progetto (`ripgrep`) |
 | `Ctrl+L` | Selettore unificato linguaggi, nuova prova, bersaglio F5 e configurazione strumenti |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Passa tra schede recenti (MRU) conservando cursore, console e PDF |
-| `Ctrl+B` | Mostra / nasconde la barra laterale (File / Ricerca / Git) |
+| `Ctrl+B` | Mostra / nasconde la barra laterale (File / Ricerca / Git / Sezioni). Mentre scrivi in LaTeX: grassetto |
+| `Ctrl+I` / `Ctrl+Invio` (LaTeX) | Corsivo / Ricompila |
 | `Ctrl+J` | Mostra / nasconde il pannello inferiore (Terminale / Esecuzione) |
 | `F5` / `Shift+F5` | Esegui programma o compila LaTeX / Ferma processo e figli |
 | `Ctrl+E` | Esporta PDF della compilazione completa |

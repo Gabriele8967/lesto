@@ -1,5 +1,11 @@
 #include "LatexEditor.h"
 
+#include "SpellChecker.h"
+
+#include <QAction>
+#include <QPointer>
+#include <QMenu>
+#include <QContextMenuEvent>
 #include <QLabel>
 
 #include "AutoIndent.h"
@@ -662,7 +668,7 @@ bool LatexEditor::event(QEvent *e)
              (key == Qt::Key_Z || key == Qt::Key_Y || key == Qt::Key_X || key == Qt::Key_C ||
               key == Qt::Key_V || key == Qt::Key_A)) ||
             (mods == (Qt::ControlModifier | Qt::ShiftModifier) && key == Qt::Key_Z);
-        if (isNativeEdit) {
+        if (isNativeEdit || isLatexShortcut(key, mods)) {
             e->accept();
             return true;
         }
@@ -672,6 +678,37 @@ bool LatexEditor::event(QEvent *e)
 
 void LatexEditor::keyPressEvent(QKeyEvent *e)
 {
+    // Il nome di un ambiente già chiuso si corregge in entrambi i capi, in un solo annullamento.
+    const bool changes = m_isLatex && !isReadOnly() && !(e->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) &&
+                         e->key() != Qt::Key_Shift;
+    EnvironmentPair pair;
+    if (changes) {
+        const int a = int(sci(SCI_GETSELECTIONSTART)), b = int(sci(SCI_GETSELECTIONEND));
+        pair = environmentAt(a);
+        if (b > pair.start + pair.name.toUtf8().size())
+            pair.partner = -1;
+        // Appena inserito da un modello: i due nomi sono già campi collegati, ci pensa il modello.
+        for (const Field &f : m_fields)
+            if (f.number > 0 && f.start == pair.start)
+                pair.partner = -1;
+    }
+    if (pair.partner < 0) {
+        processKey(e);
+        return;
+    }
+    const int length = int(sci(SCI_GETTEXTLENGTH));
+    m_renamingEnvironment = true;
+    beginUndoAction();
+    processKey(e);
+    syncEnvironment(pair, length);
+    endUndoAction();
+    m_renamingEnvironment = false;
+}
+
+void LatexEditor::processKey(QKeyEvent *e)
+{
+    if (handleLatexKey(e))
+        return;
     const int key = e->key();
     const Qt::KeyboardModifiers mods = e->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
 
@@ -737,7 +774,7 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
             return;
         case Qt::Key_Return:
         case Qt::Key_Enter:
-            if (!m_isLatex && !mods) {
+            if (!mods && (!m_isLatex || enterAcceptsCompletion())) {
                 acceptCompletion();
                 return;
             }
@@ -826,6 +863,10 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
     }
 
     // Invio (Return / Enter): indentazione automatica guidata dal profilo + blocco su 3 righe
+    if (!mods && (key == Qt::Key_Return || key == Qt::Key_Enter) && m_isLatex &&
+        (closeEnvironmentOnEnter() || continueList()))
+        return;
+
     if (!mods && (key == Qt::Key_Return || key == Qt::Key_Enter) && prof) {
         beginUndoAction();
         if (hasSelectedText())
@@ -1039,6 +1080,55 @@ void LatexEditor::paintEvent(QPaintEvent *e)
     }
 }
 
+SpellMarker *LatexEditor::spelling()
+{
+    if (!m_spelling)
+        m_spelling = new SpellMarker(this);
+    return m_spelling;
+}
+
+void LatexEditor::contextMenuEvent(QContextMenuEvent *e)
+{
+    int start = 0;
+    const int pos = int(sci(SCI_POSITIONFROMPOINT, e->pos().x(), e->pos().y()));
+    const QString word = m_spelling ? m_spelling->misspelledAt(pos, &start) : QString();
+    if (word.isEmpty()) {
+        QsciScintilla::contextMenuEvent(e);
+        return;
+    }
+    // I suggerimenti arrivano dal thread del dizionario: il menu si apre subito e si completa.
+    auto *menu = createStandardContextMenu();
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    QAction *top = menu->actions().value(0);
+    auto *waiting = new QAction(tr("Cerco suggerimenti…"), menu);
+    waiting->setEnabled(false);
+    auto *add = new QAction(tr("Aggiungi «%1» al dizionario").arg(word), menu);
+    connect(add, &QAction::triggered, this, [word] { SpellService::instance().addToUserDictionary(word); });
+    menu->insertAction(top, waiting);
+    menu->insertAction(top, add);
+    menu->insertSeparator(top);
+    SpellService::instance().suggest(m_spelling->language(), word,
+        [this, self = QPointer<LatexEditor>(this), menu = QPointer<QMenu>(menu), waiting, start, word](const QStringList &list) {
+            if (!self || !menu)
+                return;
+            for (const QString &s : list) {
+                auto *a = new QAction(s, menu);
+                connect(a, &QAction::triggered, this, [this, start, word, s] {
+                    const int end = start + int(word.toUtf8().size());
+                    if (range(start, end) != word)
+                        return;
+                    beginUndoAction();
+                    replaceRange(start, end, s);
+                    endUndoAction();
+                });
+                menu->insertAction(waiting, a);
+            }
+            waiting->setText(tr("Nessun suggerimento"));
+            waiting->setVisible(list.isEmpty());
+        });
+    menu->popup(e->globalPos());
+}
+
 void LatexEditor::focusOutEvent(QFocusEvent *e)
 {
     hidePopup();
@@ -1101,6 +1191,8 @@ void LatexEditor::onUpdateUi(int updated)
         if (m_hasFindHighlights || m_langId == QLatin1String("markdown"))
             emit viewportChanged();
     }
+    if (updated & (SC_UPDATE_SELECTION | SC_UPDATE_CONTENT))
+        highlightEnvironment();
     if (!(updated & SC_UPDATE_SELECTION) || m_fields.empty())
         return;
     const int pos = cursorPosition();
@@ -1329,7 +1421,17 @@ bool LatexEditor::isMathAt(int pos) const
     static const QRegularExpression blank(QStringLiteral("\n[ \t\r]*\n"));
     const QString before = range(qMax(0, pos - 8000), pos);
     const int cut = int(before.lastIndexOf(blank));
-    return LatexContext::isMathMode(cut < 0 ? before : before.mid(cut));
+    if (cut < 0)
+        return LatexContext::isMathMode(before);
+    // Eccezione: un ambiente matematico ancora aperto. Lì una riga vuota è solo un punto da riempire.
+    static const QRegularExpression edge(QStringLiteral(
+        R"re((?<!\\)\\(?:(begin)|end)\{(?:equation|align|gather|multline|eqnarray|math|displaymath|flalign|alignat)\*?\}|(?<!\\)\\(?:(\[)|\]))re"));
+    QRegularExpressionMatch last;
+    for (auto it = edge.globalMatch(before); it.hasNext();)
+        last = it.next();
+    if (last.hasMatch() && last.capturedStart() < cut && (last.hasCaptured(1) || last.hasCaptured(2)))
+        return LatexContext::isMathMode(before.mid(last.capturedStart()));
+    return LatexContext::isMathMode(before.mid(cut));
 }
 
 void LatexEditor::insertEntry(int from, int to, const CompletionEntry &entry)
@@ -1502,6 +1604,9 @@ void LatexEditor::updatePopup(bool explicitTrigger)
             items.resize(60);
         break;
     }
+    case LatexContext::Kind::Path:
+        items = pathItems();
+        break;
     case LatexContext::Kind::None:
         break;
     }
@@ -1533,6 +1638,8 @@ void LatexEditor::updatePopup(bool explicitTrigger)
                 label += QStringLiteral(" · aggiunge $ $");
         } else {
             label = it.value;
+            if (!it.detail.isEmpty())
+                label += QStringLiteral("   ") + it.detail;
         }
         m_popup->addItem(label);
     }
@@ -1668,6 +1775,41 @@ void LatexEditor::mergeLspCompletions(quint64 rev, int expectedCursorPos, const 
     }
 }
 
+// In LaTeX Invio va a capo, tranne quando si sceglie un ambiente: lì un a capo spezzerebbe il \begin.
+bool LatexEditor::enterAcceptsCompletion() const
+{
+    if (m_ctx.kind == LatexContext::Kind::Environment)
+        return true;
+    const int row = m_popup->currentRow();
+    const CompletionEntry *en = row >= 0 && row < int(m_items.size()) ? m_items[row].entry : nullptr;
+    return m_ctx.kind == LatexContext::Kind::Command && en && en->trigger == QLatin1String("\\begin") &&
+           m_ctx.prefix.size() >= 4;
+}
+
+// Quanti \begin{env} del documento non hanno il loro \end{env} (negativo se ci sono \end in più).
+int LatexEditor::unclosedEnvironments(const QString &env) const
+{
+    const QByteArray all = LatexContext::withoutComments(text()).toUtf8(), name = env.toUtf8();
+    return int(all.count("\\begin{" + name + "}")) - int(all.count("\\end{" + name + "}"));
+}
+
+// Invio dopo un \begin{...} scritto a mano: aggiunge il corpo e il \end, se manca.
+bool LatexEditor::closeEnvironmentOnEnter()
+{
+    static const QRegularExpression re(QStringLiteral(
+        R"re(^\s*\\begin\{([A-Za-z]+\*?)\}(?:\[[^\]]*\]|\{(?:[^{}]|\{[^{}]*\})*\})*\s*$)re"));
+    const int pos = cursorPosition();
+    const int line = int(sci(SCI_LINEFROMPOSITION, pos));
+    if (!m_autoCloseEnabled || isReadOnly() || hasSelectedText() || pos != int(sci(SCI_GETLINEENDPOSITION, line)))
+        return false;
+    const auto m = re.match(range(int(sci(SCI_POSITIONFROMLINE, line)), pos));
+    if (!m.hasMatch() || unclosedEnvironments(m.captured(1)) <= 0)
+        return false;
+    const QString env = m.captured(1);
+    insertSnippet(pos, pos, "\n\t" + CompletionIndex::instance().environmentBody(env) + "\n\\end{" + env + "}");
+    return true;
+}
+
 void LatexEditor::acceptCompletion()
 {
     const int row = m_popup->currentRow();
@@ -1722,7 +1864,10 @@ void LatexEditor::acceptCompletion()
         const int lineEnd = int(sci(SCI_GETLINEENDPOSITION, sci(SCI_LINEFROMPOSITION, pos)));
         const QString after = range(pos, lineEnd);
         const bool isBegin = lineBeforeCursor().endsWith("\\begin{" + ctx.prefix);
-        if (isBegin && after.trimmed().isEmpty()) {
+        const bool alone = after.trimmed().isEmpty() || after.trimmed() == QLatin1String("}");
+        // La riga che si sta scrivendo può contare già come apertura, se la graffa è stata chiusa da sola.
+        const int own = after.startsWith('}') && ctx.prefix == env ? 1 : 0;
+        if (isBegin && alone && !m_renamingEnvironment && unclosedEnvironments(env) - own >= 0) {
             insertSnippet(from, lineEnd, env + "}\n\t" + body + "\n\\end{" + env + "}");
         } else {
             const bool closing = after.startsWith('}');
@@ -1731,6 +1876,7 @@ void LatexEditor::acceptCompletion()
         break;
     }
     case LatexContext::Kind::Label:
+    case LatexContext::Kind::Path:
     case LatexContext::Kind::Citation: {
         const bool closing = range(pos, pos + 1) == QLatin1String("}");
         endSnippet();

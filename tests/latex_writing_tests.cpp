@@ -300,6 +300,37 @@ private slots:
         QCOMPARE(ed.text(), QString("$\\frac{\\sqrt{x}+1}{\\alpha}$!"));
     }
 
+    // Qualunque sia il modo di scriverlo (Tab, Invio, a mano), \\begin{...} riceve sempre il suo \\end.
+    void environmentsAlwaysClose()
+    {
+        const QString want = "\\begin{equation}\n  x\n\\end{equation}\n\\end{document}\n";
+        const auto result = [](const QStringList &keys, const QByteArray &before = {}) {
+            LatexEditor ed;
+            ed.resize(900, 500);
+            ed.show();
+            ed.setUtf8Text(before + "\n\\end{document}\n");
+            ed.SendScintilla(QsciScintillaBase::SCI_GOTOPOS, (unsigned long)before.size());
+            for (const QString &k : keys) {
+                if (k == "TAB" || k == "INVIO")
+                    QTest::keyClick(&ed, k == "TAB" ? Qt::Key_Tab : Qt::Key_Return);
+                else
+                    QTest::keyClicks(&ed, k);
+            }
+            return ed.text();
+        };
+        QCOMPARE(result({"\\begin", "TAB", "equation", "TAB", "x"}), want);
+        QCOMPARE(result({"\\begin", "INVIO", "equation", "INVIO", "x"}), want);
+        QCOMPARE(result({"\\begin{equation}", "INVIO", "x"}), want);
+        QCOMPARE(result({"\\begin{", "equation", "INVIO", "x"}), want);
+        QCOMPARE(result({"\\begin{", "equa", "TAB", "x"}), want);
+        // Già chiuso: nessun secondo \\end. Annidato nello stesso ambiente: il suo \\end arriva.
+        QCOMPARE(result({"INVIO", "y"}, "\\begin{center}\n\\end{center}\n\\begin{center}").count("\\end{center}"), 2);
+        QCOMPARE(result({"INVIO"}, "\\end{itemize}\n\\begin{itemize}").count("\\end{itemize}"), 1);
+        // Riga vuota dentro equation: è ancora matematica, niente dollari.
+        QVERIFY(!result({"\\linguaggio", "TAB"}, "\\begin{equation}\n  \n  ").contains('$'));
+        QVERIFY(result({"\\linguaggio", "TAB"}, "\\begin{equation}\nx\n\\end{equation}\n\n").contains('$'));
+    }
+
     void documentMacrosAndTheorems()
     {
         LatexEditor ed;
