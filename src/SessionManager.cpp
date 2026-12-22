@@ -16,12 +16,43 @@
 
 #include <csignal>
 #include <functional>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace {
 
+QString canonicalizePath(const QString &path)
+{
+    if (path.isEmpty())
+        return {};
+    const QFileInfo fi(path);
+    const QString canon = fi.canonicalFilePath();
+    if (!canon.isEmpty())
+        return canon;
+    QString cur = QDir::cleanPath(fi.absoluteFilePath());
+    QStringList tail;
+    while (!cur.isEmpty()) {
+        const QFileInfo cfi(cur);
+        const QString c = cfi.canonicalFilePath();
+        if (!c.isEmpty()) {
+            QString res = c;
+            for (int i = tail.size() - 1; i >= 0; --i)
+                res = QDir(res).filePath(tail.at(i));
+            return QDir::cleanPath(res);
+        }
+        const QString parent = QDir::cleanPath(cfi.path());
+        if (parent == cur)
+            break;
+        tail.push_back(cfi.fileName());
+        cur = parent;
+    }
+    return fi.absoluteFilePath();
+}
+
 QString projectKey(const QString &projectDir)
 {
-    const QString norm = projectDir.isEmpty() ? QStringLiteral("__global__") : QDir(projectDir).absolutePath();
+    const QString norm = projectDir.isEmpty() ? QStringLiteral("__global__") : canonicalizePath(projectDir);
     return QString::fromLatin1(QCryptographicHash::hash(norm.toUtf8(), QCryptographicHash::Sha1).toHex().left(16));
 }
 
@@ -31,6 +62,15 @@ bool isPidAliveNonZombie(qint64 pid)
         return false;
     if (::kill(pid_t(pid), 0) != 0)
         return false;
+#ifdef __APPLE__
+    struct kinfo_proc kp {};
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+    size_t len = sizeof(kp);
+    if (::sysctl(mib, 4, &kp, &len, nullptr, 0) == 0 && len == sizeof(kp)) {
+        if (kp.kp_proc.p_stat == SZOMB)
+            return false;
+    }
+#else
     QFile statFile(QStringLiteral("/proc/%1/stat").arg(pid));
     if (statFile.open(QIODevice::ReadOnly)) {
         const QByteArray d = statFile.readAll();
@@ -41,6 +81,7 @@ bool isPidAliveNonZombie(qint64 pid)
                 return false;
         }
     }
+#endif
     return true;
 }
 
@@ -616,18 +657,20 @@ QVector<RecoveredDraft> SessionManager::loadRecoverableDrafts(const QString &cur
 
     const QString rootPath = recoveryDir();
     const QDir root(rootPath);
-    const QString normProj = projectDir.isEmpty() ? QString() : QDir(projectDir).absolutePath();
-    const QString normFile = filePathFilter.isEmpty() ? QString() : QFileInfo(filePathFilter).absoluteFilePath();
+    const QString normProj = projectDir.isEmpty() ? QString() : canonicalizePath(projectDir);
+    const QString normFile = filePathFilter.isEmpty() ? QString() : canonicalizePath(filePathFilter);
 
     auto matchesMeta = [&](const QString &dProjectDir, const QString &dFilePath) {
+        const QString dp = dProjectDir.isEmpty() ? QString() : canonicalizePath(dProjectDir);
+        const QString df = dFilePath.isEmpty() ? QString() : canonicalizePath(dFilePath);
         if (!normFile.isEmpty()) {
-            return (!dFilePath.isEmpty() && QFileInfo(dFilePath).absoluteFilePath() == normFile) ||
-                   (!normProj.isEmpty() && !dProjectDir.isEmpty() && QDir(dProjectDir).absolutePath() == normProj);
+            return (!df.isEmpty() && df == normFile) ||
+                   (!normProj.isEmpty() && !dp.isEmpty() && dp == normProj);
         }
         if (!normProj.isEmpty()) {
-            if (!dProjectDir.isEmpty() && QDir(dProjectDir).absolutePath() == normProj)
+            if (!dp.isEmpty() && dp == normProj)
                 return true;
-            if (!dFilePath.isEmpty() && QFileInfo(dFilePath).absoluteFilePath().startsWith(normProj + '/'))
+            if (!df.isEmpty() && df.startsWith(normProj + '/'))
                 return true;
             return false;
         }

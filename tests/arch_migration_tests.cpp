@@ -496,8 +496,9 @@ private slots:
         }
         const ProjectSessionState sess = SessionManager::loadProjectSession(proj.path());
         bool sessionPointsToNew = false;
+        const QString canonNewFile = QFileInfo(newFile).canonicalFilePath();
         for (const auto &ts : sess.tabs) {
-            if (ts.filePath == QFileInfo(newFile).absoluteFilePath())
+            if (ts.filePath == canonNewFile)
                 sessionPointsToNew = true;
         }
         QVERIFY2(draftPointsToNew, "I metadati della bozza su disco puntano ancora al vecchio percorso!");
@@ -1892,7 +1893,7 @@ private slots:
         GitClient gc;
         gc.setContext(1, repoWithSpace, true);
         QVERIFY(spinUntil([&] { return gc.lastStatus().isRepo; }, 5000));
-        QCOMPARE(gc.workTreeRoot(), QDir(repoWithSpace).absolutePath());
+        QCOMPARE(gc.workTreeRoot(), QDir(repoWithSpace).canonicalPath());
         gc.stageFile(QStringLiteral("a.c"));
         QVERIFY(spinUntil([&] { return gc.lastStatus().stagedFiles().contains(QStringLiteral("a.c")); }, 5000));
 
@@ -2695,7 +2696,7 @@ private slots:
         GitClient client;
         client.setContext(2, repoLf, true);
         QVERIFY(spinUntil([&] { return client.lastStatus().isRepo && !client.lastStatus().files.isEmpty(); }, 5000));
-        QCOMPARE(client.workTreeRoot(), QDir(repoLf).absolutePath());
+        QCOMPARE(client.workTreeRoot(), QDir(repoLf).canonicalPath());
         QVERIFY(client.lastStatus().files.first().relPath == QLatin1String("solo_lf.txt"));
     }
 

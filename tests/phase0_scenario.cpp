@@ -339,7 +339,11 @@ private slots:
         const int line = lineContaining(m_ed, "accetta le parole");
         QVERIFY(line >= 0);
         m_ed->setCursorPosition(line, 0);
+#ifdef __APPLE__
+        QTest::keyClick(m_ed, Qt::Key_Right, Qt::ControlModifier);
+#else
         QTest::keyClick(m_ed, Qt::Key_End);
+#endif
         QTest::keyClick(m_ed, Qt::Key_Left);
         QTest::keyClick(m_ed, Qt::Key_Left); // prima di " La frazione", dentro la frase
 
@@ -393,7 +397,11 @@ private slots:
         const int line = lineContaining(m_ed, "\\frac{1}{2}");
         QVERIFY(line >= 0);
         m_ed->setCursorPosition(line, 0);
+#ifdef __APPLE__
+        QTest::keyClick(m_ed, Qt::Key_Right, Qt::ControlModifier);
+#else
         QTest::keyClick(m_ed, Qt::Key_End);
+#endif
         QTest::keyClick(m_ed, Qt::Key_Left);
         QTest::keyClick(m_ed, Qt::Key_Left); // tra "}" e "$"
         int cl, ci;

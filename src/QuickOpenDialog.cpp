@@ -111,6 +111,8 @@ void QuickOpenDialog::hideEvent(QHideEvent *e)
     QDialog::hideEvent(e);
     stopIndexing();
     releaseIndexMemory();
+    if (QWidget *p = parentWidget(); p && p->window()->isVisible())
+        p->window()->activateWindow();
 }
 
 void QuickOpenDialog::startIndexing()

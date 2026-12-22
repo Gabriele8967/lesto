@@ -47,6 +47,7 @@ signals:
 
 protected:
     bool eventFilter(QObject *obj, QEvent *e) override;
+    void hideEvent(QHideEvent *e) override;
 
 private:
     void rebuildList();

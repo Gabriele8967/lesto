@@ -108,7 +108,11 @@ void BottomPanel::ensureShellStarted(const QString &initialDir)
                         : (!m_projectDir.isEmpty() ? m_projectDir : QDir::currentPath());
     QString shell = qEnvironmentVariable("SHELL");
     if (shell.isEmpty() || !QFileInfo::exists(shell))
+#ifdef __APPLE__
+        shell = QStringLiteral("/bin/zsh");
+#else
         shell = QStringLiteral("/bin/bash");
+#endif
     m_shellTerm->setBaseWorkingDir(cwd);
     if (m_shellTerm->startProcess(shell, {}, cwd))
         m_shellInitialized = true;
