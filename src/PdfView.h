@@ -22,6 +22,10 @@ struct PdfSearchHit {
     QVector<QRectF> rects; // coordinate PDF in punti
 };
 
+// Scurisce i contorni sfumati del testo nero su bianco (immagine RGB32): i caratteri sottili di LaTeX
+// restano leggibili alle risoluzioni normali. Colori, sfondi e interno delle figure non cambiano.
+void strengthenTextEdges(QImage &page);
+
 // Lavoratore che apre i PDF, disegna le pagine, cerca testo ed estrae selezioni fuori dal thread grafico.
 class PdfRenderWorker : public QObject {
     Q_OBJECT

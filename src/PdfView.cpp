@@ -16,6 +16,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 Q_DECLARE_METATYPE(QVector<PdfSearchHit>)
@@ -76,6 +77,38 @@ void PdfRenderWorker::open(int docId, const QString &path, const QString &passwo
     emit opened(docId, sizes, error, needPassword, Clock::nowMs() - t0);
 }
 
+void strengthenTextEdges(QImage &page)
+{
+    if (page.format() != QImage::Format_RGB32)
+        return;
+    constexpr int kWhite = 250;
+    static const std::array<QRgb, 256> darker = [] {
+        std::array<QRgb, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            const int v = int(std::lround(255.0 * std::pow(i / 255.0, 1.8)));
+            t[size_t(i)] = qRgb(v, v, v);
+        }
+        return t;
+    }();
+    const int w = page.width(), h = page.height();
+    const auto white = [](QRgb c) { return qRed(c) >= kWhite && qGreen(c) >= kWhite && qBlue(c) >= kWhite; };
+    // I pixel bianchi non vengono mai modificati: si può lavorare sul posto senza una copia.
+    for (int y = 0; y < h; ++y) {
+        auto *row = reinterpret_cast<QRgb *>(page.scanLine(y));
+        const auto *up = y > 0 ? reinterpret_cast<const QRgb *>(page.constScanLine(y - 1)) : nullptr;
+        const auto *down = y + 1 < h ? reinterpret_cast<const QRgb *>(page.constScanLine(y + 1)) : nullptr;
+        for (int x = 0; x < w; ++x) {
+            const QRgb c = row[x];
+            const int g = qGreen(c);
+            if (g >= kWhite || g == 0 || qRed(c) != g || qBlue(c) != g)
+                continue;
+            if ((x > 0 && white(row[x - 1])) || (x + 1 < w && white(row[x + 1])) || (up && white(up[x])) ||
+                (down && white(down[x])))
+                row[x] = darker[size_t(g)];
+        }
+    }
+}
+
 void PdfRenderWorker::render(int docId, int page, QSize pixelSize, quint64 generation)
 {
     if ((m_abortAll && m_abortAll->load(std::memory_order_relaxed)) ||
@@ -88,6 +121,16 @@ void PdfRenderWorker::render(int docId, int page, QSize pixelSize, quint64 gener
     QPdfDocumentRenderOptions opts;
     opts.setRenderFlags(QPdfDocumentRenderOptions::RenderFlag::Annotations);
     QImage img = doc->render(page, pixelSize, opts);
+    if (!img.isNull()) {
+        // Pagina già opaca su bianco: il thread grafico la copia soltanto, senza fusione dei colori.
+        QImage opaque(img.size(), QImage::Format_RGB32);
+        opaque.fill(Qt::white);
+        QPainter p(&opaque);
+        p.drawImage(0, 0, img);
+        p.end();
+        strengthenTextEdges(opaque);
+        img = opaque;
+    }
     emit rendered(docId, page, img, generation, Clock::nowMs() - t0);
 }
 
@@ -1157,10 +1200,20 @@ void PdfView::paintEvent(QPaintEvent *)
     const int sx = horizontalScrollBar()->value();
     const int sy = verticalScrollBar()->value();
     auto [first, last] = visibleRange(m_cur, sy);
-    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    const QTransform toDevice = p.deviceTransform();
+    const QTransform fromDevice = toDevice.inverted();
     for (int i = first; i <= last; ++i) {
         QRectF r = pageRect(m_cur, i).translated(-sx, -sy);
         auto it = m_cur.images.constFind(i);
+        // Immagine della misura giusta: la si appoggia sui pixel fisici dello schermo, uno a uno. A una
+        // posizione frazionaria verrebbe ricampionata, cioè sfocata (e il ridisegno costerebbe di più).
+        // Solo le immagini provvisorie, durante uno zoom, vengono ridimensionate.
+        const bool exact = it != m_cur.images.constEnd() && it->size() == pixelSizeFor(m_cur, i);
+        if (exact) {
+            const QPointF corner = toDevice.map(r.topLeft());
+            r = fromDevice.mapRect(QRectF(QPointF(std::round(corner.x()), std::round(corner.y())), QSizeF(it->size())));
+        }
+        p.setRenderHint(QPainter::SmoothPixmapTransform, !exact);
         if (it != m_cur.images.constEnd()) {
             if (m_invertPages) {
                 auto invIt = m_cur.invertedImages.constFind(i);
@@ -1182,7 +1235,6 @@ void PdfView::paintEvent(QPaintEvent *)
                 if (invIt != m_cur.invertedImages.constEnd())
                     p.drawImage(r, *invIt);
             } else {
-                p.fillRect(r, Qt::white);
                 p.drawImage(r, *it);
             }
         } else {

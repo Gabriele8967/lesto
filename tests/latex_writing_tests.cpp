@@ -15,6 +15,8 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QLineEdit>
+#include <QPainter>
+#include <QPdfDocument>
 #include <QProcess>
 #include <QScrollBar>
 #include <QSet>
@@ -23,6 +25,8 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
+
+#include <limits>
 
 namespace {
 
@@ -357,6 +361,90 @@ private slots:
         const auto hits = FormulaLibrary::instance().search("pila");
         QVERIFY(hits.size() > 5);
         QCOMPARE(hits.front()->trigger, QString("\\pda"));
+    }
+
+    // Solo i contorni grigi accanto al bianco diventano più scuri; colori e interni restano identici.
+    void strengthenTouchesOnlyTextEdges()
+    {
+        QImage img(20, 20, QImage::Format_RGB32);
+        img.fill(Qt::white);
+        for (int y = 5; y < 15; ++y)
+            for (int x = 2; x < 8; ++x)
+                img.setPixel(x, y, qRgb(128, 128, 128)); // "figura" grigia
+        img.setPixel(12, 10, qRgb(200, 60, 60));         // colore
+        img.setPixel(15, 10, qRgb(128, 128, 128));       // contorno di una lettera
+        const QImage before = img;
+        strengthenTextEdges(img);
+        QVERIFY(qGray(img.pixel(15, 10)) < 90);
+        QCOMPARE(img.pixel(12, 10), before.pixel(12, 10));
+        QCOMPARE(img.pixel(4, 10), before.pixel(4, 10));
+        QCOMPARE(img.pixel(0, 0), before.pixel(0, 0));
+    }
+
+    // Nitidezza: i pixel a schermo sono quelli disegnati dal motore PDF, senza ricampionamento.
+    void pageIsPaintedPixelForPixel()
+    {
+        if (QStandardPaths::findExecutable("pdflatex").isEmpty())
+            QSKIP("pdflatex non installato");
+        QTemporaryDir dir;
+        writeFile(dir.filePath("doc.tex"), sampleTex(40));
+        QProcess tex;
+        tex.setWorkingDirectory(dir.path());
+        tex.start("pdflatex", {"-interaction=nonstopmode", "-no-shell-escape", "doc.tex"});
+        QVERIFY(tex.waitForFinished(60000));
+        QPdfDocument doc;
+        QCOMPARE(doc.load(dir.filePath("doc.pdf")), QPdfDocument::Error::None);
+
+        PdfView view;
+        const qreal dpr = view.devicePixelRatioF();
+        for (const int width : {641, 700, 873}) { // larghezze che danno posizioni frazionarie
+            view.resize(width, 600);
+            view.show();
+            view.showRevision(dir.filePath("doc.pdf"), quint64(width), 0);
+            QTRY_COMPARE(view.displayedRevision(), quint64(width));
+            view.setZoomFactor(0.83);
+            view.verticalScrollBar()->setValue(37);
+            QTRY_VERIFY(view.visiblePagesReady());
+            QTest::qWait(30);
+            const QImage shown = view.viewport()->grab().toImage().convertToFormat(QImage::Format_RGB32);
+
+            const QSizeF pt = doc.pagePointSize(0) * (view.zoomFactor() * 96.0 / 72.0 * dpr);
+            const QImage raw = doc.render(0, QSize(qRound(pt.width()), qRound(pt.height())));
+            QImage page(raw.size(), QImage::Format_RGB32);
+            page.fill(Qt::white);
+            {
+                QPainter p(&page);
+                p.drawImage(0, 0, raw);
+            }
+            QElapsedTimer edges;
+            edges.start();
+            strengthenTextEdges(page);
+            qInfo() << "contorni ms" << edges.nsecsElapsed() / 1e6 << "su" << page.size();
+            const QString out = qEnvironmentVariable("LESTO_NITIDEZZA_DIR");
+            if (!out.isEmpty()) {
+                shown.save(out + QString("/schermo-%1.png").arg(width));
+                page.save(out + QString("/motore-%1.png").arg(width));
+            }
+            // La posizione esatta può variare di un pixel: conta che una corrispondenza perfetta esista.
+            const QPoint guess(qRound(qMax(12 * dpr, (shown.width() - page.width()) / 2.0)), qRound((12 - 37) * dpr));
+            const QRect probe(QPoint(page.width() / 8, 60), QSize(page.width() / 2, 400));
+            qint64 best = std::numeric_limits<qint64>::max();
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    qint64 diff = 0;
+                    for (int y = probe.top(); y <= probe.bottom(); ++y)
+                        for (int x = probe.left(); x <= probe.right(); ++x)
+                            diff += qAbs(qGray(page.pixel(x, y)) - qGray(shown.pixel(QPoint(x + dx, y + dy) + guess)));
+                    best = qMin(best, diff);
+                }
+            }
+            QElapsedTimer t;
+            t.start();
+            for (int i = 0; i < 100; ++i)
+                view.viewport()->repaint();
+            qInfo() << "larghezza" << width << "dpr" << dpr << "differenza" << best << "ridisegno ms" << t.nsecsElapsed() / 1e8;
+            QCOMPARE(best, 0);
+        }
     }
 
     // Ogni formula della libreria deve compilare davvero, senza errori, nel testo.

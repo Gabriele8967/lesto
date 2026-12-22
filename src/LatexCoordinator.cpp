@@ -523,8 +523,6 @@ LatexStatusView LatexCoordinator::statusSummary() const
         info << tr("zoom %1%").arg(qRound(m_pdf->zoomFactor() * 100));
         info << tr("rev. %1").arg(shown);
     }
-    if (m_lastVisibleMs >= 0)
-        info << tr("ultima anteprima %1 ms").arg(qRound(m_lastVisibleMs));
     v.pdfInfoText = info.join(QStringLiteral(" · "));
     v.syncTexStale = isSyncTexMapStale() && m_preview->state() == PreviewController::State::Idle &&
                      m_preview->mode() == PreviewController::Mode::OnSave;
