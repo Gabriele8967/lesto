@@ -111,8 +111,12 @@ void QuickOpenDialog::hideEvent(QHideEvent *e)
     QDialog::hideEvent(e);
     stopIndexing();
     releaseIndexMemory();
+#ifdef __APPLE__
+    // Su macOS la finestra principale resta inattiva dopo un popup e le scorciatoie non scattano.
+    // Altrove ci pensa il gestore delle finestre: forzarlo toglierebbe il fuoco a un'altra applicazione.
     if (QWidget *p = parentWidget(); p && p->window()->isVisible())
         p->window()->activateWindow();
+#endif
 }
 
 void QuickOpenDialog::startIndexing()

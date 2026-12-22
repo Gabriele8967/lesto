@@ -316,8 +316,12 @@ bool LanguageSelectorPopup::eventFilter(QObject *obj, QEvent *e)
 void LanguageSelectorPopup::hideEvent(QHideEvent *e)
 {
     QDialog::hideEvent(e);
+#ifdef __APPLE__
+    // Su macOS la finestra principale resta inattiva dopo un popup e le scorciatoie non scattano.
+    // Altrove ci pensa il gestore delle finestre: forzarlo toglierebbe il fuoco a un'altra applicazione.
     if (QWidget *p = parentWidget(); p && p->window()->isVisible())
         p->window()->activateWindow();
+#endif
 }
 
 void LanguageSelectorPopup::openToolConfigDialog(const QString &langId, QWidget *parent)
