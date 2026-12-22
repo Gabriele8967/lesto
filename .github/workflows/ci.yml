@@ -49,7 +49,7 @@ jobs:
           path: phase0-report
 
   macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Dipendenze (Homebrew + BasicTeX)
