@@ -17,6 +17,8 @@ class WorkspaceRunCoordinator;
 class QVBoxLayout;
 class QWidget;
 
+class FormulaPalette;
+
 // Coordinatore dedicato al ripristino affidabile del fuoco e cursore visibile (C1: g7.sh/g3.sh)
 // e al ciclo di vita pigro delle barre/dialoghi/popup transitori (Trova/Sostituisci, Vai alla riga,
 // Cerca file Ctrl+P, Selettore linguaggio Ctrl+L).
@@ -52,6 +54,7 @@ public:
     void findPrevious();
     void openGotoLineDialog();
     void openQuickOpen();
+    void openFormulaPalette();
     void openLanguageSelector(QWidget *anchorWidget);
     void openToolConfigForActiveDoc();
     void applyTheme();
@@ -68,5 +71,6 @@ private:
 
     FindReplaceBar *m_findBar = nullptr;
     QuickOpenDialog *m_quickOpen = nullptr;
+    FormulaPalette *m_formulas = nullptr;
     LanguageSelectorPopup *m_langPopup = nullptr;
 };

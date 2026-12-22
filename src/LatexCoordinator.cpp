@@ -54,6 +54,7 @@ LatexCoordinator::LatexCoordinator(DocumentController *docs,
         DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
         return (d && d->editor) ? d->editor->utf8Text() : QByteArray();
     });
+    m_preview->setMode(savedPreviewMode());
     m_preview->setOverlaysProvider([this] { return openLatexOverlays(); });
 
     connect(m_preview, &PreviewController::stateChanged, this, &LatexCoordinator::statusChanged);
@@ -93,6 +94,34 @@ LatexCoordinator::LatexCoordinator(DocumentController *docs,
             emit errorBannerChanged(tr("Revisione %1: %2").arg(rev).arg(err).toHtmlEscaped(), pal.errorFg);
         });
     }
+}
+
+PreviewController::Mode LatexCoordinator::savedPreviewMode()
+{
+    const QString v = QSettings().value(QStringLiteral("latex/previewMode")).toString();
+    if (v == QLatin1String("live"))
+        return PreviewController::Mode::Live;
+    if (v == QLatin1String("save"))
+        return PreviewController::Mode::OnSave;
+    return PreviewController::Mode::Manual;
+}
+
+void LatexCoordinator::setPreviewMode(PreviewController::Mode mode)
+{
+    m_preview->setMode(mode);
+    QSettings().setValue(QStringLiteral("latex/previewMode"),
+                         mode == PreviewController::Mode::Live     ? QStringLiteral("live")
+                         : mode == PreviewController::Mode::OnSave ? QStringLiteral("save")
+                                                                   : QStringLiteral("manual"));
+}
+
+// All'apertura di un documento il PDF viene prodotto una volta. In modalità manuale tornare su una
+// scheda modificata non ricompila: lo decide solo l'utente.
+bool LatexCoordinator::shouldCompileOnActivate(bool targetChanged) const
+{
+    if (targetChanged || !m_pdf || !m_pdf->hasDocument())
+        return true;
+    return m_preview->mode() != PreviewController::Mode::Manual && m_pdf->displayedRevision() != m_targetSourceRev;
 }
 
 void LatexCoordinator::setInstanceId(const QString &instanceId)
@@ -236,7 +265,7 @@ void LatexCoordinator::configureProjectForDoc(DocumentRecord *doc, bool interact
         const quint64 edRev = doc->editor->revision();
         if (changed)
             m_targetSourceRev = edRev;
-        if (changed || !m_pdf || !m_pdf->hasDocument() || m_pdf->displayedRevision() != m_targetSourceRev) {
+        if (shouldCompileOnActivate(changed)) {
             m_targetSourceRev = qMax(m_targetSourceRev, edRev);
             m_preview->notifyEdit(m_targetSourceRev);
             m_preview->requestDraftNow();
@@ -284,7 +313,7 @@ void LatexCoordinator::configureProjectForDoc(DocumentRecord *doc, bool interact
     const quint64 edRev = doc->editor->revision();
     if (targetChanged)
         m_targetSourceRev = edRev;
-    if (targetChanged || !m_pdf || !m_pdf->hasDocument() || m_pdf->displayedRevision() != m_targetSourceRev) {
+    if (shouldCompileOnActivate(targetChanged)) {
         m_targetSourceRev = qMax(m_targetSourceRev, edRev);
         m_preview->notifyEdit(m_targetSourceRev);
         m_preview->requestDraftNow();
@@ -481,6 +510,8 @@ LatexStatusView LatexCoordinator::statusSummary() const
     } else if (hasPdf && shown == edRev && !m_pdf->pendingRevision()) {
         text = tr("PDF aggiornato");
         v.chipColor = pal.successFg;
+    } else if (m_preview->mode() == PreviewController::Mode::Manual) {
+        text = tr("Da ricompilare (F5)");
     } else {
         text = tr("Bozza");
     }
@@ -495,7 +526,8 @@ LatexStatusView LatexCoordinator::statusSummary() const
     if (m_lastVisibleMs >= 0)
         info << tr("ultima anteprima %1 ms").arg(qRound(m_lastVisibleMs));
     v.pdfInfoText = info.join(QStringLiteral(" · "));
-    v.syncTexStale = isSyncTexMapStale() && m_preview->state() == PreviewController::State::Idle;
+    v.syncTexStale = isSyncTexMapStale() && m_preview->state() == PreviewController::State::Idle &&
+                     m_preview->mode() == PreviewController::Mode::OnSave;
     return v;
 }
 

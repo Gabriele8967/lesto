@@ -679,6 +679,8 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
     if (key == Qt::Key_Space && (e->modifiers() & Qt::ControlModifier)) {
         m_keyTime = Clock::nowMs();
         updatePopup(true);
+        if (m_isLatex && !m_popup->isVisible() && m_ctx.kind == LatexContext::Kind::None && !isReadOnly())
+            emit formulaPaletteRequested();
         return;
     }
 
@@ -718,6 +720,14 @@ void LatexEditor::keyPressEvent(QKeyEvent *e)
         }
         case Qt::Key_Tab:
             if (!mods && !(e->modifiers() & Qt::ShiftModifier)) {
+                // Simbolo già scritto per intero dentro un campo: Tab passa al campo successivo.
+                const int row = m_popup->currentRow();
+                const CompletionEntry *en = row >= 0 && row < int(m_items.size()) ? m_items[row].entry : nullptr;
+                if (!m_fields.empty() && en && m_ctx.kind == LatexContext::Kind::Command &&
+                    en->trigger == m_ctx.prefix && en->snippet == m_ctx.prefix) {
+                    hidePopup();
+                    break;
+                }
                 acceptCompletion();
                 return;
             }
@@ -1064,8 +1074,12 @@ void LatexEditor::onModified(int pos, int type, const char *, int length, int, i
         return;
     }
     if (type & SC_MOD_INSERTTEXT) {
+        const std::vector<int> order = navOrder();
+        const int current = m_navIndex >= 0 && m_navIndex < int(order.size()) ? order[m_navIndex] : -1;
         for (Field &f : m_fields) {
-            if (pos < f.start) {
+            // I campi successivi (e l'uscita) restano dopo ciò che si scrive nel campo corrente che li tocca.
+            const bool later = current > 0 && (f.number == 0 || f.number > current);
+            if (pos < f.start || (later && pos == f.start)) {
                 f.start += length;
                 f.end += length;
             } else if (pos <= f.end) {
@@ -1252,7 +1266,15 @@ void LatexEditor::endSnippet()
 
 void LatexEditor::insertSnippet(int from, int to, const QString &snippet)
 {
-    endSnippet();
+    // Dentro il campo di un altro modello (es. \sqrt dentro \frac) i campi esterni restano attivi:
+    // dopo quelli interni, Tab prosegue con i successivi.
+    const int outerIdx = m_fields.empty() ? -1 : currentFieldIndex();
+    const bool nested = outerIdx >= 0 && m_fields[outerIdx].number > 0 && from >= m_fields[outerIdx].start &&
+                        to <= m_fields[outerIdx].end;
+    const int outerNumber = nested ? m_fields[outerIdx].number : 0;
+    if (!nested)
+        endSnippet();
+
     const ExpandedSnippet ex = expandSnippet(snippet, lineIndent());
     m_internalEdit = true;
     beginUndoAction();
@@ -1264,17 +1286,86 @@ void LatexEditor::insertSnippet(int from, int to, const QString &snippet)
     std::vector<Field> fields;
     for (const SnippetField &f : ex.fields) {
         const int at = from + int(ex.text.left(f.start).toUtf8().size());
-        fields.push_back({f.number, at, at});
+        fields.push_back({f.number, at, at + int(ex.text.mid(f.start, f.length).toUtf8().size())});
     }
-    bool onlyExit = std::all_of(fields.begin(), fields.end(), [](const Field &f) { return f.number == 0; });
+    const bool onlyExit = std::all_of(fields.begin(), fields.end(), [](const Field &f) { return f.number == 0; });
     if (fields.empty() || onlyExit) {
         sci(SCI_GOTOPOS, fields.empty() ? from + total : fields.front().start);
         return;
     }
-    fields.push_back({-1, from, from + total});
-    m_fields = fields;
-    m_navIndex = 0;
-    selectField(0);
+    if (!nested) {
+        fields.push_back({-1, from, from + total});
+        m_fields = fields;
+        m_navIndex = 0;
+        selectField(0);
+        return;
+    }
+
+    // Rinumera: campo esterno corrente, campi interni, uscita interna, campi esterni successivi.
+    std::set<int> inner;
+    bool innerExit = false;
+    for (const Field &f : fields) {
+        if (f.number > 0)
+            inner.insert(f.number);
+        else
+            innerExit = true;
+    }
+    const int added = int(inner.size()) + (innerExit ? 1 : 0);
+    for (Field &f : m_fields)
+        if (f.number > outerNumber)
+            f.number += added;
+    for (Field f : fields) {
+        f.number = f.number > 0 ? outerNumber + 1 + int(std::distance(inner.begin(), inner.find(f.number)))
+                                : outerNumber + added;
+        m_fields.push_back(f);
+    }
+    selectField(m_navIndex + 1);
+}
+
+// La matematica non attraversa mai una riga vuota: partendo dal paragrafo, un punto di lettura
+// casuale in mezzo a una formula non può invertire la risposta.
+bool LatexEditor::isMathAt(int pos) const
+{
+    static const QRegularExpression blank(QStringLiteral("\n[ \t\r]*\n"));
+    const QString before = range(qMax(0, pos - 8000), pos);
+    const int cut = int(before.lastIndexOf(blank));
+    return LatexContext::isMathMode(cut < 0 ? before : before.mid(cut));
+}
+
+void LatexEditor::insertEntry(int from, int to, const CompletionEntry &entry)
+{
+    if (!entry.mathOnly) {
+        insertSnippet(from, to, entry.snippet);
+        return;
+    }
+    if (isMathAt(from)) {
+        insertSnippet(from, to, entry.formula ? entry.snippet + QStringLiteral("$0") : entry.snippet);
+        return;
+    }
+    const int lineStart = int(sci(SCI_POSITIONFROMLINE, sci(SCI_LINEFROMPOSITION, from)));
+    insertSnippet(from, to, wrapInMath(entry, range(lineStart, from).trimmed().isEmpty()));
+}
+
+void LatexEditor::insertFormula(const CompletionEntry &entry)
+{
+    if (isReadOnly() || !m_isLatex)
+        return;
+    hidePopup();
+    insertEntry(int(sci(SCI_GETSELECTIONSTART)), int(sci(SCI_GETSELECTIONEND)), entry);
+}
+
+void LatexEditor::refreshDocumentMacros()
+{
+    // Solo il preambolo, e solo se è cambiato: nessun costo mentre si scrive nel corpo.
+    QString head = range(0, qMin(int(sci(SCI_GETLENGTH)), 64 * 1024));
+    const int body = int(head.indexOf(QLatin1String("\begin{document}")));
+    if (body >= 0)
+        head.truncate(body);
+    if (head == m_docPreamble)
+        return;
+    m_items.clear(); // le voci mostrate puntano alle macro che stanno per cambiare
+    m_docPreamble = head;
+    m_docMacros = parseDocumentMacros(head);
 }
 
 // ------------------------------------------------------------------ completamento
@@ -1346,22 +1437,45 @@ void LatexEditor::updatePopup(bool explicitTrigger)
     }
     const int pos = cursorPosition();
     m_popupCursorPos = pos;
+    if (m_ctx.kind == LatexContext::Kind::Command || m_ctx.kind == LatexContext::Kind::Environment)
+        refreshDocumentMacros();
     std::vector<Item> items;
     QStringList labels;
     bool math = false;
     const auto &index = CompletionIndex::instance();
     switch (m_ctx.kind) {
     case LatexContext::Kind::Command: {
-        math = LatexContext::isMathMode(range(qMax(0, pos - 4000), pos));
-        for (const CompletionEntry *e : index.commands(m_ctx.prefix, math))
+        math = isMathAt(pos);
+        // Ordine: nome esatto, macro del documento, comandi LaTeX, formule pronte.
+        const auto add = [&](const CompletionEntry *e) {
+            for (const Item &it : items)
+                if (it.entry->trigger == e->trigger)
+                    return;
             items.push_back({m_ctx.kind, e, {}, {}, {}, false, false});
+        };
+        for (const CompletionEntry &e : m_docMacros.commands)
+            if (e.trigger.startsWith(m_ctx.prefix))
+                add(&e);
+        for (const CompletionEntry *e : index.commands(m_ctx.prefix, math))
+            add(e);
+        for (const CompletionEntry *e : FormulaLibrary::instance().byPrefix(m_ctx.prefix))
+            add(e);
+        std::stable_partition(items.begin(), items.end(),
+                              [this](const Item &it) { return it.entry->trigger == m_ctx.prefix; });
         if (items.size() == 1 && items[0].entry->trigger == m_ctx.prefix && items[0].entry->snippet == m_ctx.prefix)
             items.clear();
         break;
     }
     case LatexContext::Kind::Environment:
-        for (const CompletionEntry *e : index.environments(m_ctx.prefix))
-            items.push_back({m_ctx.kind, e, {}, {}, {}, false, false});
+        for (const CompletionEntry &e : m_docMacros.environments)
+            if (e.trigger.startsWith(m_ctx.prefix, Qt::CaseInsensitive))
+                items.push_back({m_ctx.kind, &e, {}, {}, {}, false, false});
+        for (const CompletionEntry *e : index.environments(m_ctx.prefix)) {
+            const bool known = std::any_of(items.begin(), items.end(),
+                                           [e](const Item &it) { return it.entry->trigger == e->trigger; });
+            if (!known)
+                items.push_back({m_ctx.kind, e, {}, {}, {}, false, false});
+        }
         break;
     case LatexContext::Kind::Label:
         if (m_labelsRev != m_rev) {
@@ -1407,13 +1521,16 @@ void LatexEditor::updatePopup(bool explicitTrigger)
     m_popup->clear();
     for (const Item &it : m_items) {
         QString label;
-        if (it.entry) {
+        if (it.entry && it.entry->formula) {
+            label = it.entry->trigger + QStringLiteral("   ") + it.entry->detail + QStringLiteral("   ") +
+                    prettyMath(it.entry->snippet).left(70);
+        } else if (it.entry) {
             label = it.kind == LatexContext::Kind::Command ? snippetPreview(it.entry->snippet) : it.entry->trigger;
             label += QStringLiteral("   ") + it.entry->detail;
             if (!it.entry->package.isEmpty())
                 label += QStringLiteral(" · richiede ") + it.entry->package;
             if (it.entry->mathOnly && !math && it.kind == LatexContext::Kind::Command)
-                label += QStringLiteral(" · solo in matematica");
+                label += QStringLiteral(" · aggiunge $ $");
         } else {
             label = it.value;
         }
@@ -1581,11 +1698,7 @@ void LatexEditor::acceptCompletion()
     switch (item.kind) {
     case LatexContext::Kind::Command: {
         if (item.entry) {
-            const bool math = LatexContext::isMathMode(range(qMax(0, from - 4000), from));
-            QString snip = item.entry->snippet;
-            if (item.entry->mathOnly && !math)
-                snip = item.entry->trigger;
-            insertSnippet(from, pos, snip);
+            insertEntry(from, pos, *item.entry);
             updatePopup(false);
         } else {
             const QString ins = item.insertText.isEmpty() ? item.value : item.insertText;

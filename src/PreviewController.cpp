@@ -675,7 +675,7 @@ void PreviewController::setEnabled(bool on)
 void PreviewController::setMode(Mode m)
 {
     m_mode = m;
-    if (m == Mode::OnSave)
+    if (m != Mode::Live)
         m_debounce.stop();
     emit stateChanged();
 }

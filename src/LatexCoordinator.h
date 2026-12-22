@@ -41,6 +41,10 @@ public:
     quint64 lastShownRevision() const { return m_lastShownRev; }
     QString currentMainRelPath() const { return m_preview ? m_preview->mainRelPath() : QString(); }
 
+    // Quando ricompilare (Manual predefinito: solo con Ricompila / F5), ricordato tra le sessioni.
+    static PreviewController::Mode savedPreviewMode();
+    void setPreviewMode(PreviewController::Mode mode);
+
     void setInstanceId(const QString &instanceId);
     void setSimulatedDelay(int ms);
     void setExportPathForTest(const QString &path) { m_exportPathOverride = path; }
@@ -78,6 +82,7 @@ signals:
     void openLocationRequested(const QString &absPath, int line1Based, int col0Based);
 
 private:
+    bool shouldCompileOnActivate(bool targetChanged) const;
     void onCompileResult(const CompileResult &r);
     void finishExport(const CompileResult &r);
 

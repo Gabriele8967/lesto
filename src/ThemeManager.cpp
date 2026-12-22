@@ -521,7 +521,7 @@ void ThemeManager::applyToApplication()
             background-color: %4;
         }
         QSplitter::handle:horizontal {
-            width: 1px;
+            width: 5px;
         }
         QSplitter::handle:vertical {
             height: 1px;

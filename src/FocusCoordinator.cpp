@@ -1,6 +1,8 @@
 #include "FocusCoordinator.h"
 
 #include "FindReplaceBar.h"
+#include "FormulaLibrary.h"
+#include "FormulaPalette.h"
 #include "LanguageProfile.h"
 #include "LanguageSelector.h"
 #include "LatexCoordinator.h"
@@ -149,6 +151,31 @@ void FocusCoordinator::openQuickOpen()
     if (m_host)
         m_quickOpen->move(m_host->mapToGlobal(QPoint((m_host->width() - m_quickOpen->width()) / 2, 56)));
     m_quickOpen->openForProject(projDir);
+}
+
+void FocusCoordinator::openFormulaPalette()
+{
+    LatexEditor *ed = activeEditor();
+    if (!ed || !ed->isLatex() || ed->isReadOnly()) {
+        if (m_cb.statusMessage)
+            m_cb.statusMessage(tr("Le formule si inseriscono nei documenti LaTeX."), 4000);
+        return;
+    }
+    if (!m_formulas) {
+        m_formulas = new FormulaPalette(m_host);
+        connect(m_formulas, &FormulaPalette::formulaChosen, this, [this](const CompletionEntry &entry) {
+            if (LatexEditor *target = activeEditor())
+                target->insertFormula(entry);
+        });
+        connect(m_formulas, &FormulaPalette::editUserFormulasRequested, this, [this] {
+            if (m_cb.openFile)
+                m_cb.openFile(FormulaLibrary::ensureUserFile(), false, false);
+        });
+        connect(m_formulas, &QDialog::finished, this, [this](int) { restoreEditorFocus(); });
+    }
+    if (m_host)
+        m_formulas->move(m_host->mapToGlobal(QPoint((m_host->width() - m_formulas->width()) / 2, 56)));
+    m_formulas->openPalette();
 }
 
 LanguageSelectorPopup *FocusCoordinator::ensureLangPopup()

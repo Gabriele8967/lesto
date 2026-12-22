@@ -3129,6 +3129,8 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     QApplication::setOrganizationName("LestoArchTest");
     QApplication::setApplicationName("LestoArchTest");
+    // Queste prove riguardano l'anteprima mentre si scrive (il predefinito è "solo a richiesta").
+    QSettings().setValue(QStringLiteral("latex/previewMode"), QStringLiteral("live"));
     ArchMigrationTests t;
     return QTest::qExec(&t, argc, argv);
 }

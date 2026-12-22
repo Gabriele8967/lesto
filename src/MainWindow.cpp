@@ -7,6 +7,7 @@
 #include "FileExplorer.h"
 #include "FindReplaceBar.h"
 #include "FocusCoordinator.h"
+#include "FormulaLibrary.h"
 #include "GitPanel.h"
 #include "LanguageProfile.h"
 #include "LatexCoordinator.h"
@@ -30,6 +31,7 @@
 #include "WorkspaceSidebar.h"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QDir>
@@ -66,7 +68,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_markdown = new MarkdownCoordinator(
         m_workSplit, [this] { return activeTab(); }, [this] { return projectDir(); }, this);
     m_pdf = new PdfCoordinator(
-        {this, m_workSplit, m_editorArea, m_pdfPane, m_diffPane, m_sidebar, m_onSaveButton, m_logButton, m_logView,
+        {this, m_workSplit, m_editorArea, m_pdfPane, m_diffPane, m_sidebar, m_previewModeButton, m_logButton, m_logView,
          m_errorLabel, m_hintLabel, m_markdown, m_latex, m_project},
         {[this] { return activeTab(); }, [this] { return sidebarVisible(); },
          [this](bool v) { setSidebarVisible(v); }, [this] { m_session->schedulePersist(); }},
@@ -83,6 +85,7 @@ MainWindow::MainWindow(QWidget *parent)
         this);
 
     m_pdf->wirePdfPane();
+    buildPreviewModeMenu();
     buildMenus();
     wireCoordinators();
 
@@ -113,6 +116,7 @@ void MainWindow::wireCoordinators()
         if (d->editor) {
             if (m_editMenu)
                 d->editor->setAutoCloseEnabled(m_editMenu->isAutoCloseChecked());
+            connect(d->editor, &LatexEditor::formulaPaletteRequested, m_focus, &FocusCoordinator::openFormulaPalette);
             m_runCoord->wireEditorLspSignals(d, [this](int line, int col) { syncTexForwardAt(line, col, false); });
         } else if (auto *pdfTab = PdfCoordinator::pdfTabOf(d)) {
             m_pdf->wirePdfTab(pdfTab);
@@ -206,7 +210,6 @@ void MainWindow::wireCoordinators()
             return;
         if (rec->editor->isLatex()) {
             m_latex->notifyActiveSourceEdited(rec);
-            m_pdfPane->setSyncStaleVisible(m_latex->isSyncTexMapStale());
         } else if (MarkdownCoordinator::isMarkdown(rec)) {
             m_markdown->syncForDoc(rec, false);
         } else {
@@ -250,6 +253,8 @@ void MainWindow::wireCoordinators()
             updateBannersForDoc(d);
             updateTopBar();
         }
+        if (savedPath == FormulaLibrary::userFilePath())
+            FormulaLibrary::instance().reload();
         if (d->editor && d->editor->isLatex()) {
             // #20: notifica salvataggio SOLO se il documento è attendibile e appartiene al target LaTeX corrente!
             const QString targetProj = m_latex->preview()->projectDir();
@@ -288,10 +293,15 @@ void MainWindow::wireCoordinators()
     connect(m_latex, &LatexCoordinator::errorBannerChanged, this, [this](const QString &html, const QColor &color) {
         m_errorLabel->setStyleSheet(color.isValid() ? QStringLiteral("color: %1;").arg(color.name()) : QString());
         m_errorLabel->setText(html);
+        m_errorLabel->setToolTip(html);
+    });
+    connect(m_pdf, &PdfCoordinator::viewChanged, this, [this] {
+        m_previewAction->setVisible(m_pdf->hasSidePreview());
+        m_previewAction->setChecked(m_pdf->viewMode() != ViewMode::SourceOnly);
     });
     connect(m_latex, &LatexCoordinator::slowCompilesDetected, this, [this](bool slow, int debounceMs) {
         m_hintLabel->setText(
-            slow ? tr("Compilazioni lente: attesa %1 ms — usa «Aggiorna al salvataggio» se preferisci").arg(debounceMs)
+            slow ? tr("Compilazioni lente: attesa %1 ms — scegli «Solo quando premo Ricompila» se preferisci").arg(debounceMs)
                  : QString());
         m_hintLabel->setVisible(slow);
     });
@@ -369,6 +379,13 @@ void MainWindow::buildUi()
         m_runBtn = b;
         m_runBtn->setProperty("primary", true);
     }
+
+    m_previewAction = new QAction(tr("Anteprima"), this);
+    m_previewAction->setCheckable(true);
+    m_previewAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Backslash));
+    m_previewAction->setToolTip(tr("Mostra o nascondi l'anteprima accanto al testo (Ctrl+\\)"));
+    connect(m_previewAction, &QAction::triggered, this, [this] { m_pdf->togglePreview(); });
+    top->addAction(m_previewAction);
 
     m_gitBtn = new QToolButton;
     m_gitBtn->setText(tr("Git"));
@@ -520,6 +537,8 @@ void MainWindow::buildUi()
 
     m_errorLabel = new QLabel;
     m_errorLabel->setTextInteractionFlags(Qt::LinksAccessibleByMouse);
+    // Un messaggio lungo viene tagliato (testo intero nel suggerimento): non deve allargare la finestra.
+    m_errorLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     connect(m_errorLabel, &QLabel::linkActivated, this, [this](const QString &) { m_latex->handleErrorLinkClicked(); });
     statusBar()->addWidget(m_errorLabel, 1);
 
@@ -527,15 +546,13 @@ void MainWindow::buildUi()
     m_hintLabel->hide();
     statusBar()->addPermanentWidget(m_hintLabel);
 
-    m_onSaveButton = new QToolButton;
-    m_onSaveButton->setText(tr("Aggiorna al salvataggio"));
-    m_onSaveButton->setCheckable(true);
-    m_onSaveButton->hide();
-    connect(m_onSaveButton, &QToolButton::toggled, this, [this](bool on) {
-        m_latex->preview()->setMode(on ? PreviewController::Mode::OnSave : PreviewController::Mode::Live);
-        refreshStatus();
-    });
-    statusBar()->addPermanentWidget(m_onSaveButton);
+    m_previewModeButton = new QToolButton;
+    m_previewModeButton->setProperty("dropdown", true);
+    m_previewModeButton->setPopupMode(QToolButton::InstantPopup);
+    m_previewModeButton->setToolTip(tr("Quando aggiornare il PDF"));
+    m_previewModeButton->setMenu(new QMenu(m_previewModeButton));
+    m_previewModeButton->hide();
+    statusBar()->addPermanentWidget(m_previewModeButton);
 
     m_cursorStatus = new CursorStatus;
     statusBar()->addPermanentWidget(m_cursorStatus);
@@ -560,6 +577,36 @@ void MainWindow::buildUi()
             [this] { switchTabMru(true); });
     connect(new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Backtab), this), &QShortcut::activated, this,
             [this] { switchTabMru(true); });
+}
+
+// Tre modi di aggiornare il PDF; predefinito: solo quando l'utente preme Ricompila.
+void MainWindow::buildPreviewModeMenu()
+{
+    using Mode = PreviewController::Mode;
+    auto *group = new QActionGroup(this);
+    const QList<QPair<Mode, QString>> modes{{Mode::Manual, tr("Solo quando premo Ricompila (F5)")},
+                                            {Mode::OnSave, tr("Quando salvo")},
+                                            {Mode::Live, tr("Mentre scrivo")}};
+    for (const auto &[mode, label] : modes) {
+        QAction *a = m_previewModeButton->menu()->addAction(label);
+        a->setCheckable(true);
+        group->addAction(a);
+        const Mode m = mode;
+        const auto showChoice = [this, m] {
+            m_previewModeButton->setText(m == Mode::Manual   ? tr("PDF: a richiesta")
+                                         : m == Mode::OnSave ? tr("PDF: al salvataggio")
+                                                             : tr("PDF: mentre scrivo"));
+        };
+        if (m_latex->preview()->mode() == m) {
+            a->setChecked(true);
+            showChoice();
+        }
+        connect(a, &QAction::triggered, this, [this, m, showChoice] {
+            m_latex->setPreviewMode(m);
+            showChoice();
+            refreshStatus();
+        });
+    }
 }
 
 void MainWindow::buildMenus()
@@ -628,6 +675,10 @@ void MainWindow::buildMenus()
          }},
         this);
 
+    edit->addSeparator();
+    edit->addAction(tr("Inserisci formula…"), this, [this] { m_focus->openFormulaPalette(); })
+        ->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_M));
+
     auto *runMenu = menuBar()->addMenu(tr("&Esegui"));
     // Una sola azione per F5 (pulsante e menu): due azioni con la stessa scorciatoia rendono F5 ambiguo e Qt non ne esegue nessuna.
     runMenu->addAction(m_runAction);
@@ -670,8 +721,9 @@ void MainWindow::buildMenus()
     connect(m_bottomPanelAction, &QAction::toggled, this, &MainWindow::setBottomPanelVisible);
 
     view->addSeparator();
-    view->addAction(tr("Diviso (editor + anteprima)"), this, [this] { setViewMode(ViewMode::Split); })
-        ->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Backslash));
+    // Stessa azione del pulsante in alto: due azioni con la stessa scorciatoia la renderebbero ambigua.
+    view->addAction(m_previewAction);
+    view->addAction(tr("Diviso (editor + anteprima)"), this, [this] { setViewMode(ViewMode::Split); });
     view->addAction(tr("Solo sorgente"), this, [this] { setViewMode(ViewMode::SourceOnly); });
     view->addAction(tr("Solo anteprima"), this, [this] { setViewMode(ViewMode::PdfOnly); });
     view->addAction(tr("Alterna sorgente / anteprima"), this, [this] { m_pdf->toggleSingleView(); })
@@ -987,8 +1039,8 @@ void MainWindow::updateTopBar()
     m_langBtn->setText(p ? p->label : tr("Testo semplice"));
 
     if (d && d->editor && d->editor->isLatex()) {
-        m_runAction->setText(tr("Compila"));
-        m_runAction->setToolTip(tr("Compilazione completa LaTeX (F5)"));
+        m_runAction->setText(tr("Ricompila"));
+        m_runAction->setToolTip(tr("Ricompila il PDF adesso (F5)"));
     } else if (m_runCoord->runController()->isRunning()) {
         m_runAction->setText(tr("In esecuzione…"));
         m_runAction->setToolTip(tr("Riavvia (F5) o interrompi (Shift+F5)"));

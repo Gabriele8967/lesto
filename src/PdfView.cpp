@@ -197,6 +197,9 @@ PdfView::PdfView(QWidget *parent)
       m_generation(std::make_shared<std::atomic<quint64>>(1)),
       m_abortAll(std::make_shared<std::atomic<bool>>(false))
 {
+    // Con "adatta larghezza" una barra che appare e scompare cambia la larghezza utile, quindi lo zoom,
+    // quindi l'altezza della pagina, quindi di nuovo la barra: un ciclo infinito. Spazio sempre riservato.
+    setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
     qRegisterMetaType<QVector<PdfSearchHit>>();
     qRegisterMetaType<QList<QPolygonF>>();
     qRegisterMetaType<std::shared_ptr<std::atomic<bool>>>();

@@ -153,6 +153,7 @@ protected:
 private:
     void buildUi();
     void buildMenus();
+    void buildPreviewModeMenu();
     void wireCoordinators();
     void updateTopBar();
     void updateProjectMenu();
@@ -202,7 +203,8 @@ private:
     QAction *m_runAction = nullptr;
     QLabel *m_errorLabel = nullptr;
     QLabel *m_hintLabel = nullptr;
-    QToolButton *m_onSaveButton = nullptr;
+    QToolButton *m_previewModeButton = nullptr;
+    QAction *m_previewAction = nullptr;
     QToolButton *m_logButton = nullptr;
 
     QAction *m_sidebarAction = nullptr;

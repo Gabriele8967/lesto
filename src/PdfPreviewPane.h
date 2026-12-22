@@ -22,12 +22,21 @@ public:
     void setInvertPagesChecked(bool on);
     void applyTheme();
 
+protected:
+    void resizeEvent(QResizeEvent *e) override;
+
 signals:
+    void hideRequested();
     void detailsRequested();
     void refreshSyncRequested();
     void invertPagesToggled(bool on);
 
 private:
+    // Mostra solo i controlli che entrano: il testo della barra non deve mai allargare il pannello.
+    void fitHeader();
+
+    bool m_syncStaleWanted = false;
+    QToolButton *m_hideBtn = nullptr;
     QWidget *m_header = nullptr;
     QToolButton *m_statusChip = nullptr;
     QToolButton *m_syncStaleBtn = nullptr;

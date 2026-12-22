@@ -14,6 +14,7 @@ PdfPreviewPane::PdfPreviewPane(QWidget *parent)
     pdfLayout->setSpacing(0);
 
     m_header = new QWidget;
+    m_header->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     auto *hl = new QHBoxLayout(m_header);
     hl->setContentsMargins(8, 3, 8, 3);
 
@@ -39,10 +40,18 @@ PdfPreviewPane::PdfPreviewPane(QWidget *parent)
 
     m_info = new QLabel;
     hl->addWidget(m_info);
+
+    m_hideBtn = new QToolButton;
+    m_hideBtn->setAutoRaise(true);
+    m_hideBtn->setText(QStringLiteral("✕"));
+    m_hideBtn->setToolTip(tr("Nascondi l'anteprima (Ctrl+\\ per mostrarla di nuovo)"));
+    connect(m_hideBtn, &QToolButton::clicked, this, &PdfPreviewPane::hideRequested);
+    hl->addWidget(m_hideBtn);
+    m_header->setFixedHeight(m_header->sizeHint().height());
     pdfLayout->addWidget(m_header);
 
     m_pdf = new PdfView;
-    m_pdf->setMinimumWidth(200);
+    m_pdf->setMinimumWidth(80);
     pdfLayout->addWidget(m_pdf, 1);
 }
 
@@ -50,10 +59,45 @@ void PdfPreviewPane::setStatusChip(const QString &text, const QColor &color)
 {
     m_statusChip->setText(text);
     m_statusChip->setStyleSheet(QStringLiteral("QToolButton { font-weight: 600; color: %1; }").arg(color.name()));
+    fitHeader();
 }
 
-void PdfPreviewPane::setInfoText(const QString &text) { m_info->setText(text); }
-void PdfPreviewPane::setSyncStaleVisible(bool visible) { m_syncStaleBtn->setVisible(visible); }
+void PdfPreviewPane::setInfoText(const QString &text)
+{
+    m_info->setText(text);
+    fitHeader();
+}
+
+void PdfPreviewPane::setSyncStaleVisible(bool visible)
+{
+    m_syncStaleWanted = visible;
+    fitHeader();
+}
+
+void PdfPreviewPane::resizeEvent(QResizeEvent *e)
+{
+    QWidget::resizeEvent(e);
+    fitHeader();
+}
+
+void PdfPreviewPane::fitHeader()
+{
+    const QMargins m = m_header->layout()->contentsMargins();
+    const int gap = qMax(0, m_header->layout()->spacing());
+    int left = width() - m.left() - m.right() - m_hideBtn->sizeHint().width();
+    // In ordine di importanza: chi non entra sparisce, senza chiedere altro spazio al divisore.
+    const auto place = [&left, gap](QWidget *w, bool wanted) {
+        const int need = w->sizeHint().width() + gap;
+        const bool fits = wanted && need <= left;
+        if (fits)
+            left -= need;
+        w->setVisible(fits);
+    };
+    place(m_statusChip, true);
+    place(m_syncStaleBtn, m_syncStaleWanted);
+    place(m_invertBtn, true);
+    place(m_info, true);
+}
 
 void PdfPreviewPane::setInvertPagesChecked(bool on)
 {

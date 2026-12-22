@@ -26,6 +26,7 @@
 #include <QProcess>
 #include <QSysInfo>
 #include <QTemporaryDir>
+#include <QSettings>
 #include <QTest>
 #include <QThread>
 #include <QElapsedTimer>
@@ -219,12 +220,12 @@ private slots:
         QCOMPARE(ed.text(), QString("$\\frac{1}{2} \\sum"));
         check(true, "`\\sum` in modalità matematica → `\\sum_{}^{}`; l'inserimento si annulla con una sola operazione");
 
-        // \sum fuori dalla matematica: nessun modello con pedici
+        // \sum fuori dalla matematica: il modello arriva già tra $ $ (nudo non compilerebbe)
         ed.setText("Testo ");
         ed.setCursorPosition(0, 6);
         type("\\sum");
         key(Qt::Key_Tab);
-        QCOMPARE(ed.text(), QString("Testo \\sum"));
+        QCOMPARE(ed.text(), QString("Testo $\\sum_{}^{}$"));
 
         // \beg → ambiente con nome sincronizzato
         ed.setText("");
@@ -580,6 +581,8 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     QApplication::setOrganizationName("LestoTest");
     QApplication::setApplicationName("LestoTest");
+    // Queste prove riguardano l'anteprima mentre si scrive (il predefinito è "solo a richiesta").
+    QSettings().setValue(QStringLiteral("latex/previewMode"), QStringLiteral("live"));
     Phase0Scenario t;
     t.reportDir = QDir(qEnvironmentVariable("LESTO_REPORT_DIR", "phase0-report")).absolutePath();
     return QTest::qExec(&t, argc, argv);

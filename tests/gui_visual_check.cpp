@@ -22,6 +22,7 @@
 #include <QFile>
 #include <QProcess>
 #include <QTemporaryDir>
+#include <QSettings>
 #include <QTest>
 #include <QTimer>
 
@@ -134,6 +135,8 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     QApplication::setOrganizationName(QStringLiteral("LestoVisual"));
     QApplication::setApplicationName(QStringLiteral("LestoVisual"));
+    // Queste prove riguardano l'anteprima mentre si scrive (il predefinito è "solo a richiesta").
+    QSettings().setValue(QStringLiteral("latex/previewMode"), QStringLiteral("live"));
     ThemeManager::instance().setMode(ThemeManager::Mode::Light);
 
     MainWindow win;

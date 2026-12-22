@@ -11,6 +11,7 @@
 #include "ProjectContext.h"
 
 #include <QAction>
+#include <QEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
@@ -18,12 +19,96 @@
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QTimer>
 #include <QToolButton>
 #include <QWidget>
 
 PdfCoordinator::PdfCoordinator(UiRefs ui, Callbacks cb, QObject *parent)
     : QObject(parent), m_ui(ui), m_cb(std::move(cb))
 {
+    const QSettings s;
+    m_previewShare = qBound(0.05, s.value(QStringLiteral("preview/share"), 0.5).toDouble(), 0.95);
+    if (!s.value(QStringLiteral("preview/shown"), true).toBool())
+        m_viewMode = ViewMode::SourceOnly;
+    if (m_ui.workSplit)
+        connect(m_ui.workSplit, &QSplitter::splitterMoved, this, [this](int, int index) { onSplitterMoved(index); });
+}
+
+QWidget *PdfCoordinator::currentPreviewWidget() const
+{
+    const DocumentRecord *d = m_cb.activeDoc ? m_cb.activeDoc() : nullptr;
+    if (d && d->editor && d->editor->isLatex())
+        return m_ui.pdfPane;
+    if (MarkdownCoordinator::isMarkdown(d) && m_ui.markdown)
+        return m_ui.markdown->ensurePane();
+    return nullptr;
+}
+
+bool PdfCoordinator::hasSidePreview() const
+{
+    const DocumentRecord *d = m_cb.activeDoc ? m_cb.activeDoc() : nullptr;
+    return (d && d->editor && d->editor->isLatex()) || MarkdownCoordinator::isMarkdown(d);
+}
+
+void PdfCoordinator::applyPreviewShare(QWidget *preview)
+{
+    const int pIdx = preview ? m_ui.workSplit->indexOf(preview) : -1;
+    if (pIdx < 0)
+        return;
+    m_ui.workSplit->setCollapsible(pIdx, true);
+    int total = m_ui.workSplit->width();
+    if (total < 200)
+        total = m_ui.hostWindow ? m_ui.hostWindow->width() : 1200;
+    QList<int> sizes(m_ui.workSplit->count(), 0);
+    if (m_ui.diffPane && m_ui.diffPane->isVisible() && m_ui.workSplit->indexOf(m_ui.diffPane) >= 0) {
+        sizes[m_ui.workSplit->indexOf(m_ui.diffPane)] = 260;
+        total = qMax(200, total - 260);
+    }
+    sizes[pIdx] = qRound(total * m_previewShare);
+    sizes[0] = total - sizes[pIdx];
+    m_ui.workSplit->setSizes(sizes);
+}
+
+void PdfCoordinator::onSplitterMoved(int handleIndex)
+{
+    const QWidget *preview = currentPreviewWidget();
+    if (!preview || preview->isHidden() || m_ui.editorArea->isHidden())
+        return;
+    // Il rilascio del mouse decide se il pannello schiacciato contro il bordo va nascosto.
+    if (QSplitterHandle *h = m_ui.workSplit->handle(handleIndex))
+        h->installEventFilter(this);
+    const QList<int> sizes = m_ui.workSplit->sizes();
+    const int w = sizes.value(m_ui.workSplit->indexOf(const_cast<QWidget *>(preview)));
+    if (w <= 0 || sizes.value(0) + w <= 0)
+        return;
+    m_previewShare = qBound(0.05, double(w) / (sizes.value(0) + w), 0.95);
+}
+
+bool PdfCoordinator::eventFilter(QObject *obj, QEvent *e)
+{
+    if (e->type() == QEvent::MouseButtonRelease) {
+        QTimer::singleShot(0, this, [this] {
+            QWidget *preview = currentPreviewWidget();
+            if (!preview || preview->isHidden())
+                return;
+            if (m_ui.workSplit->sizes().value(m_ui.workSplit->indexOf(preview)) == 0)
+                setPreviewShownByUser(false);
+            else
+                QSettings().setValue(QStringLiteral("preview/share"), m_previewShare);
+        });
+    }
+    return QObject::eventFilter(obj, e);
+}
+
+void PdfCoordinator::togglePreview()
+{
+    setPreviewShownByUser(m_viewMode != ViewMode::Split);
+}
+
+void PdfCoordinator::setPreviewShownByUser(bool shown)
+{
+    QSettings().setValue(QStringLiteral("preview/shown"), shown);
+    setViewMode(shown ? ViewMode::Split : ViewMode::SourceOnly);
 }
 
 void PdfCoordinator::wirePdfPane()
@@ -38,6 +123,7 @@ void PdfCoordinator::wirePdfPane()
         if (m_ui.latex)
             m_ui.latex->preview()->requestDraftNow();
     });
+    connect(m_ui.pdfPane, &PdfPreviewPane::hideRequested, this, [this] { setPreviewShownByUser(false); });
     connect(m_ui.pdfPane, &PdfPreviewPane::invertPagesToggled, this,
             [this](bool on) { applyInvertPages(on, true); });
 
@@ -130,16 +216,7 @@ void PdfCoordinator::setViewMode(ViewMode mode)
         m_ui.editorArea->show();
         if (previewWidget) {
             previewWidget->show();
-            const int hostW = m_ui.hostWindow ? m_ui.hostWindow->width() : 1200;
-            const int half = qMax(hostW / 2, 400);
-            QList<int> sizes(m_ui.workSplit->count(), 0);
-            sizes[0] = half;
-            if (m_ui.diffPane && m_ui.diffPane->isVisible() && m_ui.workSplit->indexOf(m_ui.diffPane) >= 0)
-                sizes[m_ui.workSplit->indexOf(m_ui.diffPane)] = 260;
-            const int pIdx = m_ui.workSplit->indexOf(previewWidget);
-            if (pIdx >= 0)
-                sizes[pIdx] = half;
-            m_ui.workSplit->setSizes(sizes);
+            applyPreviewShare(previewWidget);
         }
     } else if (mode == ViewMode::SourceOnly || !hasSidePreview) {
         m_viewMode = ViewMode::SourceOnly;
@@ -152,6 +229,7 @@ void PdfCoordinator::setViewMode(ViewMode mode)
             previewWidget->show();
     }
     enforceSmallScreenRule();
+    emit viewChanged();
 }
 
 void PdfCoordinator::toggleSingleView()
@@ -167,8 +245,8 @@ void PdfCoordinator::updateVisibilityForCurrentTab()
     if (m_ui.markdown)
         m_ui.markdown->detachEditorScroll();
 
-    if (m_ui.onSaveButton)
-        m_ui.onSaveButton->setVisible(isLatex);
+    if (m_ui.previewModeButton)
+        m_ui.previewModeButton->setVisible(isLatex);
     if (m_ui.logButton)
         m_ui.logButton->setVisible(isLatex);
     if (!isLatex) {
@@ -186,13 +264,20 @@ void PdfCoordinator::updateVisibilityForCurrentTab()
 
     if (isLatex) {
         m_ui.editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
-        if (m_ui.pdfPane)
+        if (m_ui.pdfPane) {
+            const bool wasHidden = m_ui.pdfPane->isHidden();
             m_ui.pdfPane->setVisible(m_viewMode != ViewMode::SourceOnly);
+            if (wasHidden && m_viewMode == ViewMode::Split)
+                applyPreviewShare(m_ui.pdfPane);
+        }
         enforceSmallScreenRule();
     } else if (isMd && m_ui.markdown) {
         MarkdownPreviewPane *pane = m_ui.markdown->ensurePane();
         m_ui.editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
+        const bool wasHidden = pane->isHidden();
         pane->setVisible(m_viewMode != ViewMode::SourceOnly);
+        if (wasHidden && m_viewMode == ViewMode::Split)
+            applyPreviewShare(pane);
         m_ui.markdown->attachEditorScroll(d->editor.data());
         m_ui.markdown->syncForDoc(d, true);
         enforceSmallScreenRule();
@@ -204,6 +289,7 @@ void PdfCoordinator::updateVisibilityForCurrentTab()
                 m_cb.setSidebarVisible(true);
         }
     }
+    emit viewChanged();
 }
 
 void PdfCoordinator::enforceSmallScreenRule()
@@ -231,6 +317,4 @@ void PdfCoordinator::refreshLatexStatus()
     m_ui.pdfPane->setStatusChip(st.chipText, st.chipColor);
     m_ui.pdfPane->setInfoText(st.pdfInfoText);
     m_ui.pdfPane->setSyncStaleVisible(st.syncTexStale);
-    if (m_ui.onSaveButton)
-        m_ui.onSaveButton->setChecked(m_ui.latex->preview()->mode() == PreviewController::Mode::OnSave);
 }

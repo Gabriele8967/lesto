@@ -51,6 +51,8 @@ add_library(lesto_core STATIC
   src/FileExplorer.cpp
   src/FindReplaceBar.cpp
   src/FocusCoordinator.cpp
+  src/FormulaLibrary.cpp
+  src/FormulaPalette.cpp
   src/Icons.cpp
   src/GitClient.cpp
   src/GitPanel.cpp
@@ -93,7 +95,8 @@ qt_add_resources(lesto_core "lesto_icons" PREFIX "/" BASE resources FILES
   resources/icons/dark/chevron-down.svg resources/icons/dark/chevron-right.svg
   resources/icons/light/close.svg resources/icons/light/close-hover.svg resources/icons/light/check.svg
   resources/icons/light/chevron-down.svg resources/icons/light/chevron-right.svg
-  resources/app/lesto.svg)
+  resources/app/lesto.svg
+  resources/formule/informatica-teorica.txt)
 target_include_directories(lesto_core PUBLIC src ${QSCINTILLA_INCLUDE_DIR} ${LIBVTERM_INCLUDE_DIR})
 target_link_libraries(lesto_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Pdf Qt6::Svg ${QSCINTILLA_LIBRARY} ${LIBVTERM_LIBRARY})
@@ -188,11 +191,15 @@ add_executable(pdf_markdown_wrap_tests tests/pdf_markdown_wrap_tests.cpp)
 target_link_libraries(pdf_markdown_wrap_tests PRIVATE lesto_core Qt6::Test)
 add_test(NAME pdf_markdown_wrap_tests COMMAND pdf_markdown_wrap_tests)
 
+add_executable(latex_writing_tests tests/latex_writing_tests.cpp)
+target_link_libraries(latex_writing_tests PRIVATE lesto_core Qt6::Test)
+add_test(NAME latex_writing_tests COMMAND latex_writing_tests)
+
 add_executable(bench_suite tests/bench_suite.cpp)
 target_link_libraries(bench_suite PRIVATE lesto_core Qt6::Test)
 
 add_executable(gui_visual_check tests/gui_visual_check.cpp)
 target_link_libraries(gui_visual_check PRIVATE lesto_core Qt6::Test)
 
-set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests regression_tests phase2_all_languages_live item10_edgecases_tests language_indent_tests arch_migration_tests find_edit_tests pdf_markdown_wrap_tests PROPERTIES
+set_tests_properties(unit_tests phase0_scenario phase1_tests phase2_tests phase3_tests phase4_tests regression_tests phase2_all_languages_live item10_edgecases_tests language_indent_tests arch_migration_tests find_edit_tests pdf_markdown_wrap_tests latex_writing_tests PROPERTIES
   ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

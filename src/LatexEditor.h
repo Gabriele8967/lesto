@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CompletionIndex.h"
+#include "FormulaLibrary.h"
 #include "LanguageDetector.h"
 #include "LatexContext.h"
 #include "LanguageProfile.h"
@@ -80,6 +81,8 @@ public:
     // Fusione completamenti asincroni da LSP (scarta se rev o posizione sono cambiati; non sposta selezione).
     void mergeLspCompletions(quint64 rev, int expectedCursorPos, const QVector<LspCompletionItem> &lspItems);
     void triggerCompletion(); // Ctrl+Spazio
+    // Inserisce una formula pronta al cursore, con $ $ o \[ \] se il cursore è nel testo.
+    void insertFormula(const CompletionEntry &entry);
 
     // Indicatori di errore/avviso (riga 1-based). Non sposta cursore né focus.
     void showError(int line, const QString &message);
@@ -123,6 +126,7 @@ signals:
     void ctrlClicked(int line1Based, int byteCol0Based);
     void hoverRequested(int line0, int byteCol, const QPoint &globalPos);
     void viewportChanged();
+    void formulaPaletteRequested(); // Ctrl+Spazio in LaTeX, senza nulla da completare
 
 protected:
     bool event(QEvent *e) override;
@@ -168,6 +172,9 @@ private:
     void hidePopup();
     void acceptCompletion();
     void insertSnippet(int from, int to, const QString &snippet);
+    void insertEntry(int from, int to, const CompletionEntry &entry);
+    bool isMathAt(int pos) const;
+    void refreshDocumentMacros();
 
     // campi del modello
     void endSnippet();
@@ -189,6 +196,8 @@ private:
     QStringList m_bibKeys;
     QStringList m_projectLabels;
     QStringList m_labels;
+    DocumentMacros m_docMacros;
+    QString m_docPreamble;
     quint64 m_labelsRev = ~0ull;
     QStringList m_docWords;
     quint64 m_docWordsRev = ~0ull;

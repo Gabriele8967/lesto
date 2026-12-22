@@ -361,6 +361,7 @@ QString CompletionIndex::environmentBody(const QString &env) const
 ExpandedSnippet expandSnippet(const QString &snippet, const QString &indent)
 {
     ExpandedSnippet out;
+    QHash<int, QString> defaults;
     const QString unit = QStringLiteral("  ");
     for (int i = 0; i < snippet.size(); ++i) {
         QChar c = snippet.at(i);
@@ -372,8 +373,31 @@ ExpandedSnippet expandSnippet(const QString &snippet, const QString &indent)
                 continue;
             }
             if (d.isDigit()) {
-                out.fields.push_back({d.digitValue(), int(out.text.size()), 0});
+                // Un campo ripetuto riprende il testo già compilato della prima occorrenza.
+                const QString def = defaults.value(d.digitValue());
+                out.fields.push_back({d.digitValue(), int(out.text.size()), int(def.size())});
+                out.text += def;
                 ++i;
+                continue;
+            }
+            if (d == '{' && i + 3 < snippet.size() && snippet.at(i + 2).isDigit() &&
+                (snippet.at(i + 3) == ':' || snippet.at(i + 3) == '}')) {
+                const int number = snippet.at(i + 2).digitValue();
+                int depth = 1, j = i + 3;
+                const int from = snippet.at(j) == ':' ? j + 1 : j;
+                for (j = from; j < snippet.size(); ++j) {
+                    if (snippet.at(j) == '\\')
+                        ++j;
+                    else if (snippet.at(j) == '{')
+                        ++depth;
+                    else if (snippet.at(j) == '}' && --depth == 0)
+                        break;
+                }
+                const QString def = from < j ? snippet.mid(from, j - from) : defaults.value(number);
+                defaults.insert(number, def);
+                out.fields.push_back({number, int(out.text.size()), int(def.size())});
+                out.text += def;
+                i = j;
                 continue;
             }
         }

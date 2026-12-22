@@ -7,7 +7,8 @@ e per scrivere in LaTeX e Markdown con l'anteprima accanto al testo.
 
 - **Codice**: 36 linguaggi riconosciuti automaticamente, colori della sintassi, indentazione automatica,
   esecuzione con `F5` nel terminale integrato, completamento e diagnostica LSP, Git in un solo pannello.
-- **LaTeX**: anteprima PDF affiancata che si aggiorna mentre scrivi, progetti con più file, SyncTeX.
+- **LaTeX**: anteprima PDF affiancata che si aggiorna quando premi **Ricompila** (`F5`) e si può stringere o
+  nascondere, formule pronte da richiamare per nome, progetti con più file, SyncTeX.
 - **Markdown**: anteprima in tempo reale, anche su documenti di migliaia di sezioni.
 - **PDF**: visualizzatore integrato con zoom, ricerca e selezione del testo.
 - **Tema chiaro e scuro**, a capo automatico attivabile con `Alt+Z`, recupero delle modifiche dopo un arresto improvviso.
@@ -176,7 +177,16 @@ con i pacchetti equivalenti (vedi [Compilazione per sviluppatori](#installazione
     doppie compilazioni.
 - **LaTeX completo**:
   - Completamenti locali immediati (`\fra`, `\beg`, `\sum`, `\ref{`, `\cit`) con campi modello
-    (`Tab` / `Shift+Tab` / `Esc`) e nome ambiente sincronizzato.
+    (`Tab` / `Shift+Tab` / `Esc`) e nome ambiente sincronizzato. I campi si annidano (`\sqrt` dentro
+    `\frac`) e nel testo i comandi matematici aggiungono da soli `$ $`. Sono suggeriti anche i comandi e
+    gli ambienti definiti nel preambolo (`\newcommand`, `\DeclareMathOperator`, `\newtheorem`).
+  - **Formule pronte** (187, di informatica teorica): `\dfa`, `\pumpingregolari`, `\rice`, `\savitch`…
+    bastano le prime lettere del nome o una parola chiave (`\pila`, `\riduzione`), poi `Tab`. `Ctrl+M`
+    apre l'elenco con la ricerca; **Le mie formule…** apre `~/.config/Lesto/formule.txt`, dove
+    aggiungerne altre (`nome ;; formula ;; descrizione ;; parole chiave`).
+  - **PDF a richiesta**: il documento si compila all'apertura e poi solo con **Ricompila** (`F5`). Dalla
+    barra di stato si può scegliere «Quando salvo» o «Mentre scrivo». Il pannello si stringe trascinando
+    il bordo e si nasconde con `Ctrl+\`, con ✕ o trascinandolo fino in fondo; la scelta è ricordata.
   - Progetti multi-file con individuazione del documento principale (`\documentclass`, `% !TEX root`,
     scelta ricordata in caso di più documenti principali), copia privata fuori dal repository con
     overlay delle bozze aperte, indicizzazione cross-file di etichette e `.bib`.
@@ -267,7 +277,9 @@ cmake --install build --prefix ~/.local    # installazione utente (bin, .desktop
 | `Ctrl+J` | Mostra / nasconde il pannello inferiore (Terminale / Esecuzione) |
 | `F5` / `Shift+F5` | Esegui programma o compila LaTeX / Ferma processo e figli |
 | `Ctrl+E` | Esporta PDF della compilazione completa |
-| `F6` / `Ctrl+\` | Vista singola sorgente↔anteprima (LaTeX/Markdown) / Ripristina le due metà |
+| `Ctrl+\` | Mostra / nasconde l'anteprima accanto al testo (LaTeX/Markdown) |
+| `F6` | Vista singola sorgente↔anteprima (LaTeX/Markdown) |
+| `Ctrl+M` | Inserisci formula: elenco delle formule pronte con ricerca (LaTeX) |
 | `Ctrl+clic` (LaTeX / PDF / Codice) | SyncTeX bidirezionale o vai a definizione LSP |
 | `Ctrl+/` | Commenta / scommenta la riga o la selezione corrente secondo il linguaggio |
 | `Ctrl+S` / `Ctrl+Shift+S` | Salva (scrittura atomica) / Salva con nome |

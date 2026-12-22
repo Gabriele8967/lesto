@@ -9,11 +9,16 @@
 // dipende da TexLab, che in seguito aggiungerà etichette e citazioni del progetto.
 struct CompletionEntry {
     QString trigger;  // "\\frac" oppure, per gli ambienti, "itemize"
-    QString snippet;  // modello con campi $1, $2, ... e uscita $0; "$$" è un dollaro letterale
+    QString snippet;  // modello con campi $1 o ${1:testo}, e uscita $0; "$$" è un dollaro letterale
     QString detail;   // breve descrizione in italiano
     QString package;  // pacchetto richiesto, se noto
     bool mathOnly = false;
     int priority = 0; // più alto = più in alto nell'elenco
+    // Solo per le formule pronte (FormulaLibrary)
+    bool formula = false;
+    bool display = false; // centrata su riga propria: \[ ... \]
+    QString section;
+    QStringList keywords;
 };
 
 class CompletionIndex {
@@ -42,7 +47,7 @@ private:
 struct SnippetField {
     int number = 0; // 1..9, 0 = uscita
     int start = 0;
-    int length = 0;
+    int length = 0; // > 0 se il campo ha un testo già compilato
 };
 
 struct ExpandedSnippet {

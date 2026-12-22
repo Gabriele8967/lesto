@@ -1,0 +1,413 @@
+// Scrittura LaTeX senza disturbi: il PDF non cambia dimensione mentre si digita,
+// si ricompila solo su richiesta, il pannello si restringe/nasconde liberamente e
+// le formule di informatica teorica si inseriscono dai suggerimenti.
+
+#include "FormulaLibrary.h"
+#include "LatexEditor.h"
+#include "MainWindow.h"
+#include "PdfView.h"
+#include "PreviewController.h"
+
+#include <QApplication>
+#include <QAction>
+#include <QDialog>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QLineEdit>
+#include <QProcess>
+#include <QScrollBar>
+#include <QSet>
+#include <QSettings>
+#include <QSplitter>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTest>
+
+namespace {
+
+QByteArray sampleTex(int lines)
+{
+    QByteArray t = "\\documentclass{article}\n\\usepackage{amsmath,amssymb}\n\\begin{document}\n";
+    for (int i = 0; i < lines; ++i)
+        t += "Riga di prova numero " + QByteArray::number(i) + ".\n\n";
+    return t + "\\end{document}\n";
+}
+
+QString writeFile(const QString &path, const QByteArray &data)
+{
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly))
+        f.write(data);
+    return path;
+}
+
+// Registra ogni ridimensionamento ricevuto da un widget.
+class ResizeSpy : public QObject {
+public:
+    explicit ResizeSpy(QWidget *w) { w->installEventFilter(this); }
+    int count = 0;
+    QSet<int> widths;
+
+protected:
+    bool eventFilter(QObject *o, QEvent *e) override
+    {
+        if (e->type() == QEvent::Resize) {
+            ++count;
+            widths.insert(static_cast<QWidget *>(o)->width());
+        }
+        return QObject::eventFilter(o, e);
+    }
+};
+
+} // namespace
+
+class LatexWritingTests : public QObject {
+    Q_OBJECT
+
+private slots:
+    // La barra sopra il PDF cambia testo a ogni tasto: non deve mai spostare il divisore.
+    void typingLiveNeverResizesPdf()
+    {
+        QTemporaryDir dir;
+        const QString path = writeFile(dir.filePath("doc.tex"), sampleTex(12));
+        MainWindow win;
+        win.resize(1000, 700);
+        win.show();
+        win.openFile(path, true);
+        win.preview()->setMode(PreviewController::Mode::Live);
+        QTRY_VERIFY_WITH_TIMEOUT(win.pdfView()->hasDocument(), 30000);
+        QTest::qWait(300);
+
+        // Divisore spostato a destra dall'utente: anteprima stretta.
+        QWidget *pane = win.pdfView()->parentWidget();
+        auto *split = qobject_cast<QSplitter *>(pane->parentWidget());
+        QVERIFY(split);
+        QList<int> sizes = split->sizes();
+        const int idx = split->indexOf(pane);
+        const int total = sizes[0] + sizes[idx];
+        sizes[idx] = 260;
+        sizes[0] = total - 260;
+        split->setSizes(sizes);
+        QTest::qWait(300);
+
+        ResizeSpy spy(win.pdfView());
+        const int w0 = win.pdfView()->width();
+        LatexEditor *ed = win.editor();
+        ed->setCursorPosition(4, 0);
+        for (int i = 0; i < 6; ++i) {
+            QTest::keyClicks(ed, "parola ");
+            QTest::qWait(350);
+        }
+        qInfo() << "larghezza iniziale" << w0 << "larghezze viste" << spy.widths << "ridimensionamenti" << spy.count;
+        QCOMPARE(spy.count, 0);
+    }
+
+    // Pagina alta quasi quanto la vista: la barra verticale non deve innescare un ciclo di zoom.
+    void fitWidthNeverOscillates()
+    {
+        QTemporaryDir dir;
+        const QString path = writeFile(dir.filePath("doc.tex"), sampleTex(3));
+        MainWindow win;
+        win.resize(1200, 800);
+        win.show();
+        win.openFile(path, true);
+        QTRY_VERIFY_WITH_TIMEOUT(win.pdfView()->hasDocument(), 30000);
+        PdfView *pdf = win.pdfView();
+        int worst = 0, worstH = 0;
+        for (int h = 560; h <= 700; h += 2) {
+            pdf->setParent(nullptr);
+            pdf->resize(480, h);
+            pdf->show();
+            QTest::qWait(5);
+            ResizeSpy spy(pdf->viewport());
+            QTest::qWait(12);
+            if (spy.count > worst) {
+                worst = spy.count;
+                worstH = h;
+            }
+        }
+        qInfo() << "ridimensionamenti spontanei a vista ferma:" << worst << "altezza" << worstH;
+        delete pdf;
+        QCOMPARE(worst, 0);
+    }
+
+    // Predefinito: scrivere, salvare e cambiare scheda non ricompila mai; F5 sì.
+    void manualModeCompilesOnlyOnRequest()
+    {
+        QTemporaryDir dir;
+        const QString path = writeFile(dir.filePath("doc.tex"), sampleTex(4));
+        const QString other = writeFile(dir.filePath("note.txt"), "appunti\n");
+        MainWindow win;
+        win.resize(1200, 800);
+        win.show();
+        QCOMPARE(win.preview()->mode(), PreviewController::Mode::Manual);
+        win.openFile(path, true);
+        QTRY_VERIFY_WITH_TIMEOUT(win.pdfView()->hasDocument(), 30000); // un PDF iniziale all'apertura
+        QTRY_COMPARE(win.statusText(), QString("● PDF aggiornato"));
+        const int jobs = win.preview()->startedJobs();
+        const quint64 shown = win.pdfView()->displayedRevision();
+
+        win.editor()->setCursorPosition(4, 0);
+        QTest::keyClicks(win.editor(), "testo nuovo ");
+        QTest::qWait(800);
+        QTest::keyClick(win.editor(), Qt::Key_S, Qt::ControlModifier);
+        QTest::qWait(400);
+        const int tab = win.activeTabIndex();
+        win.openFile(other, true);
+        QTest::qWait(300);
+        win.openFile(path, true);
+        QCOMPARE(win.activeTabIndex(), tab);
+        QTest::qWait(500);
+        QCOMPARE(win.preview()->startedJobs(), jobs);
+        QCOMPARE(win.pdfView()->displayedRevision(), shown);
+        QCOMPARE(win.statusText(), QString("● Da ricompilare (F5)"));
+
+        win.editor()->setFocus();
+        QElapsedTimer t;
+        t.start();
+        QTest::keyClick(win.editor(), Qt::Key_F5);
+        QTRY_VERIFY_WITH_TIMEOUT(win.pdfView()->displayedRevision() > shown, 30000);
+        qInfo() << "Ricompila (F5):" << t.elapsed() << "ms";
+        QTRY_COMPARE(win.statusText(), QString("● PDF aggiornato"));
+        QCOMPARE(win.preview()->startedJobs(), jobs + 1);
+    }
+
+    // Il pannello si stringe a piacere, si nasconde trascinandolo al bordo e la scelta resta.
+    void previewPaneHidesShrinksAndRemembers()
+    {
+        QTemporaryDir dir;
+        const QString path = writeFile(dir.filePath("doc.tex"), sampleTex(4));
+        {
+            MainWindow win;
+            win.resize(1200, 800);
+            win.show();
+            win.openFile(path, true);
+            QTRY_VERIFY_WITH_TIMEOUT(win.pdfView()->hasDocument(), 30000);
+            QWidget *pane = win.pdfView()->parentWidget();
+            auto *split = qobject_cast<QSplitter *>(pane->parentWidget());
+            QSplitterHandle *h = split->handle(split->indexOf(pane));
+            const auto drag = [&](int dx) {
+                const QPoint c = h->rect().center();
+                QTest::mousePress(h, Qt::LeftButton, {}, c);
+                QTest::mouseMove(h, c + QPoint(dx, 0));
+                QTest::mouseRelease(h, Qt::LeftButton, {}, c);
+                QTest::qWait(60);
+            };
+            drag(pane->width() - 200);
+            QVERIFY2(pane->isVisible() && qAbs(pane->width() - 200) < 15, qPrintable(QString::number(pane->width())));
+
+            // Ctrl+\\ nasconde e rimostra con la stessa larghezza.
+            win.editor()->setFocus();
+            QTest::keyClick(win.editor(), Qt::Key_Backslash, Qt::ControlModifier);
+            QVERIFY(pane->isHidden());
+            QTest::keyClick(win.editor(), Qt::Key_Backslash, Qt::ControlModifier);
+            QVERIFY(pane->isVisible());
+            QTest::qWait(60);
+            QVERIFY2(qAbs(pane->width() - 200) < 15, qPrintable(QString::number(pane->width())));
+
+            drag(400); // oltre il bordo
+            QVERIFY(pane->isHidden());
+            QCOMPARE(win.viewMode(), MainWindow::ViewMode::SourceOnly);
+        }
+        MainWindow again;
+        again.resize(1200, 800);
+        again.show();
+        again.openFile(path, true);
+        QTest::qWait(300);
+        QWidget *pane = again.pdfView()->parentWidget();
+        QVERIFY(pane->isHidden());
+        QTest::keyClick(again.editor(), Qt::Key_Backslash, Qt::ControlModifier);
+        QVERIFY(pane->isVisible());
+        QTest::qWait(60);
+        QVERIFY2(qAbs(pane->width() - 200) < 15, qPrintable(QString::number(pane->width())));
+    }
+
+    void formulasFromTextAndMath()
+    {
+        LatexEditor ed;
+        ed.resize(900, 500);
+        ed.show();
+        const auto typed = [&](const QByteArray &before, const QString &keys) {
+            ed.setUtf8Text(before);
+            ed.SendScintilla(QsciScintillaBase::SCI_GOTOPOS, (unsigned long)before.size());
+            QTest::keyClicks(&ed, keys);
+        };
+        const auto tab = [&] { QTest::keyClick(&ed, Qt::Key_Tab); };
+
+        // Nel testo: aggiunge i dollari; Tab scorre i campi e poi esce dalla formula.
+        typed("Sia ", "\\dfa");
+        QCOMPARE(ed.completionItems().value(0), QString("\\dfa"));
+        tab();
+        QCOMPARE(ed.text(), QString("Sia $A = (Q, \\Sigma, \\delta, q_0, F)$"));
+        QTest::keyClicks(&ed, "B");
+        tab();
+        QTest::keyClicks(&ed, " ok");
+        QCOMPARE(ed.text(), QString("Sia $B = (Q, \\Sigma, \\delta, q_0, F)$ ok"));
+
+        // Dentro la matematica: niente dollari in più.
+        typed("$", "\\ppoly");
+        tab();
+        QCOMPARE(ed.text(), QString("$\\mathsf{P/POLY} = \\bigcup_{k} \\mathsf{SIZE}(n^k)"));
+
+        // Formula centrata su riga propria; richiamo per parola chiave.
+        typed("", "\\savi");
+        tab();
+        QVERIFY2(ed.text().startsWith("\\[\n  \\mathsf{NSPACE}") && ed.text().endsWith("\n\\]\n"), qPrintable(ed.text()));
+        typed("", "\\halting");
+        QVERIFY(ed.completionItems().contains("\\fermata"));
+
+        // Un dollaro spaiato in un paragrafo precedente non confonde.
+        typed("costa 5$ circa\n\nSia ", "\\anbn");
+        tab();
+        QVERIFY2(ed.text().endsWith("Sia $\\{ 0^n 1^n \\mid n \\geq 1 \\}$"), qPrintable(ed.text()));
+
+        // Campo finale + uscita: il testo scritto resta prima dell'uscita.
+        typed("", "\\riducibilepoli");
+        tab();
+        QTest::keyClicks(&ed, "A");
+        tab();
+        QTest::keyClicks(&ed, "B");
+        tab();
+        QTest::keyClicks(&ed, " e");
+        QCOMPARE(ed.text(), QString("$A \\leq_p B$ e"));
+    }
+
+    // \\sqrt e \\alpha dentro \\frac: i campi esterni restano raggiungibili con Tab.
+    void nestedFieldsKeepOuterOnes()
+    {
+        LatexEditor ed;
+        ed.resize(900, 500);
+        ed.show();
+        QTest::keyClicks(&ed, "\\frac");
+        QTest::keyClick(&ed, Qt::Key_Tab);
+        QCOMPARE(ed.text(), QString("$\\frac{}{}$"));
+        QTest::keyClicks(&ed, "\\sqrt");
+        QTest::keyClick(&ed, Qt::Key_Tab);
+        QTest::keyClicks(&ed, "x");
+        QTest::keyClick(&ed, Qt::Key_Tab);
+        QTest::keyClicks(&ed, "+1");
+        QTest::keyClick(&ed, Qt::Key_Tab);
+        QTest::keyClicks(&ed, "\\alp");
+        QTest::keyClick(&ed, Qt::Key_Tab);
+        QTest::keyClick(&ed, Qt::Key_Tab);
+        QTest::keyClicks(&ed, "!");
+        QCOMPARE(ed.text(), QString("$\\frac{\\sqrt{x}+1}{\\alpha}$!"));
+    }
+
+    void documentMacrosAndTheorems()
+    {
+        LatexEditor ed;
+        ed.resize(900, 500);
+        ed.show();
+        const QByteArray doc = "\\newtheorem{teorema}{Teorema}\n\\newcommand{\\NP}{\\mathsf{NP}}\n"
+                               "\\newcommand{\\reduces}{\\leq_{p}}\n% \\newcommand{\\redspento}{x}\n"
+                               "\\newcommand{\\coppia}[2]{\\langle #1, #2 \\rangle_x}\n\\begin{document}\n";
+        ed.setUtf8Text(doc);
+        ed.SendScintilla(QsciScintillaBase::SCI_GOTOPOS, (unsigned long)doc.size());
+        QTest::keyClicks(&ed, "\\red");
+        QCOMPARE(ed.completionItems().value(0), QString("\\reduces"));
+        QVERIFY(!ed.completionItems().contains("\\redspento"));
+        QTest::keyClick(&ed, Qt::Key_Tab);
+        QVERIFY2(ed.text().endsWith("$\\reduces$"), qPrintable(ed.text()));
+        QTest::keyClicks(&ed, " \\copp");
+        QTest::keyClick(&ed, Qt::Key_Tab);
+        QTest::keyClicks(&ed, "a");
+        QTest::keyClick(&ed, Qt::Key_Tab);
+        QTest::keyClicks(&ed, "b");
+        QVERIFY2(ed.text().endsWith("$\\coppia{a}{b}$"), qPrintable(ed.text()));
+        QTest::keyClick(&ed, Qt::Key_Return);
+        QTest::keyClicks(&ed, "\\begin{teo");
+        QCOMPARE(ed.completionItems().value(0), QString("teorema"));
+    }
+
+    void paletteInsertsAndUserFileReloads()
+    {
+        QTemporaryDir dir;
+        const QString path = writeFile(dir.filePath("doc.tex"), sampleTex(2));
+        QDir().mkpath(QFileInfo(FormulaLibrary::userFilePath()).absolutePath());
+        writeFile(FormulaLibrary::userFilePath(), "miaformula ;; a^2 + b^2 ;; prova personale ;; pitagora\n");
+        MainWindow win;
+        win.resize(1200, 800);
+        win.show();
+        win.openFile(path, true);
+        QTRY_VERIFY(win.editor() && win.editor()->text().contains("Riga"));
+        win.editor()->setFocus();
+        win.editor()->setCursorPosition(4, 0);
+        for (const QString &query : {QString("teorema rice"), QString("pitagora")}) {
+            QTest::keyClick(win.editor(), Qt::Key_M, Qt::ControlModifier);
+            auto *dlg = win.findChild<QDialog *>();
+            for (QDialog *d : win.findChildren<QDialog *>())
+                if (d->isVisible())
+                    dlg = d;
+            QVERIFY(dlg && dlg->isVisible());
+            auto *input = dlg->findChild<QLineEdit *>();
+            QTest::keyClicks(input, query);
+            QTest::keyClick(input, Qt::Key_Return);
+            QVERIFY(!dlg->isVisible());
+        }
+        QVERIFY(win.editor()->text().contains("I_F = \\{ x \\mid \\varphi_x \\in F \\}"));
+        QVERIFY(win.editor()->text().contains("$a^2 + b^2$"));
+        QFile::remove(FormulaLibrary::userFilePath());
+        FormulaLibrary::instance().reload();
+    }
+
+    void searchRanksOwnMatchesBeforeSection()
+    {
+        const auto hits = FormulaLibrary::instance().search("pila");
+        QVERIFY(hits.size() > 5);
+        QCOMPARE(hits.front()->trigger, QString("\\pda"));
+    }
+
+    // Ogni formula della libreria deve compilare davvero, senza errori, nel testo.
+    void everyFormulaCompiles()
+    {
+        const auto &all = FormulaLibrary::instance().all();
+        QVERIFY2(all.size() > 180, qPrintable(QString::number(all.size())));
+        if (QStandardPaths::findExecutable("pdflatex").isEmpty())
+            QSKIP("pdflatex non installato");
+        QString tex = "\\documentclass{article}\n\\usepackage[utf8]{inputenc}\n\\usepackage{amsmath,amssymb}\n"
+                      "\\usepackage[landscape,margin=1cm]{geometry}\n\\begin{document}\n";
+        QString section;
+        for (const CompletionEntry &e : all) {
+            if (e.section != section) {
+                section = e.section;
+                tex += "\\section*{" + section + "}\n";
+            }
+            tex += "\\noindent\\texttt{" + e.trigger.mid(1) + "}:\\quad\n" + expandSnippet(wrapInMath(e, false), "").text +
+                   "\n\n";
+        }
+        tex += "\\end{document}\n";
+        const QString out = qEnvironmentVariable("LESTO_FORMULE_DIR");
+        QTemporaryDir tmp;
+        const QString dir = out.isEmpty() ? tmp.path() : out;
+        writeFile(dir + "/formule.tex", tex.toUtf8());
+        QProcess p;
+        p.setWorkingDirectory(dir);
+        p.start("pdflatex", {"-interaction=nonstopmode", "-file-line-error", "-no-shell-escape", "formule.tex"});
+        QVERIFY(p.waitForFinished(60000));
+        const QString log = QString::fromUtf8(p.readAll());
+        for (const QString &l : log.split('\n'))
+            if (l.startsWith("./formule.tex:") || l.startsWith("! "))
+                qWarning().noquote() << l;
+        QCOMPARE(p.exitCode(), 0);
+    }
+};
+
+int main(int argc, char **argv)
+{
+    static QTemporaryDir home;
+    qputenv("XDG_CACHE_HOME", (home.path() + "/cache").toUtf8());
+    qputenv("XDG_CONFIG_HOME", (home.path() + "/config").toUtf8());
+    qputenv("XDG_DATA_HOME", (home.path() + "/data").toUtf8());
+    qputenv("XDG_STATE_HOME", (home.path() + "/state").toUtf8());
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication app(argc, argv);
+    QApplication::setOrganizationName("LestoLatexWritingTest");
+    QApplication::setApplicationName("LestoLatexWritingTest");
+    LatexWritingTests t;
+    return QTest::qExec(&t, argc, argv);
+}
+
+#include "latex_writing_tests.moc"

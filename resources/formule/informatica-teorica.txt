@@ -1,0 +1,214 @@
+# Formule di informatica teorica (dalle dispense, con l'errata corrige già applicata).
+# Una formula per riga:  nome ;; formula ;; descrizione ;; parole chiave
+#   - nella scrittura si richiama con \nome (bastano le prime lettere) oppure con una parola chiave;
+#   - \[ ... \] = formula centrata su riga propria, altrimenti in linea tra $ $;
+#   - ${1:testo} = campo già compilato: Tab passa al successivo, scrivendo lo si sostituisce;
+#   - "== Titolo" apre una sezione.
+# Le formule personali vanno in ~/.config/Lesto/formule.txt con lo stesso formato.
+
+== Schemi generali
+insieme ;; \{ ${1:x} \mid ${2:P(x)} \} ;; insieme degli x tali che ;; tale che graffe
+perogni ;; (\forall ${1:x} \in ${2:X})\ $3 ;; quantificatore universale ;; ogni quantificatore
+esiste ;; (\exists ${1:x} \in ${2:X})\ $3 ;; quantificatore esistenziale ;; quantificatore
+casi ;; \[ ${1:f(x)} = \begin{cases} ${2:1} & \text{se } ${3:x \in A} \\ ${4:0} & \text{altrimenti} \end{cases} \] ;; funzione definita per casi ;; graffa altrimenti
+tupla ;; (${1:x}_1, \dots, ${1:x}_{${2:n}}) ;; n-upla ;; vettore ennupla
+successione ;; \{${1:x}_1, ${1:x}_2, \dots, ${1:x}_{${2:n}}\} ;; insieme elencato ;; elenco
+unioneindicizzata ;; \bigcup_{${1:i} \geq ${2:0}} ${3:A_i} ;; unione indicizzata ;; grande unione
+doppiainclusione ;; ${1:A} \subseteq ${2:B} \land ${2:B} \subseteq ${1:A} \implies ${1:A} = ${2:B} ;; uguaglianza per doppia inclusione ;; dimostrazione uguaglianza
+
+== 1 Linguaggi formali e gerarchia di Chomsky
+grammatica ;; ${1:G} = (V, T, P, S) ;; grammatica: variabili, terminali, produzioni, assioma ;; quadrupla cfg
+produzione ;; (${1:\alpha} \Rightarrow ${2:\beta}) \in P ;; produzione della grammatica ;; regola
+derivazione ;; ${1:\gamma\alpha\delta} \Rightarrow_{G} ${2:\gamma\beta\delta} ;; derivazione in un passo ;; passo deriva
+derivazionestar ;; ${1:S} \Rightarrow^*_{G} ${2:w} ;; derivazione in più passi ;; deriva
+linguaggiogrammatica ;; \[ L(${1:G}) = \{ w \in T^* \mid S \Rightarrow^*_{${1:G}} w \} \] ;; linguaggio generato da una grammatica ;; generato
+tipouno ;; (\forall (\alpha \Rightarrow \beta) \in P)\ |\alpha| \leq |\beta| ;; vincolo grammatiche di tipo 1 ;; contestuale restrizione
+tipodue ;; (\forall (\alpha \Rightarrow \beta) \in P)\ (\alpha \in V)\ (\beta \in (V \cup T)^*) ;; vincolo grammatiche di tipo 2 ;; libera contesto restrizione
+chomsky ;; L_3 \subset L_2 \subset L_1 \subset L_0 ;; gerarchia di Chomsky ;; gerarchia tipi
+alfabeto ;; \Sigma = \{${1:0, 1}\} ;; alfabeto ;; simboli
+parola ;; ${1:w} \in \Sigma^* ;; parola sull'alfabeto ;; stringa
+linguaggio ;; ${1:L} = \{ w \in \Sigma^* \mid ${2:P(w)} \} ;; linguaggio definito da una proprietà ;; definizione
+sigmastar ;; \Sigma^* = \bigcup_{i \geq 0} \Sigma^i ;; tutte le stringhe ;; stella kleene
+sigmapiu ;; \Sigma^+ = \bigcup_{i \geq 1} \Sigma^i ;; tutte le stringhe non vuote ;; plus
+sigmak ;; \Sigma^{${1:k}} = \{ w \in \Sigma^* \mid |w| = ${1:k} \} ;; stringhe di lunghezza k ;; lunghezza
+anbn ;; \{ 0^n 1^n \mid n \geq 1 \} ;; linguaggio libero ma non regolare ;; esempio zeri uni
+anbncn ;; \{ 0^n 1^n 2^n \mid n \geq 1 \} ;; linguaggio non libero ;; esempio zeri uni due
+palindromi ;; \{ w \in \{0,1\}^* \mid w = w^R \} ;; linguaggio delle palindrome ;; inversa
+wwr ;; \{ w w^R \mid w \in \{0,1\}^* \} ;; parola seguita dalla sua inversa ;; palindrome pari
+wcwr ;; \{ w c w^R \mid w \in \Sigma^*,\ c \notin \Sigma \} ;; palindrome con separatore ;; deterministico
+
+== 2 Linguaggi regolari e automi
+dfa ;; ${1:A} = (Q, \Sigma, \delta, q_0, F) ;; automa a stati finiti deterministico ;; automa quintupla
+nfa ;; ${1:N} = (Q, \Sigma, \delta, q_0, F) ;; automa a stati finiti non deterministico ;; automa quintupla
+deltadfa ;; \delta : Q \times \Sigma \to Q ;; funzione di transizione del DFA ;; transizione dfa
+deltanfa ;; \delta : Q \times \Sigma \to 2^Q ;; funzione di transizione dell'NFA ;; transizione nfa
+deltaepsilon ;; \delta : Q \times (\Sigma \cup \{\varepsilon\}) \to 2^Q ;; transizione dell'ε-NFA ;; transizione enfa
+deltaestesabase ;; \hat{\delta}(q, \varepsilon) = q ;; transizione estesa: caso base ;; estesa hat
+deltaestesa ;; \hat{\delta}(q, xa) = \delta(\hat{\delta}(q, x), a) ;; transizione estesa del DFA ;; hat ricorsiva
+deltaestesanfa ;; \hat{\delta}(q, xa) = \bigcup_{p \in \hat{\delta}(q, x)} \delta(p, a) ;; transizione estesa dell'NFA ;; hat ricorsiva
+linguaggiodfa ;; \[ L(${1:A}) = \{ w \in \Sigma^* \mid \hat{\delta}(q_0, w) \in F \} \] ;; linguaggio accettato da un DFA ;; accettato riconosciuto
+linguaggionfa ;; \[ L(${1:N}) = \{ w \in \Sigma^* \mid \hat{\delta}(q_0, w) \cap F \neq \emptyset \} \] ;; linguaggio accettato da un NFA ;; accettato riconosciuto
+sottoinsiemi ;; \[ Q_D = 2^{Q_N}, \quad F_D = \{ S \subseteq Q_N \mid S \cap F_N \neq \emptyset \}, \quad \delta_D(S, a) = \bigcup_{p \in S} \delta_N(p, a) \] ;; costruzione dei sottoinsiemi NFA → DFA ;; equivalenza conversione determinizzazione
+equivalenzadfanfa ;; (\forall w \in \Sigma^*)\ \hat{\delta}_D(\{q_0\}, w) = \hat{\delta}_N(q_0, w) ;; equivalenza DFA e NFA ;; induzione
+unionelinguaggi ;; ${1:L} \cup ${2:M} = \{ w \mid w \in ${1:L} \lor w \in ${2:M} \} ;; unione di linguaggi ;; chiusura
+concatenazione ;; ${1:L} \cdot ${2:M} = \{ xy \mid x \in ${1:L},\ y \in ${2:M} \} ;; concatenazione di linguaggi ;; chiusura
+kleenestar ;; ${1:L}^* = \bigcup_{i \geq 0} ${1:L}^i ;; stella di Kleene di un linguaggio ;; stella chiusura
+kleenepiu ;; ${1:L}^+ = \bigcup_{i \geq 1} ${1:L}^i = ${1:L} \cdot ${1:L}^* ;; chiusura positiva ;; plus chiusura
+complemento ;; ${1:L}^c = \Sigma^* \setminus ${1:L} ;; linguaggio complementare ;; chiusura complementare
+demorgan ;; ${1:L} \cap ${2:M} = (${1:L}^c \cup ${2:M}^c)^c ;; intersezione con De Morgan ;; intersezione chiusura
+differenza ;; ${1:L} \setminus ${2:M} = ${1:L} \cap ${2:M}^c ;; differenza di linguaggi ;; chiusura
+regolariunione ;; L(R + S) = L(R) \cup L(S) ;; unione con espressioni regolari ;; espressione er
+identitaunione ;; L + \emptyset = \emptyset + L = L ;; ∅ è identità per l'unione ;; espressioni algebra
+identitaconcatenazione ;; L \cdot \varepsilon = \varepsilon \cdot L = L ;; ε è identità per la concatenazione ;; espressioni algebra
+annichilatore ;; \emptyset \cdot L = L \cdot \emptyset = \emptyset ;; ∅ annichila la concatenazione ;; espressioni algebra
+starstar ;; (L^*)^* = L^* ;; idempotenza della stella ;; espressioni algebra
+starvuoto ;; \emptyset^* = \{\varepsilon\} ;; stella del vuoto ;; espressioni algebra
+starpiu ;; L^* = L^+ \cup \{\varepsilon\} ;; stella e chiusura positiva ;; espressioni algebra
+pumpingregolari ;; \[ \exists n\ (\forall w \in L,\ |w| \geq n)\ \exists x, y, z : w = xyz,\quad y \neq \varepsilon,\quad |xy| \leq n,\quad (\forall i \geq 0)\ x y^i z \in L \] ;; pumping lemma per i linguaggi regolari ;; lemma
+pumpingcondizioni ;; w = xyz, \quad y \neq \varepsilon, \quad |xy| \leq n, \quad (\forall i \geq 0)\ x y^i z \in L ;; condizioni del pumping lemma regolare ;; lemma scomposizione
+inverso ;; ${1:L}^R = \{ w^R \mid w \in ${1:L} \} ;; linguaggio inverso ;; reverse chiusura
+inversoconcatenazione ;; (E_1 E_2)^R = E_2^R E_1^R ;; inverso di una concatenazione ;; reverse
+inversostar ;; (E_1^*)^R = (E_1^R)^* ;; inverso della stella ;; reverse
+omomorfismo ;; \rho(L) = \{ \rho(w) \mid w \in L \} ;; omomorfismo di un linguaggio ;; rho chiusura
+omomorfismoinverso ;; \rho^{-1}(L) = \{ w \mid \rho(w) \in L \} ;; omomorfismo inverso ;; rho chiusura controimmagine
+deltaomomorfismo ;; \gamma(q, a) = \hat{\delta}(q, \rho(a)) ;; DFA per l'omomorfismo inverso ;; rho gamma
+deltaconcatenazione ;; \[ \delta(q, a) = \begin{cases} \delta_1(q, a) & q \in Q_1 \text{ e } q \notin F_1 \\ \delta_1(q, a) & q \in F_1 \text{ e } a \neq \varepsilon \\ \delta_1(q, a) \cup \{q_2\} & q \in F_1 \text{ e } a = \varepsilon \\ \delta_2(q, a) & q \in Q_2 \end{cases} \] ;; transizioni per L·M ;; chiusura nfa casi
+deltastar ;; \[ \delta(q, a) = \begin{cases} \delta_1(q, a) & q \in Q_1 \text{ e } q \notin F_1 \\ \delta_1(q, a) & q \in F_1 \text{ e } a \neq \varepsilon \\ \delta_1(q, a) \cup \{q_1\} & q \in F_1 \text{ e } a = \varepsilon \\ \{q_1\} & q = q_0 \text{ e } a = \varepsilon \\ \emptyset & q = q_0 \text{ e } a \neq \varepsilon \end{cases} \] ;; transizioni per L* ;; chiusura kleene nfa casi
+statiequivalenti ;; (\forall w \in \Sigma^*)\ (\hat{\delta}(p, w) \in F \iff \hat{\delta}(q, w) \in F) ;; stati equivalenti ;; minimizzazione dfa
+statidistinguibili ;; (\exists w \in \Sigma^*)\ \neg(\hat{\delta}(p, w) \in F \iff \hat{\delta}(q, w) \in F) ;; stati distinguibili ;; minimizzazione dfa
+
+== 3 Linguaggi liberi da contesto e automi a pila
+regola ;; ${1:A} \to ${2:BC} \mid ${3:a} ;; regola con alternative ;; produzione
+regolalibera ;; A \to \alpha, \quad A \in V,\ \alpha \in (V \cup T)^* ;; forma delle regole libere ;; produzione tipo cfg
+formasentenziale ;; S \Rightarrow^* \alpha, \quad \alpha \in (V \cup T)^* ;; forma sentenziale ;; derivazione
+grammaticaespressioni ;; \[ \begin{aligned} E &\to T \mid E + T \\ T &\to F \mid T * F \\ F &\to I \mid (E) \\ I &\to a \mid b \mid Ia \mid Ib \mid I0 \mid I1 \end{aligned} \] ;; grammatica non ambigua delle espressioni ;; ambiguita esempio
+ambiguo ;; \{ a^n b^n c^m d^m \} \cup \{ a^n b^m c^m d^n \mid n, m \geq 1 \} ;; linguaggio intrinsecamente ambiguo ;; ambiguita
+pda ;; ${1:P} = (Q, \Sigma, \Gamma, \delta, q_0, z_0, F) ;; automa a pila ;; settupla automa stack
+deltapda ;; \delta : Q \times (\Sigma \cup \{\varepsilon\}) \times \Gamma \to 2^{Q \times \Gamma^*} ;; funzione di transizione del PDA ;; transizione pila
+transizionepda ;; (${1:p}, ${2:\alpha}) \in \delta(${3:q}, ${4:a}, ${5:X}) ;; una transizione del PDA ;; pila mossa
+istantanea ;; (${1:q}, ${2:w}, ${3:\gamma}) ;; descrizione istantanea del PDA ;; configurazione pila
+passopda ;; (q, aw, X\beta) \vdash (p, w, \alpha\beta) ;; un passo del PDA ;; mossa pila derivazione
+derivapda ;; (${1:q, x, \alpha}) \vdash^* (${2:p, y, \beta}) ;; più passi del PDA ;; mossa pila derivazione
+estensionepda ;; (q, x, \alpha) \vdash^* (p, y, \beta) \implies (q, xw, \alpha\gamma) \vdash^* (p, yw, \beta\gamma) ;; aggiungere input e pila non cambia i passi ;; pila principio
+accettastatofinale ;; \[ L(P) = \{ w \in \Sigma^* \mid (q_0, w, z_0) \vdash^* (q, \varepsilon, \alpha),\ q \in F,\ \alpha \in \Gamma^* \} \] ;; accettazione per stato finale ;; pda linguaggio pila
+accettastackvuoto ;; \[ N(P) = \{ w \in \Sigma^* \mid (q_0, w, z_0) \vdash^* (q, \varepsilon, \varepsilon),\ q \in Q \} \] ;; accettazione per stack vuoto ;; pda linguaggio pila
+equivalenzapda ;; w \in N(\hat{P}) \iff w \in L(P) ;; stack vuoto e stato finale sono equivalenti ;; pila
+grammaticapda ;; \[ \delta(q, \varepsilon, A) = \{ (q, \beta) \mid (A \to \beta) \in P \}, \qquad \delta(q, a, a) = \{ (q, \varepsilon) \} \] ;; da grammatica libera a PDA ;; cfg conversione pila
+normalechomsky ;; A \to BC \quad \text{oppure} \quad A \to a \qquad (A, B, C \in V,\ a \in T) ;; forma normale di Chomsky ;; cnf forma
+pumpingliberi ;; \[ \exists n\ (\forall z \in L,\ |z| \geq n)\ \exists u, v, w, x, y : z = uvwxy,\quad |vwx| \leq n,\quad vx \neq \varepsilon,\quad (\forall i \geq 0)\ u v^i w x^i y \in L \] ;; pumping lemma per i linguaggi liberi ;; lemma
+intersezioneliberi ;; \{ 0^i 1^n 2^n \} \cap \{ 0^n 1^n 2^i \} = \{ 0^n 1^n 2^n \mid n \geq 1 \} ;; i liberi non sono chiusi per intersezione ;; chiusura controesempio
+
+== 4 Macchine di Turing e computabilità
+turing ;; ${1:M} = (Q, \Sigma, \Gamma, \delta, q_0, \not{b}, F) ;; macchina di Turing ;; mdt settupla macchina
+deltaturing ;; \delta : Q \times \Gamma \to Q \times \Gamma \times \{D, S\} ;; transizione della MdT deterministica ;; mdt transizione
+deltaturingnd ;; \delta_{ND} : Q \times \Gamma \to 2^{Q \times \Gamma \times \{D, S\}} ;; transizione della MdT non deterministica ;; mdt transizione
+transizioneturing ;; \delta(${1:q}, ${2:x}) = (${3:q'}, ${4:x'}, ${5:D}) ;; una transizione della MdT ;; mdt quintupla
+configurazione ;; x_1 x_2 \dots x_i\, q\, x_{i+1} \dots x_n ;; descrizione istantanea della MdT ;; mdt istantanea
+passoturing ;; X\, q\, x_{i+1}\, X' \vdash X\, \hat{x}\, \hat{q}\, X' ;; un passo della MdT verso destra ;; mdt derivazione
+linguaggioturing ;; \[ L(M) = \{ w \in \Sigma^* \mid q_0 w \vdash^* \alpha p \beta,\ p \in F \} \] ;; linguaggio accettato dalla MdT ;; mdt accettato
+cardinalita ;; |\mathbb{N}| = \aleph_0 < |[0,1]| = |\{ f : \mathbb{N} \to \mathbb{N} \}| ;; i problemi sono più degli algoritmi ;; numerabile continuo indecidibili
+cantor ;; |${1:A}| < |2^{${1:A}}| ;; teorema di Cantor ;; diagonalizzazione cardinalita
+fermata ;; \[ h(x) = \begin{cases} 1 & \text{se l'$x$-esimo programma si ferma su input } x \\ 0 & \text{altrimenti} \end{cases} \] ;; problema della fermata ;; halting halt turing indecidibile
+
+== 6 Funzioni ricorsive
+composizione ;; (g \diamond f)(x_1, \dots, x_r) = g(f(x_1, \dots, x_r)) ;; composizione ;; ricorsive funzioni
+combinazione ;; (f \times g)(x_1, \dots, x_{r+t}) = (f(x_1, \dots, x_r), g(x_{r+1}, \dots, x_{r+t})) ;; combinazione ;; ricorsive funzioni prodotto
+esponenziazione ;; f^E(x_1, \dots, x_r, y) = f^y(x_1, \dots, x_r) ;; esponenziazione (iterazione finita) ;; ricorsive funzioni iterazione for
+ripetizione ;; f^R(x_1, \dots, x_r, y) = (z_1, \dots, z_r) \iff f^k(x_1, \dots, x_r, y) = (z_1, \dots, z_r, 1),\ k \text{ minimo} ;; ripetizione (iterazione illimitata) ;; ricorsive funzioni while
+ricorsioneprimitiva ;; \[ \begin{cases} f(x_1, \dots, x_r, 0) = g(x_1, \dots, x_r) \\ f(x_1, \dots, x_r, y + 1) = h(x_1, \dots, x_r, y, f(x_1, \dots, x_r, y)) \end{cases} \] ;; ricorsione primitiva ;; ricorsive funzioni kleene
+minimizzazione ;; f(x_1, \dots, x_r) = \mu y\, (g(x_1, \dots, x_r, y) = 1) ;; minimizzazione ;; ricorsive funzioni mu
+minimizzazionecasi ;; \[ f(x_1, \dots, x_r) = \begin{cases} \min(A) & \text{se } A \neq \emptyset \\ \text{diverge} & \text{altrimenti} \end{cases} \] ;; minimizzazione per casi ;; mu minimo
+ackermann ;; \[ \begin{aligned} A(x, y, 0) &= x + 1 \\ A(x, y, 1) &= x + y \\ A(x, y, 2) &= x \cdot y \\ A(x, 0, n + 1) &= 1 \\ A(x, z + 1, n + 1) &= A(x, A(x, z, n + 1), n) \end{aligned} \] ;; funzione di Ackermann (n ≥ 2) ;; totale non primitiva
+funzioneuniversale ;; \[ \varphi_z(x, y) = \begin{cases} \varphi_x(y) & \text{se } \varphi_x(y) \text{ converge} \\ \text{diverge} & \text{se } \varphi_x(y) \text{ diverge} \end{cases} \] ;; funzione ricorsiva universale ;; phi godel
+smn ;; \[ \varphi_x(y_1, \dots, y_m, z_1, \dots, z_n) = \varphi_{s^m_n(x, y_1, \dots, y_m)}(z_1, \dots, z_n) \] ;; teorema s-m-n ;; parametri phi
+normalekleene ;; \[ \varphi_i(x_1, \dots, x_n) = U(\mu z\, (T_n(x_1, \dots, x_n, z, i) = 1)) \] ;; forma normale di Kleene ;; teorema phi forma
+converge ;; \varphi_{${1:x}}(${2:x}) \downarrow ;; la funzione converge ;; phi freccia
+diverge ;; \varphi_{${1:x}}(${2:x}) \uparrow ;; la funzione diverge ;; phi freccia
+caratteristica ;; \[ C_{${1:A}}(x) = \begin{cases} 1 & \text{se } x \in ${1:A} \\ 0 & \text{altrimenti} \end{cases} \] ;; funzione caratteristica ;; ricorsivo insieme
+insiemek ;; K = \{ x \mid \varphi_x(x) \downarrow \} ;; insieme K (si ferma su se stesso) ;; halting fermata enumerabile
+insiemetotali ;; \{ x \mid \varphi_x \text{ è totale} \} ;; indici delle funzioni totali ;; phi indici
+insiemeequivalenti ;; \{ (x, y) \mid \varphi_x = \varphi_y \} ;; programmi equivalenti ;; phi indici
+enumerabile ;; A \text{ è r.e.} \iff \exists f \text{ ricorsiva parziale} : A = \mathrm{dom}(f) ;; ricorsivamente enumerabile (dominio) ;; ricorsivamente re semidecidibile
+enumerabilecodominio ;; A \text{ è r.e.} \iff \exists g \text{ ricorsiva totale} : A = \mathrm{codom}(g) ;; ricorsivamente enumerabile (codominio, A ≠ ∅) ;; ricorsivamente re
+ricorsivocomplemento ;; A \text{ ricorsivo} \iff A \text{ e } A^c \text{ sono r.e.} ;; ricorsivo se A e il complementare sono r.e. ;; post enumerabile
+puntofisso ;; (\exists n \in \mathbb{N})(\forall x \in \mathbb{N})\ \varphi_{f(n)}(x) = \varphi_n(x) ;; teorema di punto fisso (2ª versione) ;; ricorsione kleene
+puntofissouno ;; (\exists n \in \mathbb{N})\ \varphi_n(x_1, \dots, x_m) = g(n, x_1, \dots, x_m) ;; teorema di punto fisso (1ª versione) ;; ricorsione kleene
+rice ;; \[ I_F = \{ x \mid \varphi_x \in F \} \text{ è ricorsivo} \iff F = \emptyset \ \lor\ F = \mathcal{R} \] ;; teorema di Rice ;; banale indici
+ricefunzione ;; \[ h(t, x) = \begin{cases} g(x) & \text{se } t \in I_F \\ f(x) & \text{se } t \notin I_F \end{cases} \qquad f \in F,\ g \notin F \] ;; funzione della dimostrazione di Rice ;; dimostrazione
+riducibile ;; ${1:A} \leq ${2:B} \iff \exists f \text{ ricorsiva} : (\forall x \in \mathbb{N})\ (x \in ${1:A} \iff f(x) \in ${2:B}) ;; riducibilità tra insiemi ;; riduzione
+
+== 7 Complessità computazionale
+ogrande ;; f = O(g) \iff \exists c > 0, n_0 \in \mathbb{N} : (\forall n \geq n_0)\ |f(n)| \leq c \cdot |g(n)| ;; O grande (limite superiore) ;; asintotica upper bound
+omegagrande ;; f = \Omega(g) \iff \exists c > 0, n_0 \in \mathbb{N} : (\forall n \geq n_0)\ |f(n)| \geq c \cdot |g(n)| ;; Omega grande (limite inferiore) ;; asintotica lower bound
+dtime ;; \mathsf{DTIME}(${1:T(n)}) ;; tempo deterministico ;; classe tempo
+ntime ;; \mathsf{NTIME}(${1:T(n)}) ;; tempo non deterministico ;; classe tempo
+dspace ;; \mathsf{SPACE}(${1:f(n)}) ;; spazio deterministico ;; classe spazio
+nspace ;; \mathsf{NSPACE}(${1:f(n)}) ;; spazio non deterministico ;; classe spazio
+classep ;; \mathsf{P} = \bigcup_{k \geq 1} \mathsf{DTIME}(n^k) ;; classe P ;; polinomiale
+classenp ;; \mathsf{NP} = \bigcup_{k \geq 1} \mathsf{NTIME}(n^k) ;; classe NP ;; polinomiale
+classeexp ;; \mathsf{EXP} = \bigcup_{k \geq 1} \mathsf{DTIME}(2^{n^k}) ;; classe EXP ;; esponenziale exptime
+classee ;; \mathsf{E} = \bigcup_{k \geq 1} \mathsf{DTIME}(2^{n \cdot k}) ;; classe E ;; esponenziale etime
+classenexp ;; \mathsf{NEXP} = \bigcup_{k \geq 1} \mathsf{NTIME}(2^{n^k}) ;; classe NEXP ;; esponenziale
+classepspace ;; \mathsf{PSPACE} = \bigcup_{k \geq 1} \mathsf{SPACE}(n^k) ;; classe PSPACE ;; spazio
+classenpspace ;; \mathsf{NPSPACE} = \bigcup_{k \geq 1} \mathsf{NSPACE}(n^k) ;; classe NPSPACE ;; spazio
+classeexpspace ;; \mathsf{EXPSPACE} = \bigcup_{k \geq 1} \mathsf{SPACE}(2^{n^k}) ;; classe EXPSPACE ;; spazio esponenziale
+classelogspace ;; \mathsf{L} = \mathsf{SPACE}(\log n) ;; classe L (LOGSPACE) ;; spazio logaritmico
+classenl ;; \mathsf{NL} = \mathsf{NSPACE}(\log n) ;; classe NL ;; spazio logaritmico
+riducibilepoli ;; ${1:L} \leq_p ${2:L'} ;; riducibile in tempo polinomiale ;; riduzione polinomiale
+riduzionepoli ;; (\exists f \in \mathsf{FP})(\forall x \in \{0,1\}^*)\ (x \in ${1:L} \iff f(x) \in ${2:L'}) ;; definizione di riduzione polinomiale ;; riducibile polinomiale
+riduzionetransitiva ;; (L \leq_p L') \land (L' \leq_p L'') \implies L \leq_p L'' ;; transitività della riduzione ;; polinomiale
+riduzioneinp ;; L \leq_p L' \land L' \in \mathsf{P} \implies L \in \mathsf{P} ;; la riduzione conserva P ;; polinomiale
+certificato ;; \[ x \in L \iff \exists y \in \{0,1\}^{p(|x|)} : M(x, y) = 1 \] ;; NP con certificato polinomiale ;; verificatore np guess check
+nphard ;; (\forall L' \in \mathsf{NP})\ L' \leq_p ${1:L} ;; L è NP-hard ;; completezza difficile
+npcompleto ;; ${1:L} \in \mathsf{NP} \ \land\ (\forall L' \in \mathsf{NP})\ L' \leq_p ${1:L} ;; L è NP-completo ;; completezza
+npcollasso ;; L \text{ NP-completo} \implies (L \in \mathsf{P} \iff \mathsf{P} = \mathsf{NP}) ;; un NP-completo in P implica P = NP ;; completezza
+expnexp ;; \mathsf{EXP} \neq \mathsf{NEXP} \implies \mathsf{P} \neq \mathsf{NP} ;; EXP ≠ NEXP implica P ≠ NP ;; teorema padding
+inclusioni ;; \[ \mathsf{L} \subseteq \mathsf{NL} \subseteq \mathsf{P} \subseteq \mathsf{NP} \subseteq \mathsf{PH} \subseteq \mathsf{PSPACE} \subseteq \mathsf{EXP} \subseteq \mathsf{NEXP} \subseteq \mathsf{EXPSPACE} \] ;; catena di inclusioni tra classi ;; classi gerarchia contenimenti
+clausola ;; (${1:x_1} \lor ${2:\overline{x_2}} \lor ${3:x_3}) ;; clausola di 3-SAT ;; sat or
+clausolatresat ;; (u_1 \lor u_2 \lor u_3 \lor u_4) \Rightarrow (u_1 \lor u_2 \lor z) \land (u_3 \lor u_4 \lor \overline{z}) ;; da SAT a 3-SAT ;; riduzione
+satlineare ;; (u_1 \lor \overline{u_2} \lor \overline{u_3}) \Rightarrow u_1 + (1 - u_2) + (1 - u_3) \geq 1 ;; da 3-SAT a programmazione lineare 0-1 ;; riduzione ilp
+treecolorazione ;; (\exists\, c)(\forall (x, y) \in E)\ c(x) \neq c(y) ;; colorabilità di un grafo ;; colori 3col grafo
+classeconp ;; \mathsf{coNP} = \{ L \mid \overline{L} \in \mathsf{NP} \} ;; classe coNP ;; complemento
+pinconp ;; \mathsf{P} \subseteq \mathsf{NP} \cap \mathsf{coNP} ;; P è contenuta in NP ∩ coNP ;; classi
+taut ;; \mathrm{TAUT} = \{ \varphi \mid \varphi \text{ è una tautologia} \} ;; tautologie (coNP-completo) ;; conp
+gerarchiapoli ;; \[ \Sigma_k^P = \mathsf{NP}^{\Sigma_{k-1}^P}, \qquad \Pi_k^P = \mathsf{co}\Sigma_k^P, \qquad \Delta_k^P = \mathsf{P}^{\Sigma_{k-1}^P} \] ;; gerarchia polinomiale ;; oracolo sigma pi delta ph
+classeph ;; \mathsf{PH} = \bigcup_{k \geq 0} \Sigma_k^P ;; classe PH ;; gerarchia polinomiale
+sigmadue ;; (\exists S)(\forall S')\ \varphi(S, S') ;; forma normale di Σ₂ᴾ ;; quantificatori qbf gerarchia
+pidue ;; (\forall S)(\exists S')\ \varphi(S, S') ;; forma normale di Π₂ᴾ ;; quantificatori qbf gerarchia
+qbf ;; (\exists S_1)(\forall S_2) \dots (Q_k S_k)\ \varphi(S_1, \dots, S_k), \quad Q_i \neq Q_{i+1} ;; k-QBF con quantificatori alternati ;; quantificatori gerarchia
+savitch ;; \[ \mathsf{NSPACE}(f(n)) \subseteq \mathsf{SPACE}(f^2(n)), \qquad f(n) \geq n \] ;; teorema di Savitch ;; spazio
+pspacenpspace ;; \mathsf{PSPACE} = \mathsf{NPSPACE} = \mathsf{coPSPACE} ;; conseguenza di Savitch ;; spazio
+allnfa ;; \mathrm{ALL}_{\mathrm{NFA}} = \{ \langle A \rangle \mid A \text{ è un NFA e } L(A) = \Sigma^* \} ;; universalità di un NFA ;; pspace
+tqbf ;; \mathrm{TQBF} = \{ \varphi \mid \varphi \text{ è una QBF chiusa e vera} \} ;; TQBF (PSPACE-completo) ;; pspace
+raggiungibilita ;; \mathrm{PATH} = \{ \langle G, s, t \rangle \mid G \text{ contiene un cammino da } s \text{ a } t \} ;; cammino in un grafo (NL-completo) ;; path grafo
+riduzionelog ;; ${1:A} \leq_L ${2:B} ;; riducibile in spazio logaritmico ;; logspace trasduttore
+pcompleto ;; B \in \mathsf{P} \ \land\ (\forall A \in \mathsf{P})\ A \leq_L B ;; B è P-completo ;; completezza logspace
+nlcompleto ;; B \in \mathsf{NL} \ \land\ (\forall A \in \mathsf{NL})\ A \leq_L B ;; B è NL-completo ;; completezza logspace
+nlconl ;; \mathsf{NL} = \mathsf{coNL} ;; NL è chiusa per complemento ;; immerman
+
+== 8 Complessità di circuito
+famigliacircuiti ;; (\forall w \in \Sigma^*)\ |w| = k \implies (C_k(w) = 1 \iff w \in L) ;; linguaggio riconosciuto da una famiglia di circuiti ;; circuito
+ppoly ;; \mathsf{P/POLY} = \bigcup_{k} \mathsf{SIZE}(n^k) ;; classe P/POLY ;; circuiti
+funzionibooleane ;; |\{ f : \{0,1\}^n \to \{0,1\} \}| = 2^{2^n} ;; numero di funzioni booleane n-arie ;; circuiti shannon
+shannon ;; (\forall n)(\exists f : \{0,1\}^n \to \{0,1\}) \text{ non calcolabile da circuiti di taglia} < \frac{2^n}{10n} ;; teorema di Shannon ;; circuiti taglia
+karplipton ;; \mathsf{NP} \subseteq \mathsf{P/POLY} \implies \mathsf{PH} = \Sigma_2^P ;; teorema di Karp-Lipton ;; circuiti collasso
+meyer ;; \mathsf{EXP} \subseteq \mathsf{P/POLY} \implies \mathsf{EXP} = \Sigma_2^P ;; teorema di Meyer ;; circuiti collasso
+classenc ;; \mathsf{NC} = \bigcup_{d} \mathsf{NC}^d ;; classe NC (fan-in 2) ;; circuiti parallelo
+classeac ;; \mathsf{AC} = \bigcup_{d} \mathsf{AC}^d ;; classe AC (fan-in illimitato) ;; circuiti parallelo
+ncac ;; \mathsf{NC}^d \subseteq \mathsf{AC}^d \subseteq \mathsf{NC}^{d+1} ;; relazione tra NC e AC ;; circuiti parallelo
+
+== 9 Sistemi interattivi e conteggio
+verifier ;; V : \Sigma^* \times \Sigma^* \times \Sigma^* \to \Sigma^* \cup \{\text{Sì}, \text{No}\} ;; verifier ;; ip interattiva
+prover ;; P : \Sigma^* \times \Sigma^* \to \Sigma^* ;; prover ;; ip interattiva
+classeip ;; \[ \begin{aligned} w \in A &\iff \Pr[(V \leftrightarrow P) \text{ accetta } w] \geq \tfrac{2}{3} \\ w \notin A &\iff (\forall \widetilde{P})\ \Pr[(V \leftrightarrow \widetilde{P}) \text{ accetta } w] \leq \tfrac{1}{3} \end{aligned} \] ;; definizione di IP ;; interattiva verifier prover probabilita
+shamir ;; \mathsf{IP} = \mathsf{PSPACE} ;; teorema di Shamir ;; interattiva
+conteggiosat ;; \#\mathrm{SAT} = \{ \langle \varphi, k \rangle \mid \varphi \text{ ha esattamente } k \text{ soluzioni} \} ;; #SAT ;; sharp conteggio
+conteggiop ;; f(x) = \left| \{ y \in \{0,1\}^{p(|x|)} \mid M(x, y) = 1 \} \right| ;; funzione in #P ;; sharp conteggio certificati
+classepp ;; \[ x \in L \iff \left| \{ y \in \{0,1\}^{p(|x|)} \mid M(x, y) = 1 \} \right| > \frac{1}{2} \cdot 2^{p(|x|)} \] ;; classe PP ;; probabilistica conteggio
+toda ;; \mathsf{PH} \subseteq \mathsf{P}^{\#\mathrm{SAT}} ;; teorema di Toda ;; conteggio gerarchia
+
+== 10 Complessità descrittiva e approssimazione
+classedp ;; \mathsf{D}^P = \{ L_1 \cap L_2 \mid L_1 \in \mathsf{NP},\ L_2 \in \mathsf{coNP} \} ;; classe Dᴾ ;; congiunzione differenza
+classedpk ;; \mathsf{D}_k^P = \{ L_1 \cap L_2 \mid L_1 \in \Sigma_k^P,\ L_2 \in \Pi_k^P \} ;; classe Dₖᴾ ;; congiunzione gerarchia
+npdescrittiva ;; \mathsf{NP}_k : (\exists S)\ \varphi(S), \quad \mathsf{NP}_k \subseteq \mathsf{NP}_{k+1} ;; NP secondo la complessità descrittiva ;; arita fagin
+vertexcover ;; |x| = 2 \cdot |H| \leq 2 \cdot |y| ;; vertex cover: algoritmo 2-ottimale ;; approssimazione copertura

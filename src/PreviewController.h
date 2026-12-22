@@ -53,7 +53,8 @@ struct CompileResult {
 class PreviewController : public QObject {
     Q_OBJECT
 public:
-    enum class Mode { Live, OnSave };
+    // Manual: compila solo su richiesta esplicita (Ricompila / F5), mai mentre si scrive.
+    enum class Mode { Live, OnSave, Manual };
     enum class State { Idle, Waiting, Compiling };
 
     explicit PreviewController(QObject *parent = nullptr);

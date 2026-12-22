@@ -33,6 +33,7 @@
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QTemporaryDir>
+#include <QSettings>
 #include <QTest>
 #include <QThread>
 #include <QTimer>
@@ -196,6 +197,8 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     QApplication::setOrganizationName(QStringLiteral("LestoBench"));
     QApplication::setApplicationName(QStringLiteral("LestoBench"));
+    // Queste prove riguardano l'anteprima mentre si scrive (il predefinito è "solo a richiesta").
+    QSettings().setValue(QStringLiteral("latex/previewMode"), QStringLiteral("live"));
 
     QStringList report;
     report << "# Lesto IDE · Risultati Benchmark (Fase 5, Spec §8)"

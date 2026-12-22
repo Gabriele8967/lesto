@@ -13,6 +13,7 @@
 #include <QPdfDocument>
 #include <QPdfSelection>
 #include <QTemporaryDir>
+#include <QSettings>
 #include <QTest>
 #include <QTimer>
 
@@ -241,6 +242,8 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     QApplication::setOrganizationName("LestoPhase3Test");
     QApplication::setApplicationName("LestoPhase3Test");
+    // Queste prove riguardano l'anteprima mentre si scrive (il predefinito è "solo a richiesta").
+    QSettings().setValue(QStringLiteral("latex/previewMode"), QStringLiteral("live"));
     Phase3Tests t;
     return QTest::qExec(&t, argc, argv);
 }

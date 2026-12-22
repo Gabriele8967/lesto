@@ -33,7 +33,7 @@ public:
         PdfPreviewPane *pdfPane = nullptr;
         QWidget *diffPane = nullptr;
         QWidget *sidebar = nullptr;
-        QToolButton *onSaveButton = nullptr;
+        QToolButton *previewModeButton = nullptr;
         QToolButton *logButton = nullptr;
         QPlainTextEdit *logView = nullptr;
         QLabel *errorLabel = nullptr;
@@ -68,11 +68,27 @@ public:
     ViewMode viewMode() const { return m_viewMode; }
     void setViewMode(ViewMode mode);
     void toggleSingleView();
+    // Mostra o nasconde l'anteprima accanto al testo (Ctrl+\, pulsante, ✕ o divisore trascinato fino al bordo).
+    // La scelta e la larghezza sono dell'utente: vengono ricordate tra le sessioni.
+    void togglePreview();
+    void setPreviewShownByUser(bool shown);
+    bool hasSidePreview() const;
     void updateVisibilityForCurrentTab();
     void enforceSmallScreenRule();
     void refreshLatexStatus();
 
+signals:
+    void viewChanged();
+
+protected:
+    bool eventFilter(QObject *obj, QEvent *e) override;
+
 private:
+    QWidget *currentPreviewWidget() const;
+    void applyPreviewShare(QWidget *preview);
+    void onSplitterMoved(int handleIndex);
+
+    double m_previewShare = 0.5; // parte della larghezza occupata dall'anteprima
     UiRefs m_ui;
     Callbacks m_cb;
     QAction *m_invertAction = nullptr;
