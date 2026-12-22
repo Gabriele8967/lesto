@@ -334,8 +334,13 @@ private slots:
             w1.resize(1280, 820);
             showAndActivate(w1);
             w1.openFolder(proj.path(), true);
-            while (w1.tabCount() > 0 && w1.activeTab() && w1.activeTab()->filePath != bigPdf)
+            const QString canonBigPdf = QFileInfo(bigPdf).canonicalFilePath();
+            for (int guard = 0; guard < 16 && w1.tabCount() > 0 && w1.activeTab() &&
+                                w1.activeTab()->filePath != canonBigPdf; ++guard) {
+                if (w1.tabCount() == 1 && w1.activeTab()->filePath.isEmpty())
+                    break;
                 w1.closeTab(w1.activeTabIndex());
+            }
             w1.openFile(bigPdf, true, false);
             PdfDocumentTab *pt1 = w1.activePdfTab();
             QVERIFY(pt1 != nullptr);

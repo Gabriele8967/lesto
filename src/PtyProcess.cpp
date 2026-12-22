@@ -8,7 +8,11 @@
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
 #include <pty.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -55,7 +59,15 @@ public:
         // #21: pipe FD_CLOEXEC per sincronizzare setsid() del figlio prima che il padre torni,
         // eliminando la corsa pre-setsid in kill(-pgid, SIGKILL)!
         int syncPipe[2] = {-1, -1};
+#ifdef __APPLE__
+        const bool hasSyncPipe = (::pipe(syncPipe) == 0);
+        if (hasSyncPipe) {
+            ::fcntl(syncPipe[0], F_SETFD, FD_CLOEXEC);
+            ::fcntl(syncPipe[1], F_SETFD, FD_CLOEXEC);
+        }
+#else
         const bool hasSyncPipe = (::pipe2(syncPipe, O_CLOEXEC) == 0);
+#endif
 
         const QByteArray progBytes = resolvedProg.toLocal8Bit();
         const QByteArray cwdBytes = workingDir.isEmpty() ? QByteArray() : QDir(workingDir).absolutePath().toLocal8Bit();

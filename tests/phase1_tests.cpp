@@ -76,7 +76,7 @@ private slots:
         // 2. Apri cartella progetto
         win.openFolder(proj.path(), true);
         QVERIFY(win.sidebarVisible());
-        QCOMPARE(SessionManager::recentProjects().first(), QDir(proj.path()).absolutePath());
+        QCOMPARE(SessionManager::recentProjects().first(), QFileInfo(proj.path()).canonicalFilePath());
 
         // target è escluso di default; "Mostra esclusi" lo rende visibile
         auto treeHasText = [&](const QString &needle) {
@@ -125,7 +125,7 @@ private slots:
         // 6. Rinomina cartella src/automi -> src/dfa mentre dfa.c è aperto e modificato
         QString renamedDir;
         QVERIFY(win.fileExplorer()->renamePath(root.filePath("src/automi"), "dfa", &renamedDir));
-        QCOMPARE(win.activeTab()->filePath, QDir(renamedDir).filePath("dfa.c"));
+        QCOMPARE(win.activeTab()->filePath, QFileInfo(QDir(renamedDir).filePath("dfa.c")).canonicalFilePath());
         QVERIFY(win.editor()->text().contains("// modifica"));
 
         // Salva entrambe le schede

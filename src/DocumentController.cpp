@@ -282,7 +282,11 @@ bool DiskVersion::readFromFile(const QString &absPath, DiskVersion &out, QString
     out.dev = quint64(st.st_dev);
     out.ino = quint64(st.st_ino);
     out.size = qint64(raw.size());
+#ifdef __APPLE__
+    out.mtimeNs = qint64(st.st_mtimespec.tv_sec) * 1000000000LL + qint64(st.st_mtimespec.tv_nsec);
+#else
     out.mtimeNs = qint64(st.st_mtim.tv_sec) * 1000000000LL + qint64(st.st_mtim.tv_nsec);
+#endif
     out.sha256 = QCryptographicHash::hash(raw, QCryptographicHash::Sha256).toHex();
     out.rawBytes = raw;
     return true;
@@ -572,7 +576,28 @@ QString DocumentController::canonicalizePath(const QString &path) const
         return {};
     const QFileInfo fi(path);
     const QString canon = fi.canonicalFilePath();
-    return canon.isEmpty() ? fi.absoluteFilePath() : canon;
+    if (!canon.isEmpty())
+        return canon;
+    // Se il percorso non esiste più o non ancora (es. vecchio percorso dopo rinomina),
+    // risolve il più vicino antenato esistente così i symlink (es. /var -> /private/var su macOS) combaciano.
+    QString cur = QDir::cleanPath(fi.absoluteFilePath());
+    QStringList tail;
+    while (!cur.isEmpty()) {
+        const QFileInfo cfi(cur);
+        const QString c = cfi.canonicalFilePath();
+        if (!c.isEmpty()) {
+            QString res = c;
+            for (int i = tail.size() - 1; i >= 0; --i)
+                res = QDir(res).filePath(tail.at(i));
+            return QDir::cleanPath(res);
+        }
+        const QString parent = QDir::cleanPath(cfi.path());
+        if (parent == cur)
+            break;
+        tail.push_back(cfi.fileName());
+        cur = parent;
+    }
+    return fi.absoluteFilePath();
 }
 
 void DocumentController::wireEditor(DocumentRecord *rec)
@@ -1730,6 +1755,7 @@ QString DocumentController::decodeDiskBytesForDiff(DocumentId id, const QByteArr
 bool DocumentController::onPathRenamed(const QString &oldPath, const QString &newPath)
 {
     const QString oldAbs = QFileInfo(oldPath).absoluteFilePath();
+    const QString oldCanon = canonicalizePath(oldAbs);
     const QString newAbs = QFileInfo(newPath).absoluteFilePath();
     const QString newCanonRoot = canonicalizePath(newAbs);
     bool anyRenamed = false;
@@ -1739,8 +1765,11 @@ bool DocumentController::onPathRenamed(const QString &oldPath, const QString &ne
         if (!r || r->filePath.isEmpty())
             continue;
         QString updated;
-        if (r->filePath == oldAbs || QFileInfo(r->filePath).absoluteFilePath() == oldAbs) {
+        const QString recAbs = QFileInfo(r->filePath).absoluteFilePath();
+        if (r->filePath == oldCanon || r->filePath == oldAbs || recAbs == oldCanon || recAbs == oldAbs) {
             updated = newCanonRoot;
+        } else if (r->filePath.startsWith(oldCanon + QLatin1Char('/'))) {
+            updated = newCanonRoot + r->filePath.mid(oldCanon.size());
         } else if (r->filePath.startsWith(oldAbs + QLatin1Char('/'))) {
             updated = newCanonRoot + r->filePath.mid(oldAbs.size());
         }
@@ -1787,11 +1816,14 @@ bool DocumentController::onPathRenamed(const QString &oldPath, const QString &ne
 void DocumentController::onPathDeleted(const QString &absPath)
 {
     const QString norm = QFileInfo(absPath).absoluteFilePath();
+    const QString canon = canonicalizePath(norm);
     for (DocumentId id : m_order) {
         DocumentRecord *r = m_records.value(id);
         if (!r || r->filePath.isEmpty())
             continue;
-        if (r->filePath == norm || r->filePath.startsWith(norm + QLatin1Char('/')))
+        if (r->filePath == canon || r->filePath == norm ||
+            r->filePath.startsWith(canon + QLatin1Char('/')) ||
+            r->filePath.startsWith(norm + QLatin1Char('/')))
             unwatchFile(r->filePath);
     }
 }

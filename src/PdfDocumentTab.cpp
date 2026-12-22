@@ -349,7 +349,11 @@ bool PdfDocumentTab::hasDiskFileChanged() const
     struct stat st {};
     if (::stat(QFile::encodeName(m_filePath).constData(), &st) != 0)
         return true;
+#ifdef __APPLE__
+    const qint64 mtimeNs = qint64(st.st_mtimespec.tv_sec) * 1000000000LL + qint64(st.st_mtimespec.tv_nsec);
+#else
     const qint64 mtimeNs = qint64(st.st_mtim.tv_sec) * 1000000000LL + qint64(st.st_mtim.tv_nsec);
+#endif
     return m_loadedSize != qint64(st.st_size) || m_loadedMtimeNs != mtimeNs ||
            m_loadedInode != quint64(st.st_ino);
 }
@@ -364,7 +368,11 @@ void PdfDocumentTab::recordLoadedFileStat()
     struct stat st {};
     if (::stat(QFile::encodeName(m_filePath).constData(), &st) == 0) {
         m_loadedSize = qint64(st.st_size);
+#ifdef __APPLE__
+        m_loadedMtimeNs = qint64(st.st_mtimespec.tv_sec) * 1000000000LL + qint64(st.st_mtimespec.tv_nsec);
+#else
         m_loadedMtimeNs = qint64(st.st_mtim.tv_sec) * 1000000000LL + qint64(st.st_mtim.tv_nsec);
+#endif
         m_loadedInode = quint64(st.st_ino);
     }
 }

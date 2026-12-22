@@ -47,3 +47,31 @@ jobs:
         with:
           name: resoconto-test
           path: phase0-report
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dipendenze (Homebrew + BasicTeX)
+        run: |
+          brew install cmake ripgrep qtbase qtsvg qtwebengine qscintilla2 libvterm pcre2
+          brew install --cask basictex
+          export PATH="/Library/TeX/texbin:$PATH"
+          sudo tlmgr update --self || true
+          sudo tlmgr install latexmk babel-italian hyphen-italian ec
+          echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
+      - name: Compilazione
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
+      - name: Test automatici
+        working-directory: build
+        env:
+          QT_QPA_PLATFORM: offscreen
+          LESTO_REPORT_DIR: ${{ github.workspace }}/phase0-report-macos
+        run: ctest --output-on-failure --timeout 180
+      - name: Verifica installazione e pacchetto TGZ
+        run: |
+          cmake --install build --prefix "${{ github.workspace }}/install-test"
+          "${{ github.workspace }}/install-test/bin/lesto" --version
+          (cd build && cpack -G TGZ)

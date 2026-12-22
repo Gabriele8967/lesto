@@ -313,6 +313,13 @@ bool LanguageSelectorPopup::eventFilter(QObject *obj, QEvent *e)
     return QDialog::eventFilter(obj, e);
 }
 
+void LanguageSelectorPopup::hideEvent(QHideEvent *e)
+{
+    QDialog::hideEvent(e);
+    if (QWidget *p = parentWidget(); p && p->window()->isVisible())
+        p->window()->activateWindow();
+}
+
 void LanguageSelectorPopup::openToolConfigDialog(const QString &langId, QWidget *parent)
 {
     auto &reg = LanguageRegistry::instance();

@@ -168,10 +168,11 @@ private slots:
 
         {
             PtyProcess pty;
-            // Il figlio ignora TERM e HUP e resta vivo; il capogruppo (bash) muore subito con TERM!
+            // Il figlio ignora TERM e HUP e resta vivo; il capogruppo (sh) muore subito con TERM!
+            // Usa `sh -c` con `$$` invece di `$BASHPID` per compatibilità anche con macOS (bash 3.2).
             const QString script = QStringLiteral(
-                "(trap '' TERM HUP; echo $BASHPID > '%1'; exec sleep 60) & wait").arg(pidFile);
-            QVERIFY(pty.start("bash", {"-c", script}, tmpBase));
+                "sh -c \"trap '' TERM HUP; echo \\$\\$ > '%1'; exec sleep 60\" & wait").arg(pidFile);
+            QVERIFY(pty.start("sh", {"-c", script}, tmpBase));
             QVERIFY(spinUntil([&] {
                 QFile f(pidFile);
                 return f.open(QIODevice::ReadOnly) && f.readAll().trimmed().toInt() > 0;
@@ -278,7 +279,11 @@ private slots:
             t.resize(900, 420);
             t.show();
             QVERIFY(QTest::qWaitForWindowExposed(&t));
+#ifdef __APPLE__
+            QVERIFY(t.startProcess("top", {"-s", "1"}, tmpBase));
+#else
             QVERIFY(t.startProcess("top", {"-d", "0.3"}, tmpBase));
+#endif
             QVERIFY2(spinUntil([&] { return t.activeScreenText().contains("PID") || t.activeScreenText().contains("Tasks"); }, 3000),
                      qPrintable(t.activeScreenText()));
             t.sendText("q");

@@ -2,7 +2,7 @@
 
 # Lesto — IDE per codice e LaTeX
 
-**Lesto** è un ambiente di sviluppo per Linux, leggero e rapidissimo, pensato per programmare ogni giorno
+**Lesto** è un ambiente di sviluppo per Linux e macOS, leggero e rapidissimo, pensato per programmare ogni giorno
 e per scrivere in LaTeX e Markdown con l'anteprima accanto al testo.
 
 - **Codice**: 36 linguaggi riconosciuti automaticamente, colori della sintassi, indentazione automatica,
@@ -105,7 +105,31 @@ Impostazioni, sessioni e bozze di recupero restano nella tua cartella personale.
 rm -rf ~/.config/Lesto ~/.local/share/Lesto ~/.local/share/lesto ~/.local/state/lesto
 ```
 
-### Altre distribuzioni
+### macOS (Homebrew)
+
+Richiede gli Xcode Command Line Tools (`xcode-select --install`) e [Homebrew](https://brew.sh/).
+
+**1. Installa le dipendenze**
+
+```sh
+brew install cmake ripgrep qtbase qtsvg qtwebengine qscintilla2 libvterm pcre2
+```
+
+`qtwebengine` è necessario perché su Homebrew include il modulo `Qt6::Pdf`. Per LaTeX, installa [MacTeX](https://tug.org/mactex/) (o `brew install --cask basictex` con `latexmk` e `babel-italian`) e assicurati che `/Library/TeX/texbin` sia nel `PATH`.
+
+**2. Compila e installa**
+
+```sh
+git clone https://github.com/Gabriele8967/lesto.git
+cd lesto
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(sysctl -n hw.ncpu)"
+cmake --install build --prefix ~/.local
+```
+
+Assicurati che `~/.local/bin` sia nel `PATH` (per esempio in `~/.zshrc`), poi avvia dal terminale con `lesto`.
+
+### Altre distribuzioni Linux
 
 Lesto richiede **Qt 6.4 o successivo**. Debian 12, Fedora 38+ e derivate recenti dovrebbero funzionare
 con i pacchetti equivalenti (vedi [Compilazione per sviluppatori](#installazione-e-compilazione)), ma
