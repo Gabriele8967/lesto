@@ -44,6 +44,7 @@ public slots:
     // La parola sotto pt e le sue vicine (vuota se il punto non è su del testo).
     void findWord(int docId, quint64 clickGen, int page, QPointF pt);
     void selectText(int docId, quint64 selGen, int page, QPointF startPt, QPointF endPt);
+    void selectAllOnPage(int docId, quint64 selGen, int page);
     void close(int docId);
 
 signals:
@@ -93,6 +94,7 @@ public:
     bool hasSelection() const { return !m_selectedText.isEmpty(); }
     QString selectedText() const { return m_selectedText; }
     void copySelection();
+    void selectAllOnPage(int page0 = -1);
     void clearSelection();
 
     // Ricerca testo asincrona nel PDF (Ctrl+F / F3 / Shift+F3).
