@@ -925,7 +925,7 @@ void PreviewController::startNext()
                                                    fullMainBytes, bodyMainBytes, eligibleForFmt,
                                                    rawFmt, manifestFile, preambleHash, pdflatexExe]() -> SyncOut {
         SyncOut out;
-        out.stats = mirror->sync(overlays);
+        out.stats = mirror->sync(overlays, QFileInfo(mainRel).path());
         QDir().mkpath(outDir);
         for (const QString &d : mirror->directories())
             QDir().mkpath(outDir + '/' + d);
