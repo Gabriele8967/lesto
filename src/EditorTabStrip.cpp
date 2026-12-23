@@ -3,6 +3,7 @@
 #include "LatexEditor.h"
 
 #include <QFileInfo>
+#include <QMouseEvent>
 #include <QSignalBlocker>
 #include <QTabBar>
 
@@ -19,7 +20,22 @@ EditorTabStrip::EditorTabStrip(DocumentController *docs, QWidget *parent)
     connect(tabBar(), &QTabBar::tabBarDoubleClicked, this, [this](int idx) {
         if (idx >= 0)
             emit previewPromoteRequested(idx);
+        else
+            emit newTabRequested();
     });
+}
+
+void EditorTabStrip::mouseDoubleClickEvent(QMouseEvent *e)
+{
+    if (e->button() == Qt::LeftButton && tabBar()) {
+        const QPoint p = e->position().toPoint();
+        if (p.y() <= tabBar()->height() + 4 && tabBar()->tabAt(tabBar()->mapFrom(this, p)) < 0) {
+            emit newTabRequested();
+            e->accept();
+            return;
+        }
+    }
+    QTabWidget::mouseDoubleClickEvent(e);
 }
 
 DocumentId EditorTabStrip::docIdAt(int index) const

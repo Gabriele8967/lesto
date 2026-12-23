@@ -514,6 +514,7 @@ void MainWindow::buildUi()
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &MainWindow::closeTab);
     connect(m_tabs, &EditorTabStrip::tabOrderChanged, m_session, &SessionCoordinator::schedulePersist);
     connect(m_tabs, &EditorTabStrip::previewPromoteRequested, this, &MainWindow::promotePreviewTab);
+    connect(m_tabs, &EditorTabStrip::newTabRequested, this, [this] { newUntitledTab(QStringLiteral("text")); });
     m_editorAreaLayout->addWidget(m_tabs, 1);
     m_workSplit->addWidget(m_editorArea);
 

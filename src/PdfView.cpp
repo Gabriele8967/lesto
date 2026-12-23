@@ -6,8 +6,11 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QMenu>
+#include <QMetaMethod>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPdfDocument>
@@ -1333,6 +1336,26 @@ void PdfView::mouseDoubleClickEvent(QMouseEvent *e)
         }
     }
     QAbstractScrollArea::mouseDoubleClickEvent(e);
+}
+
+void PdfView::contextMenuEvent(QContextMenuEvent *e)
+{
+    if (!m_cur.id)
+        return;
+    QMenu menu(this);
+    QAction *copyAct = menu.addAction(tr("Copia"), this, &PdfView::copySelection);
+    copyAct->setShortcut(QKeySequence::Copy);
+    copyAct->setEnabled(!m_selectedText.isEmpty());
+
+    int page = -1;
+    QPointF pt;
+    const QPointF vpPos = viewport()->mapFrom(this, e->pos());
+    if (isSignalConnected(QMetaMethod::fromSignal(&PdfView::syncTexClicked)) && pointToPagePt(vpPos, page, pt)) {
+        menu.addSeparator();
+        menu.addAction(tr("Vai al sorgente (SyncTeX)"), this, [this, vpPos] { requestSourceAt(vpPos); });
+    }
+    menu.exec(e->globalPos());
+    e->accept();
 }
 
 void PdfView::paintEvent(QPaintEvent *)
