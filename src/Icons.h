@@ -22,6 +22,9 @@ enum class Id {
     File,
     Branch,
     Check,
+    Sidebar,
+    PopOut,
+    TabView,
 };
 
 enum class Tone { Muted, Normal, Accent };

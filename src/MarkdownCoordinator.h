@@ -40,6 +40,7 @@ public:
 signals:
     void openLocalFileRequested(const QString &absPath);
     void blockedLinkClicked(const QString &urlText);
+    void tabModeToggled(bool asTab);
 
 private:
     QSplitter *m_workSplit = nullptr;

@@ -490,7 +490,7 @@ private slots:
         QTRY_VERIFY(!inverse.isEmpty());
         const auto i = inverse.first().first().value<SyncTexInverseResult>();
         QVERIFY2(i.ok, qPrintable(i.error));
-        QCOMPARE(i.absSourcePath, path);
+        QCOMPARE(i.absSourcePath, QFileInfo(path).canonicalFilePath());
         QCOMPARE(i.line1Based, 5);
         int line, col;
         win.editor()->getCursorPosition(&line, &col);
@@ -567,7 +567,7 @@ private slots:
 
         QElapsedTimer timer;
         timer.start();
-        QTest::mouseClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, pos);
+        QTest::mouseDClick(view->viewport(), Qt::LeftButton, Qt::NoModifier, pos);
         const bool other = word == "capitolo";
         const auto landed = [&] {
             LatexEditor *ed = win.editor();

@@ -1,5 +1,6 @@
 #include "PdfPreviewPane.h"
 
+#include "Icons.h"
 #include "ThemeManager.h"
 
 #include <QHBoxLayout>
@@ -57,6 +58,24 @@ PdfPreviewPane::PdfPreviewPane(QWidget *parent)
     m_info = new QLabel;
     hl->addWidget(m_info);
 
+    m_tabBtn = new QToolButton;
+    m_tabBtn->setAutoRaise(true);
+    m_tabBtn->setCheckable(true);
+    m_tabBtn->setToolTip(tr("Apri l'anteprima come scheda a schermo intero"));
+    m_tabBtn->setAccessibleName(tr("Anteprima PDF come scheda"));
+    Icons::bind(m_tabBtn, Icons::Id::TabView, Icons::Tone::Normal);
+    connect(m_tabBtn, &QToolButton::toggled, this, &PdfPreviewPane::tabModeToggled);
+    hl->addWidget(m_tabBtn);
+
+    m_detachBtn = new QToolButton;
+    m_detachBtn->setAutoRaise(true);
+    m_detachBtn->setCheckable(true);
+    m_detachBtn->setToolTip(tr("Apri l'anteprima in una finestra separata"));
+    m_detachBtn->setAccessibleName(tr("Finestra separata anteprima PDF"));
+    Icons::bind(m_detachBtn, Icons::Id::PopOut, Icons::Tone::Normal);
+    connect(m_detachBtn, &QToolButton::toggled, this, &PdfPreviewPane::detachToggled);
+    hl->addWidget(m_detachBtn);
+
     m_hideBtn = new QToolButton;
     m_hideBtn->setAutoRaise(true);
     m_hideBtn->setText(QStringLiteral("✕"));
@@ -68,6 +87,7 @@ PdfPreviewPane::PdfPreviewPane(QWidget *parent)
 
     m_pdf = new PdfView;
     m_pdf->setMinimumWidth(80);
+    m_pdf->setTextSelectionEnabled(true);
     pdfLayout->addWidget(m_pdf, 1);
 }
 
@@ -110,7 +130,9 @@ void PdfPreviewPane::fitHeader()
 {
     const QMargins m = m_header->layout()->contentsMargins();
     const int gap = qMax(0, m_header->layout()->spacing());
-    int left = width() - m.left() - m.right() - m_hideBtn->sizeHint().width();
+    int left = width() - m.left() - m.right() - m_hideBtn->sizeHint().width() -
+               (m_detachBtn ? m_detachBtn->sizeHint().width() + gap : 0) -
+               (m_tabBtn ? m_tabBtn->sizeHint().width() + gap : 0);
     // In ordine di importanza: chi non entra sparisce, senza chiedere altro spazio al divisore.
     const auto place = [&left, gap](QWidget *w, bool wanted) {
         const int need = w->sizeHint().width() + gap;
@@ -131,6 +153,26 @@ void PdfPreviewPane::setInvertPagesChecked(bool on)
     QSignalBlocker b(m_invertBtn);
     m_invertBtn->setChecked(on);
     m_pdf->setInvertPages(on);
+}
+
+void PdfPreviewPane::setDetached(bool detached)
+{
+    if (!m_detachBtn)
+        return;
+    QSignalBlocker b(m_detachBtn);
+    m_detachBtn->setChecked(detached);
+    m_detachBtn->setToolTip(detached ? tr("Riaggancia l'anteprima nella finestra principale")
+                                     : tr("Apri l'anteprima in una finestra separata"));
+}
+
+void PdfPreviewPane::setTabMode(bool asTab)
+{
+    if (!m_tabBtn)
+        return;
+    QSignalBlocker b(m_tabBtn);
+    m_tabBtn->setChecked(asTab);
+    m_tabBtn->setToolTip(asTab ? tr("Riaggancia l'anteprima affiancata al codice")
+                               : tr("Apri l'anteprima come scheda a schermo intero"));
 }
 
 void PdfPreviewPane::applyTheme()

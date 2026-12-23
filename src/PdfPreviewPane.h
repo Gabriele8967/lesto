@@ -21,6 +21,8 @@ public:
     void setInfoText(const QString &text);
     void setSyncStaleVisible(bool visible);
     void setInvertPagesChecked(bool on);
+    void setDetached(bool detached);
+    void setTabMode(bool asTab);
     void applyTheme();
 
 protected:
@@ -28,6 +30,8 @@ protected:
 
 signals:
     void hideRequested();
+    void detachToggled(bool detached);
+    void tabModeToggled(bool asTab);
     void detailsRequested();
     void refreshSyncRequested();
     void invertPagesToggled(bool on);
@@ -37,6 +41,8 @@ private:
     void fitHeader();
 
     bool m_syncStaleWanted = false;
+    QToolButton *m_tabBtn = nullptr;
+    QToolButton *m_detachBtn = nullptr;
     QToolButton *m_hideBtn = nullptr;
     QWidget *m_header = nullptr;
     QToolButton *m_statusChip = nullptr;

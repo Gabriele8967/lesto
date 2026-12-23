@@ -23,7 +23,8 @@ public:
     ProjectMirror(QString projectDir, QString workDir);
 
     // overlays: percorso relativo → contenuto della bozza aperta (UTF-8).
-    Stats sync(const QHash<QString, QByteArray> &overlays);
+    // focusRelDir: sottocartella del documento principale su cui ripiegare se la radice supera i limiti.
+    Stats sync(const QHash<QString, QByteArray> &overlays, const QString &focusRelDir = {});
 
     // Elenco delle sottocartelle (relative) presenti nella copia, per ricrearle
     // nella cartella degli output (\include di file in sottocartelle).

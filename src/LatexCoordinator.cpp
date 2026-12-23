@@ -543,6 +543,14 @@ void LatexCoordinator::handleErrorLinkClicked()
             emit openLocationRequested(target, m_errorLine, 0);
             return;
         }
+        if (m_preview && !m_preview->mainRelPath().isEmpty()) {
+            const QString mainDir = QFileInfo(QDir(projDir).filePath(m_preview->mainRelPath())).absolutePath();
+            const QString relTarget = QDir(mainDir).filePath(m_errorFile);
+            if (QFileInfo::exists(relTarget)) {
+                emit openLocationRequested(relTarget, m_errorLine, 0);
+                return;
+            }
+        }
     }
     DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
     if (d && d->editor && m_errorLine > 0)
@@ -640,8 +648,45 @@ void LatexCoordinator::exportPdf()
     m_preview->requestFull(pe.requestId);
 }
 
+void LatexCoordinator::savePdfBesideSource()
+{
+    DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
+    if (d) {
+        if (!d->editor || !d->editor->isLatex())
+            return;
+        if (!isDocTrustedForCompile(d))
+            return;
+        if (d->filePath.isEmpty()) {
+            exportPdf();
+            return;
+        }
+        if (m_preview->projectDir().isEmpty() || !m_preview->isEnabled())
+            configureProjectForDoc(d, false);
+    } else if (!m_preview || !m_preview->isEnabled() || m_preview->projectDir().isEmpty() ||
+               m_preview->mainRelPath().isEmpty()) {
+        return;
+    }
+    const QString mainPath = (!m_preview->projectDir().isEmpty() && !m_preview->mainRelPath().isEmpty())
+                                 ? QDir(m_preview->projectDir()).filePath(m_preview->mainRelPath())
+                                 : (d ? d->filePath : QString());
+    if (mainPath.isEmpty())
+        return;
+    const QFileInfo fi(mainPath);
+    PendingExport pe;
+    pe.requestId = m_nextExportId++;
+    pe.targetGen = m_preview->targetGen();
+    pe.projectDir = m_preview->projectDir();
+    pe.mainRelPath = m_preview->mainRelPath();
+    pe.requestedRev = m_targetSourceRev;
+    pe.directTargetPath = fi.absolutePath() + QLatin1Char('/') + fi.completeBaseName() + QStringLiteral(".pdf");
+    m_pendingExport = pe;
+    m_preview->requestFull(pe.requestId);
+    emit statusMessage(tr("Compilazione e salvataggio PDF in %1…").arg(pe.directTargetPath), 4000);
+}
+
 void LatexCoordinator::finishExport(const CompileResult &r)
 {
+    const QString directTarget = m_pendingExport ? m_pendingExport->directTargetPath : QString();
     m_pendingExport.reset();
     if (!r.ok) {
         if (m_exportPathOverride.isEmpty())
@@ -649,7 +694,7 @@ void LatexCoordinator::finishExport(const CompileResult &r)
                                  tr("La compilazione completa non è riuscita: %1").arg(r.failure));
         return;
     }
-    QString target = m_exportPathOverride;
+    QString target = !m_exportPathOverride.isEmpty() ? m_exportPathOverride : directTarget;
     if (target.isEmpty()) {
         DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
         const QString p = d ? d->filePath : QString();
@@ -673,5 +718,7 @@ void LatexCoordinator::finishExport(const CompileResult &r)
             tr("Il testo è cambiato durante la preparazione: il PDF esportato corrisponde alla "
                "revisione %1, non alle modifiche successive.")
                 .arg(r.rev));
-    emit statusMessage(tr("PDF esportato in %1").arg(target), 5000);
+    emit statusMessage(directTarget.isEmpty() ? tr("PDF esportato in %1").arg(target)
+                                              : tr("PDF salvato in %1").arg(target),
+                       5000);
 }

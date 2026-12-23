@@ -6,6 +6,7 @@
 
 #include <functional>
 
+class EditorTabStrip;
 class LatexCoordinator;
 class MarkdownCoordinator;
 class PdfDocumentTab;
@@ -29,6 +30,7 @@ public:
     struct UiRefs {
         QWidget *hostWindow = nullptr;
         QSplitter *workSplit = nullptr;
+        EditorTabStrip *tabStrip = nullptr;
         QWidget *editorArea = nullptr;
         PdfPreviewPane *pdfPane = nullptr;
         QWidget *diffPane = nullptr;
@@ -51,6 +53,7 @@ public:
     };
 
     PdfCoordinator(UiRefs ui, Callbacks cb, QObject *parent = nullptr);
+    ~PdfCoordinator() override;
 
     void wirePdfPane();
     QAction *attachInvertAction(QMenu *viewMenu);
@@ -72,6 +75,12 @@ public:
     // La scelta e la larghezza sono dell'utente: vengono ricordate tra le sessioni.
     void togglePreview();
     void setPreviewShownByUser(bool shown);
+    bool isPdfDetached() const { return m_pdfDetached; }
+    void setPdfDetached(bool detached);
+    bool isPdfAsTab() const { return m_pdfAsTab; }
+    void setPdfAsTab(bool asTab);
+    bool isMarkdownAsTab() const { return m_mdAsTab; }
+    void setMarkdownAsTab(bool asTab);
     bool hasSidePreview() const;
     void updateVisibilityForCurrentTab();
     void enforceSmallScreenRule();
@@ -92,6 +101,10 @@ private:
     UiRefs m_ui;
     Callbacks m_cb;
     QAction *m_invertAction = nullptr;
+    QWidget *m_detachedWindow = nullptr;
+    bool m_pdfDetached = false;
+    bool m_pdfAsTab = false;
+    bool m_mdAsTab = false;
     bool m_invertPages = false;
     bool m_autoClosedSidebarForPreview = false;
     ViewMode m_viewMode = ViewMode::Split;

@@ -2,6 +2,7 @@
 
 #include "Clock.h"
 #include "CodeLexer.h"
+#include "Icons.h"
 
 #include <QAbstractTextDocumentLayout>
 #include <QCryptographicHash>
@@ -16,12 +17,14 @@
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QShowEvent>
+#include <QSignalBlocker>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QThreadPool>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -905,6 +908,14 @@ MarkdownPreviewPane::MarkdownPreviewPane(QWidget *parent) : QWidget(parent)
     hl->addStretch(1);
     m_statusLabel = new QLabel(tr("Pronto"));
     hl->addWidget(m_statusLabel);
+    m_tabBtn = new QToolButton;
+    m_tabBtn->setAutoRaise(true);
+    m_tabBtn->setCheckable(true);
+    m_tabBtn->setToolTip(tr("Apri l'anteprima come scheda a schermo intero"));
+    m_tabBtn->setAccessibleName(tr("Anteprima Markdown come scheda"));
+    Icons::bind(m_tabBtn, Icons::Id::TabView, Icons::Tone::Normal);
+    connect(m_tabBtn, &QToolButton::toggled, this, &MarkdownPreviewPane::tabModeToggled);
+    hl->addWidget(m_tabBtn);
     root->addWidget(m_header);
 
     m_browser = new SafeMarkdownBrowser;
@@ -1772,6 +1783,16 @@ void MarkdownPreviewPane::onAnchorClicked(const QUrl &url)
     } else {
         emit blockedLinkClicked(raw);
     }
+}
+
+void MarkdownPreviewPane::setTabMode(bool asTab)
+{
+    if (!m_tabBtn)
+        return;
+    QSignalBlocker b(m_tabBtn);
+    m_tabBtn->setChecked(asTab);
+    m_tabBtn->setToolTip(asTab ? tr("Riaggancia l'anteprima affiancata al codice")
+                               : tr("Apri l'anteprima come scheda a schermo intero"));
 }
 
 void MarkdownPreviewPane::applyTheme()

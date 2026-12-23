@@ -43,7 +43,7 @@ static bool writeIfChanged(const QString &path, const QByteArray &data)
     return out.write(data) == data.size();
 }
 
-ProjectMirror::Stats ProjectMirror::sync(const QHash<QString, QByteArray> &overlays)
+ProjectMirror::Stats ProjectMirror::sync(const QHash<QString, QByteArray> &overlays, const QString &focusRelDir)
 {
     Stats st;
     QDir().mkpath(m_workDir);
@@ -81,15 +81,67 @@ ProjectMirror::Stats ProjectMirror::sync(const QHash<QString, QByteArray> &overl
         }
     }
     if (st.truncated) {
-        // Ripiega sui soli file della cartella del documento.
+        // Ripiega sulla sottocartella del documento principale (se diversa dalla radice),
+        // altrimenti sui soli file nella radice del progetto.
         files.clear();
         dirs.clear();
-        QDir top(m_projectDir);
-        for (const QFileInfo &fi : top.entryInfoList(QDir::Files)) {
-            if (!isExcludedName(fi.fileName(), false) && fi.size() < 64 * 1024 * 1024)
-                files.insert(fi.fileName(), fi);
+        const QString cleanFocus = QDir::cleanPath(focusRelDir);
+        const bool hasSubdirFocus = !cleanFocus.isEmpty() && cleanFocus != QLatin1String(".") &&
+                                    !cleanFocus.startsWith(QLatin1String(".."));
+        const QString focusAbs = hasSubdirFocus ? QDir(m_projectDir).filePath(cleanFocus) : QString();
+        bool focusTruncated = false;
+        if (hasSubdirFocus && QFileInfo(focusAbs).isDir()) {
+            int subScanned = 0;
+            qint64 subTotal = 0;
+            QStringList subPending{focusAbs};
+            dirs << cleanFocus;
+            while (!subPending.isEmpty() && !focusTruncated) {
+                const QString d = subPending.takeFirst();
+                QDirIterator di(d, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden);
+                while (di.hasNext()) {
+                    di.next();
+                    QFileInfo fi = di.fileInfo();
+                    if (fi.isSymLink() && !fi.exists())
+                        continue;
+                    const QString rel = QDir(m_projectDir).relativeFilePath(fi.absoluteFilePath());
+                    if (fi.isDir()) {
+                        if (!isExcludedName(fi.fileName(), true)) {
+                            subPending << fi.absoluteFilePath();
+                            dirs << rel;
+                        }
+                        continue;
+                    }
+                    if (isExcludedName(fi.fileName(), false))
+                        continue;
+                    ++subScanned;
+                    subTotal += fi.size();
+                    if (subScanned > kMaxFiles || subTotal > kMaxBytes) {
+                        focusTruncated = true;
+                        break;
+                    }
+                    files.insert(rel, fi);
+                }
+            }
+            if (focusTruncated) {
+                files.clear();
+                dirs.clear();
+                dirs << cleanFocus;
+                QDir fdir(focusAbs);
+                for (const QFileInfo &fi : fdir.entryInfoList(QDir::Files)) {
+                    if (!isExcludedName(fi.fileName(), false) && fi.size() < 64 * 1024 * 1024)
+                        files.insert(QDir(m_projectDir).relativeFilePath(fi.absoluteFilePath()), fi);
+                }
+            }
+        } else {
+            QDir top(m_projectDir);
+            for (const QFileInfo &fi : top.entryInfoList(QDir::Files)) {
+                if (!isExcludedName(fi.fileName(), false) && fi.size() < 64 * 1024 * 1024)
+                    files.insert(fi.fileName(), fi);
+            }
         }
-        st.error = QStringLiteral("Cartella troppo grande: copiati solo i file accanto al documento");
+        st.error = hasSubdirFocus && !focusTruncated
+                       ? QStringLiteral("Cartella progetto troppo grande: copiata solo la cartella del documento")
+                       : QStringLiteral("Cartella troppo grande: copiati solo i file accanto al documento");
     }
     m_dirs = dirs;
 

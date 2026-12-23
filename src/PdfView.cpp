@@ -6,8 +6,11 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QMenu>
+#include <QMetaMethod>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPdfDocument>
@@ -278,6 +281,25 @@ void PdfRenderWorker::selectText(int docId, quint64 selGen, int page, QPointF st
     emit textSelected(docId, selGen, page, sel.text(), sel.bounds());
 }
 
+void PdfRenderWorker::selectAllOnPage(int docId, quint64 selGen, int page)
+{
+    QPdfDocument *doc = m_docs.value(docId);
+    if (!doc || page < 0 || page >= doc->pageCount()) {
+        emit textSelected(docId, selGen, page, {}, {});
+        return;
+    }
+    const QPdfSelection all = doc->getAllText(page);
+    if (!all.isValid() || all.text().isEmpty()) {
+        emit textSelected(docId, selGen, page, {}, {});
+        return;
+    }
+    const QPdfSelection sel = doc->getSelectionAtIndex(page, 0, all.text().size());
+    if (sel.isValid() && !sel.text().isEmpty())
+        emit textSelected(docId, selGen, page, sel.text(), sel.bounds());
+    else
+        emit textSelected(docId, selGen, page, all.text(), all.bounds());
+}
+
 void PdfRenderWorker::close(int docId)
 {
     delete m_docs.take(docId);
@@ -300,6 +322,7 @@ PdfView::PdfView(QWidget *parent)
 
     setFocusPolicy(Qt::StrongFocus);
     viewport()->setAutoFillBackground(false);
+    viewport()->setMouseTracking(true);
     verticalScrollBar()->setSingleStep(40);
     horizontalScrollBar()->setSingleStep(40);
 
@@ -1234,6 +1257,10 @@ void PdfView::keyPressEvent(QKeyEvent *e)
             copySelection();
             return;
         }
+        if (e->key() == Qt::Key_A && m_textSelectionEnabled && m_cur.id) {
+            selectAllOnPage();
+            return;
+        }
     }
     QAbstractScrollArea::keyPressEvent(e);
 }
@@ -1286,6 +1313,13 @@ void PdfView::mouseMoveEvent(QMouseEvent *e)
         e->accept();
         return;
     }
+    if (m_textSelectionEnabled && m_cur.id) {
+        int page = -1;
+        QPointF pt;
+        viewport()->setCursor(pointToPagePt(e->position(), page, pt) ? Qt::IBeamCursor : Qt::ArrowCursor);
+    } else {
+        viewport()->unsetCursor();
+    }
     QAbstractScrollArea::mouseMoveEvent(e);
 }
 
@@ -1315,6 +1349,65 @@ void PdfView::mouseReleaseEvent(QMouseEvent *e)
         return;
     }
     QAbstractScrollArea::mouseReleaseEvent(e);
+}
+
+void PdfView::mouseDoubleClickEvent(QMouseEvent *e)
+{
+    if (e->button() == Qt::LeftButton && m_cur.id) {
+        int page = -1;
+        QPointF pt;
+        if (pointToPagePt(e->position(), page, pt)) {
+            m_selecting = false;
+            m_clickStart.reset();
+            m_selThrottle.stop();
+            clearSelection();
+            requestSourceAt(e->position());
+            e->accept();
+            return;
+        }
+    }
+    QAbstractScrollArea::mouseDoubleClickEvent(e);
+}
+
+void PdfView::selectAllOnPage(int page0)
+{
+    if (!m_textSelectionEnabled || !m_cur.id || m_cur.sizes.isEmpty())
+        return;
+    const int page = (page0 >= 0 && page0 < m_cur.sizes.size()) ? page0 : currentPage();
+    if (page < 0 || page >= m_cur.sizes.size())
+        return;
+    m_selPage = page;
+    const quint64 gen = ++m_selGen;
+    QMetaObject::invokeMethod(m_worker, "selectAllOnPage", Qt::QueuedConnection, Q_ARG(int, m_cur.id),
+                              Q_ARG(quint64, gen), Q_ARG(int, page));
+}
+
+void PdfView::contextMenuEvent(QContextMenuEvent *e)
+{
+    if (!m_cur.id)
+        return;
+    int page = -1;
+    QPointF pt;
+    const QPointF vpPos = viewport()->mapFrom(this, e->pos());
+    const bool onPage = pointToPagePt(vpPos, page, pt);
+
+    QMenu menu(this);
+    QAction *copyAct = menu.addAction(tr("Copia"), this, &PdfView::copySelection);
+    copyAct->setShortcut(QKeySequence::Copy);
+    copyAct->setEnabled(!m_selectedText.isEmpty());
+
+    if (m_textSelectionEnabled) {
+        QAction *selAllAct = menu.addAction(tr("Seleziona tutto"), this,
+                                            [this, targetPage = onPage ? page : -1] { selectAllOnPage(targetPage); });
+        selAllAct->setShortcut(QKeySequence::SelectAll);
+    }
+
+    if (isSignalConnected(QMetaMethod::fromSignal(&PdfView::syncTexClicked)) && onPage) {
+        menu.addSeparator();
+        menu.addAction(tr("Vai al sorgente (SyncTeX)"), this, [this, vpPos] { requestSourceAt(vpPos); });
+    }
+    menu.exec(e->globalPos());
+    e->accept();
 }
 
 void PdfView::paintEvent(QPaintEvent *)

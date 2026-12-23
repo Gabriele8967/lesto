@@ -9,6 +9,7 @@
 #include "FocusCoordinator.h"
 #include "FormulaLibrary.h"
 #include "GitPanel.h"
+#include "Icons.h"
 #include "LanguageProfile.h"
 #include "LatexCoordinator.h"
 #include "SpellChecker.h"
@@ -73,8 +74,8 @@ MainWindow::MainWindow(QWidget *parent)
     m_markdown = new MarkdownCoordinator(
         m_workSplit, [this] { return activeTab(); }, [this] { return projectDir(); }, this);
     m_pdf = new PdfCoordinator(
-        {this, m_workSplit, m_editorArea, m_pdfPane, m_diffPane, m_sidebar, m_previewModeButton, m_logButton, m_logView,
-         m_errorLabel, m_hintLabel, m_markdown, m_latex, m_project},
+        {this, m_workSplit, m_tabs, m_editorArea, m_pdfPane, m_diffPane, m_sidebar, m_previewModeButton, m_logButton,
+         m_logView, m_errorLabel, m_hintLabel, m_markdown, m_latex, m_project},
         {[this] { return activeTab(); }, [this] { return sidebarVisible(); },
          [this](bool v) { setSidebarVisible(v); }, [this] { m_session->schedulePersist(); }},
         this);
@@ -364,6 +365,16 @@ void MainWindow::buildUi()
     auto *top = addToolBar(tr("Principale"));
     top->setMovable(false);
     top->setFloatable(false);
+    top->setIconSize(QSize(16, 16));
+
+    m_sidebarBtn = new QToolButton;
+    m_sidebarBtn->setCheckable(true);
+    m_sidebarBtn->setChecked(false);
+    m_sidebarBtn->setToolTip(tr("Mostra / nascondi barra laterale (Ctrl+B)"));
+    m_sidebarBtn->setAccessibleName(tr("Mostra / nascondi barra laterale"));
+    Icons::bind(m_sidebarBtn, Icons::Id::Sidebar, Icons::Tone::Normal);
+    connect(m_sidebarBtn, &QToolButton::toggled, this, &MainWindow::setSidebarVisible);
+    top->addWidget(m_sidebarBtn);
 
     m_projectBtn = new QToolButton;
     m_projectBtn->setText(tr("Nessun progetto"));
@@ -396,6 +407,12 @@ void MainWindow::buildUi()
     m_previewAction->setToolTip(tr("Mostra o nascondi l'anteprima accanto al testo (Ctrl+\\)"));
     connect(m_previewAction, &QAction::triggered, this, [this] { m_pdf->togglePreview(); });
     top->addAction(m_previewAction);
+
+    m_savePdfAction = new QAction(tr("Salva PDF"), this);
+    m_savePdfAction->setToolTip(tr("Compila e salva il PDF nella stessa cartella del file LaTeX"));
+    m_savePdfAction->setVisible(false);
+    connect(m_savePdfAction, &QAction::triggered, this, [this] { m_latex->savePdfBesideSource(); });
+    top->addAction(m_savePdfAction);
 
     m_gitBtn = new QToolButton;
     m_gitBtn->setText(tr("Git"));
@@ -497,6 +514,7 @@ void MainWindow::buildUi()
     connect(m_tabs, &QTabWidget::tabCloseRequested, this, &MainWindow::closeTab);
     connect(m_tabs, &EditorTabStrip::tabOrderChanged, m_session, &SessionCoordinator::schedulePersist);
     connect(m_tabs, &EditorTabStrip::previewPromoteRequested, this, &MainWindow::promotePreviewTab);
+    connect(m_tabs, &EditorTabStrip::newTabRequested, this, [this] { newUntitledTab(QStringLiteral("text")); });
     m_editorAreaLayout->addWidget(m_tabs, 1);
     m_workSplit->addWidget(m_editorArea);
 
@@ -1067,6 +1085,8 @@ void MainWindow::updateTopBar()
             m_runBtn->setText(m_runAction->text());
             m_runBtn->setEnabled(false);
         }
+        if (m_savePdfAction)
+            m_savePdfAction->setVisible(false);
         m_banners->hideToolWarning();
         return;
     }
@@ -1077,7 +1097,11 @@ void MainWindow::updateTopBar()
     const LanguageProfile *p = LanguageRegistry::instance().findById(d ? d->languageId : QStringLiteral("text"));
     m_langBtn->setText(p ? p->label : tr("Testo semplice"));
 
-    if (d && d->editor && d->editor->isLatex()) {
+    const bool isLatexDoc = d && d->editor && d->editor->isLatex();
+    if (m_savePdfAction)
+        m_savePdfAction->setVisible(isLatexDoc);
+
+    if (isLatexDoc) {
         m_runAction->setText(tr("Ricompila"));
         m_runAction->setToolTip(tr("Ricompila il PDF adesso (F5)"));
     } else if (m_runCoord->runController()->isRunning()) {
@@ -1105,15 +1129,24 @@ void MainWindow::setActiveTabLanguage(const QString &langId)
 void MainWindow::closeTab(int index)
 {
     const DocumentId id = m_tabs->docIdAt(index);
-    if (id == 0)
+    if (id == 0) {
+        QWidget *w = m_tabs->widget(index);
+        if (w && w == m_pdfPane && m_pdf) {
+            m_pdf->setPdfAsTab(false);
+            m_pdf->setPreviewShownByUser(false);
+        } else if (w && m_markdown && w == m_markdown->pane() && m_pdf) {
+            m_pdf->setMarkdownAsTab(false);
+            m_pdf->setPreviewShownByUser(false);
+        }
         return;
+    }
     if (!DocumentDialogs::confirmCloseDocument(
             this, m_docs, id, m_tabs->tabText(index).remove(QRegularExpression(QStringLiteral("^● "))),
             [this](DocumentId docId) { return saveTab(m_tabs->visualIndexOfDoc(docId), false); })) {
         return;
     }
     m_docs->closeDocument(id, true);
-    if (m_tabs->count() == 0)
+    if (m_tabs->visualDocIds().isEmpty())
         newUntitledTab(QStringLiteral("text"));
     m_session->schedulePersist();
 }
@@ -1206,6 +1239,10 @@ void MainWindow::setSidebarVisible(bool visible)
         const int total = qMax(width(), 800);
         m_outerSplit->setSizes({qBound(190, m_lastSidebarWidth, 420), qMax(400, total - m_lastSidebarWidth)});
     }
+    if (m_sidebarBtn) {
+        QSignalBlocker b(m_sidebarBtn);
+        m_sidebarBtn->setChecked(visible);
+    }
     if (m_sidebarAction) {
         QSignalBlocker b(m_sidebarAction);
         m_sidebarAction->setChecked(visible);
@@ -1262,7 +1299,14 @@ bool MainWindow::askProjectTrustInteractive()
 void MainWindow::onRunOrCompile()
 {
     DocumentRecord *d = activeTab();
-    if (!d || !d->editor)
+    if (!d) {
+        if (m_pdf && m_pdf->isPdfAsTab() && m_tabs->currentWidget() == m_pdfPane && m_latex &&
+            m_latex->preview()->isEnabled()) {
+            m_latex->preview()->requestFull();
+        }
+        return;
+    }
+    if (!d->editor)
         return;
     if (d->editor->isLatex()) {
         if (!m_latex->isDocTrustedForCompile(d)) {
@@ -1401,6 +1445,14 @@ void MainWindow::closeEvent(QCloseEvent *e)
     }
     // Solo dopo conferma su TUTTE le schede: sincronizza il worker e rimuove le bozze scartate
     // PRIMA di deregistrare l'istanza.
+    if (m_pdf) {
+        if (m_pdf->isPdfDetached())
+            m_pdf->setPdfDetached(false);
+        if (m_pdf->isPdfAsTab())
+            m_pdf->setPdfAsTab(false);
+        if (m_pdf->isMarkdownAsTab())
+            m_pdf->setMarkdownAsTab(false);
+    }
     m_docs->finalizeDraftsForExit(discardedIds);
     persistSession();
     WordWrapCoordinator::flushPreferences();

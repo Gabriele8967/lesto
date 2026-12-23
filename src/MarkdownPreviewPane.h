@@ -19,6 +19,7 @@
 
 class QLabel;
 class QTextDocument;
+class QToolButton;
 
 struct MarkdownChunk {
     int startLine0 = 0;           // prima riga sorgente (0-based) coperta dal blocco
@@ -90,6 +91,7 @@ public:
     void cancelPending();
     void clear();
     void syncFromEditorScroll(int firstVisibleLine0, int totalLines, bool atBottom = false);
+    void setTabMode(bool asTab);
     void applyTheme();
 
     // Accessori e hook per test e benchmark
@@ -110,6 +112,7 @@ signals:
     void scrolledToFraction(double fraction);
     void localFileLinkClicked(const QString &absFilePath);
     void blockedLinkClicked(const QString &urlText);
+    void tabModeToggled(bool asTab);
 
 protected:
     void hideEvent(QHideEvent *e) override;
@@ -148,6 +151,7 @@ private:
     QWidget *m_header = nullptr;
     QLabel *m_titleLabel = nullptr;
     QLabel *m_statusLabel = nullptr;
+    QToolButton *m_tabBtn = nullptr;
     SafeMarkdownBrowser *m_browser = nullptr;
 
     QString m_pendingMarkdown;

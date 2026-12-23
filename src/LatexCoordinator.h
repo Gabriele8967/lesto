@@ -72,6 +72,7 @@ public:
     void syncTexInverseAt(int page1Based, double xPt, double yPt, const PdfWordContext &word = {});
 
     void exportPdf();
+    void savePdfBesideSource();
     void handleErrorLinkClicked();
     LatexStatusView statusSummary() const;
     QString detailsTooltip() const;
@@ -121,6 +122,7 @@ private:
         QString projectDir;
         QString mainRelPath;
         quint64 requestedRev = 0;
+        QString directTargetPath;
     };
     std::optional<PendingExport> m_pendingExport;
     quint64 m_nextExportId = 1;

@@ -30,6 +30,10 @@ public:
 signals:
     void tabOrderChanged();
     void previewPromoteRequested(int index);
+    void newTabRequested();
+
+protected:
+    void mouseDoubleClickEvent(QMouseEvent *e) override;
 
 private:
     DocumentController *m_docs = nullptr;

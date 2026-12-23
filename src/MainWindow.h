@@ -194,6 +194,7 @@ private:
     PdfPreviewPane *m_pdfPane = nullptr;
     QPlainTextEdit *m_logView = nullptr;
 
+    QToolButton *m_sidebarBtn = nullptr;
     QToolButton *m_projectBtn = nullptr;
     QMenu *m_projectMenu = nullptr;
     QMenu *m_recentProjectsMenu = nullptr;
@@ -205,6 +206,7 @@ private:
     QLabel *m_hintLabel = nullptr;
     QToolButton *m_previewModeButton = nullptr;
     QAction *m_previewAction = nullptr;
+    QAction *m_savePdfAction = nullptr;
     QToolButton *m_logButton = nullptr;
 
     QAction *m_sidebarAction = nullptr;

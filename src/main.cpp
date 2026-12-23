@@ -9,6 +9,11 @@
 #include <QIcon>
 #include <QLibraryInfo>
 #include <QLocale>
+#ifdef __APPLE__
+#include <QPainter>
+#include <QPixmap>
+#include <QSvgRenderer>
+#endif
 #include <QProcess>
 #include <QTranslator>
 
@@ -23,7 +28,26 @@ int main(int argc, char **argv)
     // Collega le finestre al file lesto.desktop (icona e raggruppamento corretti nella barra, anche su Wayland)
     // e usa l'icona installata nel tema, con quella incorporata come ripiego quando Lesto non è installato.
     QGuiApplication::setDesktopFileName(QStringLiteral("lesto"));
+#ifdef __APPLE__
+    {
+        // Le icone del Dock di macOS usano un margine trasparente di ~10% attorno allo squircle
+        // (824x824 su canvas 1024x1024); lesto.svg riempie il 100% del viewBox per Linux.
+        QIcon macIcon;
+        QSvgRenderer svg(QStringLiteral(":/app/lesto.svg"));
+        for (int sz : {128, 256, 512}) {
+            QPixmap pm(sz, sz);
+            pm.fill(Qt::transparent);
+            QPainter p(&pm);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            const qreal pad = sz * 0.098;
+            svg.render(&p, QRectF(pad, pad, sz - 2.0 * pad, sz - 2.0 * pad));
+            macIcon.addPixmap(pm);
+        }
+        QApplication::setWindowIcon(macIcon);
+    }
+#else
     QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("lesto"), QIcon(QStringLiteral(":/app/lesto.svg"))));
+#endif
 
     // Carica le traduzioni italiane standard di Qt (dialoghi, QFileDialog, QMessageBox, QDialogButtonBox)
     QTranslator qtTranslator;
