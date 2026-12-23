@@ -87,6 +87,7 @@ PdfPreviewPane::PdfPreviewPane(QWidget *parent)
 
     m_pdf = new PdfView;
     m_pdf->setMinimumWidth(80);
+    m_pdf->setTextSelectionEnabled(true);
     pdfLayout->addWidget(m_pdf, 1);
 }
 

@@ -1317,6 +1317,24 @@ void PdfView::mouseReleaseEvent(QMouseEvent *e)
     QAbstractScrollArea::mouseReleaseEvent(e);
 }
 
+void PdfView::mouseDoubleClickEvent(QMouseEvent *e)
+{
+    if (e->button() == Qt::LeftButton && m_cur.id) {
+        int page = -1;
+        QPointF pt;
+        if (pointToPagePt(e->position(), page, pt)) {
+            m_selecting = false;
+            m_clickStart.reset();
+            m_selThrottle.stop();
+            clearSelection();
+            requestSourceAt(e->position());
+            e->accept();
+            return;
+        }
+    }
+    QAbstractScrollArea::mouseDoubleClickEvent(e);
+}
+
 void PdfView::paintEvent(QPaintEvent *)
 {
     const ThemePalette &pal = ThemeManager::instance().palette();
