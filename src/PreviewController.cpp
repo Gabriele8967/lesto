@@ -457,6 +457,7 @@ void PreviewController::schedulePreambleFormatBuild(const QString &hash, const Q
 
     const QString fmtDir = m_cacheDir + QStringLiteral("/fmt");
     const QString mirrorSrc = m_cacheDir + QStringLiteral("/src");
+    const QString compileWorkDir = QFileInfo(QDir(mirrorSrc).filePath(m_mainRel)).absolutePath();
     QDir().mkpath(fmtDir);
     const QString preTex = fmtDir + QStringLiteral("/pre-") + hash + QStringLiteral(".tex");
     {
@@ -472,7 +473,7 @@ void PreviewController::schedulePreambleFormatBuild(const QString &hash, const Q
     m_buildingPreambleHashes.insert(hash);
     auto *p = new QProcess(this);
     m_fmtBuildProc = p;
-    p->setWorkingDirectory(mirrorSrc);
+    p->setWorkingDirectory(compileWorkDir.isEmpty() ? mirrorSrc : compileWorkDir);
     p->setProgram(pdflatex);
     p->setArguments({QStringLiteral("-ini"), QStringLiteral("-recorder"), QStringLiteral("-no-shell-escape"),
                      QStringLiteral("-interaction=nonstopmode"), QStringLiteral("-halt-on-error"),
@@ -962,12 +963,18 @@ void PreviewController::launchProcess()
         finishActive(a.result);
         return;
     }
-    // #22: prefissa `./` ai percorsi relativi così file inizianti con `-` (es. `-appunti.tex` o `-pdflatex=...`)
+    // Compila dalla cartella del file .tex principale così i percorsi relativi (immagini, .bib, .cls, \input)
+    // funzionano anche quando il documento è in una sottocartella del progetto aperto.
+    const QString mirrorSrc = m_cacheDir + QStringLiteral("/src");
+    const QFileInfo mainFi(QDir(mirrorSrc).filePath(m_mainRel));
+    const QString compileWorkDir = mainFi.absolutePath();
+    const QString mainBaseFile = mainFi.fileName();
+    // #22: prefissa `./` al nome file così file inizianti con `-` (es. `-appunti.tex` o `-pdflatex=...`)
     // non vengono mai interpretati come opzioni da latexmk o pdflatex!
     const QString safeMainRel =
-        (!m_mainRel.isEmpty() && !m_mainRel.startsWith(QLatin1Char('/')) && !m_mainRel.startsWith(QLatin1String("./")))
-            ? (QStringLiteral("./") + m_mainRel)
-            : m_mainRel;
+        (!mainBaseFile.isEmpty() && !mainBaseFile.startsWith(QLatin1Char('/')) && !mainBaseFile.startsWith(QLatin1String("./")))
+            ? (QStringLiteral("./") + mainBaseFile)
+            : mainBaseFile;
     QStringList args;
     // Nessuno shell escape e nessun file di configurazione del progetto.
     const QStringList common{"-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-synctex=1"};
@@ -985,7 +992,7 @@ void PreviewController::launchProcess()
 
     auto *p = new QProcess(this);
     a.process = p;
-    p->setWorkingDirectory(m_cacheDir + "/src");
+    p->setWorkingDirectory(compileWorkDir.isEmpty() ? mirrorSrc : compileWorkDir);
     p->setProgram(exe);
     p->setArguments(args);
     p->setStandardInputFile(QProcess::nullDevice());

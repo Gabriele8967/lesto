@@ -206,6 +206,7 @@ private:
     QLabel *m_hintLabel = nullptr;
     QToolButton *m_previewModeButton = nullptr;
     QAction *m_previewAction = nullptr;
+    QAction *m_savePdfAction = nullptr;
     QToolButton *m_logButton = nullptr;
 
     QAction *m_sidebarAction = nullptr;

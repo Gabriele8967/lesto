@@ -1,5 +1,6 @@
 #include "PdfPreviewPane.h"
 
+#include "Icons.h"
 #include "ThemeManager.h"
 
 #include <QHBoxLayout>
@@ -57,6 +58,15 @@ PdfPreviewPane::PdfPreviewPane(QWidget *parent)
     m_info = new QLabel;
     hl->addWidget(m_info);
 
+    m_detachBtn = new QToolButton;
+    m_detachBtn->setAutoRaise(true);
+    m_detachBtn->setCheckable(true);
+    m_detachBtn->setToolTip(tr("Apri l'anteprima in una finestra separata"));
+    m_detachBtn->setAccessibleName(tr("Finestra separata anteprima PDF"));
+    Icons::bind(m_detachBtn, Icons::Id::PopOut, Icons::Tone::Normal);
+    connect(m_detachBtn, &QToolButton::toggled, this, &PdfPreviewPane::detachToggled);
+    hl->addWidget(m_detachBtn);
+
     m_hideBtn = new QToolButton;
     m_hideBtn->setAutoRaise(true);
     m_hideBtn->setText(QStringLiteral("✕"));
@@ -110,7 +120,8 @@ void PdfPreviewPane::fitHeader()
 {
     const QMargins m = m_header->layout()->contentsMargins();
     const int gap = qMax(0, m_header->layout()->spacing());
-    int left = width() - m.left() - m.right() - m_hideBtn->sizeHint().width();
+    int left = width() - m.left() - m.right() - m_hideBtn->sizeHint().width() -
+               (m_detachBtn ? m_detachBtn->sizeHint().width() + gap : 0);
     // In ordine di importanza: chi non entra sparisce, senza chiedere altro spazio al divisore.
     const auto place = [&left, gap](QWidget *w, bool wanted) {
         const int need = w->sizeHint().width() + gap;
@@ -131,6 +142,16 @@ void PdfPreviewPane::setInvertPagesChecked(bool on)
     QSignalBlocker b(m_invertBtn);
     m_invertBtn->setChecked(on);
     m_pdf->setInvertPages(on);
+}
+
+void PdfPreviewPane::setDetached(bool detached)
+{
+    if (!m_detachBtn)
+        return;
+    QSignalBlocker b(m_detachBtn);
+    m_detachBtn->setChecked(detached);
+    m_detachBtn->setToolTip(detached ? tr("Riaggancia l'anteprima nella finestra principale")
+                                     : tr("Apri l'anteprima in una finestra separata"));
 }
 
 void PdfPreviewPane::applyTheme()

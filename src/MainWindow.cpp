@@ -408,6 +408,12 @@ void MainWindow::buildUi()
     connect(m_previewAction, &QAction::triggered, this, [this] { m_pdf->togglePreview(); });
     top->addAction(m_previewAction);
 
+    m_savePdfAction = new QAction(tr("Salva PDF"), this);
+    m_savePdfAction->setToolTip(tr("Compila e salva il PDF nella stessa cartella del file LaTeX"));
+    m_savePdfAction->setVisible(false);
+    connect(m_savePdfAction, &QAction::triggered, this, [this] { m_latex->savePdfBesideSource(); });
+    top->addAction(m_savePdfAction);
+
     m_gitBtn = new QToolButton;
     m_gitBtn->setText(tr("Git"));
     m_gitBtn->setToolTip(tr("Apri pannello Git (Ctrl+Shift+G)"));
@@ -1078,6 +1084,8 @@ void MainWindow::updateTopBar()
             m_runBtn->setText(m_runAction->text());
             m_runBtn->setEnabled(false);
         }
+        if (m_savePdfAction)
+            m_savePdfAction->setVisible(false);
         m_banners->hideToolWarning();
         return;
     }
@@ -1088,7 +1096,11 @@ void MainWindow::updateTopBar()
     const LanguageProfile *p = LanguageRegistry::instance().findById(d ? d->languageId : QStringLiteral("text"));
     m_langBtn->setText(p ? p->label : tr("Testo semplice"));
 
-    if (d && d->editor && d->editor->isLatex()) {
+    const bool isLatexDoc = d && d->editor && d->editor->isLatex();
+    if (m_savePdfAction)
+        m_savePdfAction->setVisible(isLatexDoc);
+
+    if (isLatexDoc) {
         m_runAction->setText(tr("Ricompila"));
         m_runAction->setToolTip(tr("Ricompila il PDF adesso (F5)"));
     } else if (m_runCoord->runController()->isRunning()) {
@@ -1416,6 +1428,8 @@ void MainWindow::closeEvent(QCloseEvent *e)
     }
     // Solo dopo conferma su TUTTE le schede: sincronizza il worker e rimuove le bozze scartate
     // PRIMA di deregistrare l'istanza.
+    if (m_pdf && m_pdf->isPdfDetached())
+        m_pdf->setPdfDetached(false);
     m_docs->finalizeDraftsForExit(discardedIds);
     persistSession();
     WordWrapCoordinator::flushPreferences();

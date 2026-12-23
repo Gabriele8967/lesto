@@ -21,6 +21,7 @@
 #include <QSplitter>
 #include <QTimer>
 #include <QToolButton>
+#include <QVBoxLayout>
 #include <QWidget>
 
 PdfCoordinator::PdfCoordinator(UiRefs ui, Callbacks cb, QObject *parent)
@@ -32,6 +33,19 @@ PdfCoordinator::PdfCoordinator(UiRefs ui, Callbacks cb, QObject *parent)
         m_viewMode = ViewMode::SourceOnly;
     if (m_ui.workSplit)
         connect(m_ui.workSplit, &QSplitter::splitterMoved, this, [this](int, int index) { onSplitterMoved(index); });
+}
+
+PdfCoordinator::~PdfCoordinator()
+{
+    if (m_detachedWindow) {
+        if (m_ui.pdfPane && m_ui.pdfPane->parentWidget() == m_detachedWindow) {
+            m_ui.pdfPane->setParent(nullptr);
+            if (m_ui.workSplit)
+                m_ui.workSplit->addWidget(m_ui.pdfPane);
+        }
+        delete m_detachedWindow;
+        m_detachedWindow = nullptr;
+    }
 }
 
 QWidget *PdfCoordinator::currentPreviewWidget() const
@@ -86,6 +100,11 @@ void PdfCoordinator::onSplitterMoved(int handleIndex)
 
 bool PdfCoordinator::eventFilter(QObject *obj, QEvent *e)
 {
+    if (obj == m_detachedWindow && e->type() == QEvent::Close) {
+        setPdfDetached(false);
+        e->ignore();
+        return true;
+    }
     if (e->type() == QEvent::MouseButtonRelease) {
         QTimer::singleShot(0, this, [this] {
             QWidget *preview = currentPreviewWidget();
@@ -111,6 +130,43 @@ void PdfCoordinator::setPreviewShownByUser(bool shown)
     setViewMode(shown ? ViewMode::Split : ViewMode::SourceOnly);
 }
 
+void PdfCoordinator::setPdfDetached(bool detached)
+{
+    if (m_pdfDetached == detached || !m_ui.pdfPane || !m_ui.workSplit)
+        return;
+    m_pdfDetached = detached;
+    m_ui.pdfPane->setDetached(detached);
+
+    if (detached) {
+        if (!m_detachedWindow) {
+            m_detachedWindow = new QWidget(nullptr, Qt::Window);
+            m_detachedWindow->setWindowTitle(tr("Anteprima PDF — Lesto"));
+            auto *lay = new QVBoxLayout(m_detachedWindow);
+            lay->setContentsMargins(0, 0, 0, 0);
+            lay->setSpacing(0);
+            m_detachedWindow->resize(760, 920);
+            if (m_ui.hostWindow)
+                m_detachedWindow->move(m_ui.hostWindow->geometry().topRight() + QPoint(12, 0));
+            m_detachedWindow->installEventFilter(this);
+        }
+        m_detachedWindow->layout()->addWidget(m_ui.pdfPane);
+        m_ui.pdfPane->show();
+        if (m_ui.editorArea)
+            m_ui.editorArea->show();
+        if (m_viewMode == ViewMode::SourceOnly)
+            m_viewMode = ViewMode::Split;
+        m_detachedWindow->show();
+        m_detachedWindow->raise();
+        m_detachedWindow->activateWindow();
+    } else {
+        m_ui.workSplit->addWidget(m_ui.pdfPane);
+        if (m_detachedWindow)
+            m_detachedWindow->hide();
+        setViewMode(m_viewMode);
+    }
+    emit viewChanged();
+}
+
 void PdfCoordinator::wirePdfPane()
 {
     if (!m_ui.pdfPane)
@@ -124,6 +180,7 @@ void PdfCoordinator::wirePdfPane()
             m_ui.latex->preview()->requestDraftNow();
     });
     connect(m_ui.pdfPane, &PdfPreviewPane::hideRequested, this, [this] { setPreviewShownByUser(false); });
+    connect(m_ui.pdfPane, &PdfPreviewPane::detachToggled, this, &PdfCoordinator::setPdfDetached);
     connect(m_ui.pdfPane, &PdfPreviewPane::invertPagesToggled, this,
             [this](bool on) { applyInvertPages(on, true); });
 
@@ -209,8 +266,24 @@ void PdfCoordinator::setViewMode(ViewMode mode)
 
     if (isLatex && m_ui.markdown)
         m_ui.markdown->clearAndHide();
-    if (isMd && m_ui.pdfPane)
-        m_ui.pdfPane->hide();
+    if (isMd && m_ui.pdfPane) {
+        if (m_pdfDetached && m_detachedWindow)
+            m_detachedWindow->hide();
+        else
+            m_ui.pdfPane->hide();
+    }
+
+    if (isLatex && m_pdfDetached && m_detachedWindow) {
+        m_ui.editorArea->show();
+        if (mode == ViewMode::SourceOnly) {
+            m_detachedWindow->hide();
+        } else {
+            m_ui.pdfPane->show();
+            m_detachedWindow->show();
+        }
+        emit viewChanged();
+        return;
+    }
 
     if (mode == ViewMode::Split) {
         m_ui.editorArea->show();
@@ -250,7 +323,9 @@ void PdfCoordinator::updateVisibilityForCurrentTab()
     if (m_ui.logButton)
         m_ui.logButton->setVisible(isLatex);
     if (!isLatex) {
-        if (m_ui.pdfPane)
+        if (m_pdfDetached && m_detachedWindow)
+            m_detachedWindow->hide();
+        else if (m_ui.pdfPane)
             m_ui.pdfPane->hide();
         if (m_ui.logView)
             m_ui.logView->hide();
@@ -263,14 +338,24 @@ void PdfCoordinator::updateVisibilityForCurrentTab()
         m_ui.markdown->clearAndHide();
 
     if (isLatex) {
-        m_ui.editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
-        if (m_ui.pdfPane) {
-            const bool wasHidden = m_ui.pdfPane->isHidden();
-            m_ui.pdfPane->setVisible(m_viewMode != ViewMode::SourceOnly);
-            if (wasHidden && m_viewMode == ViewMode::Split)
-                applyPreviewShare(m_ui.pdfPane);
+        if (m_pdfDetached && m_detachedWindow) {
+            m_ui.editorArea->show();
+            if (m_viewMode != ViewMode::SourceOnly) {
+                m_ui.pdfPane->show();
+                m_detachedWindow->show();
+            } else {
+                m_detachedWindow->hide();
+            }
+        } else {
+            m_ui.editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
+            if (m_ui.pdfPane) {
+                const bool wasHidden = m_ui.pdfPane->isHidden();
+                m_ui.pdfPane->setVisible(m_viewMode != ViewMode::SourceOnly);
+                if (wasHidden && m_viewMode == ViewMode::Split)
+                    applyPreviewShare(m_ui.pdfPane);
+            }
+            enforceSmallScreenRule();
         }
-        enforceSmallScreenRule();
     } else if (isMd && m_ui.markdown) {
         MarkdownPreviewPane *pane = m_ui.markdown->ensurePane();
         m_ui.editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
@@ -295,7 +380,8 @@ void PdfCoordinator::updateVisibilityForCurrentTab()
 void PdfCoordinator::enforceSmallScreenRule()
 {
     const bool previewVis =
-        (m_ui.pdfPane && m_ui.pdfPane->isVisible()) || (m_ui.markdown && m_ui.markdown->isPaneVisible());
+        (!m_pdfDetached && m_ui.pdfPane && m_ui.pdfPane->isVisible()) ||
+        (m_ui.markdown && m_ui.markdown->isPaneVisible());
     if (!previewVis || !m_ui.editorArea || !m_ui.editorArea->isVisible())
         return;
     if (!m_cb.sidebarVisible || !m_cb.sidebarVisible())

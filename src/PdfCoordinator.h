@@ -51,6 +51,7 @@ public:
     };
 
     PdfCoordinator(UiRefs ui, Callbacks cb, QObject *parent = nullptr);
+    ~PdfCoordinator() override;
 
     void wirePdfPane();
     QAction *attachInvertAction(QMenu *viewMenu);
@@ -72,6 +73,8 @@ public:
     // La scelta e la larghezza sono dell'utente: vengono ricordate tra le sessioni.
     void togglePreview();
     void setPreviewShownByUser(bool shown);
+    bool isPdfDetached() const { return m_pdfDetached; }
+    void setPdfDetached(bool detached);
     bool hasSidePreview() const;
     void updateVisibilityForCurrentTab();
     void enforceSmallScreenRule();
@@ -92,6 +95,8 @@ private:
     UiRefs m_ui;
     Callbacks m_cb;
     QAction *m_invertAction = nullptr;
+    QWidget *m_detachedWindow = nullptr;
+    bool m_pdfDetached = false;
     bool m_invertPages = false;
     bool m_autoClosedSidebarForPreview = false;
     ViewMode m_viewMode = ViewMode::Split;
