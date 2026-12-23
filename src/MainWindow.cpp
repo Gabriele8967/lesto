@@ -1301,7 +1301,7 @@ void MainWindow::onRunOrCompile()
     if (!d) {
         if (m_pdf && m_pdf->isPdfAsTab() && m_tabs->currentWidget() == m_pdfPane && m_latex &&
             m_latex->preview()->isEnabled()) {
-            m_latex->preview()->requestDraftNow();
+            m_latex->preview()->requestFull();
         }
         return;
     }

@@ -651,19 +651,26 @@ void LatexCoordinator::exportPdf()
 void LatexCoordinator::savePdfBesideSource()
 {
     DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
-    if (!d || !d->editor || !d->editor->isLatex())
-        return;
-    if (!isDocTrustedForCompile(d))
-        return;
-    if (d->filePath.isEmpty()) {
-        exportPdf();
+    if (d) {
+        if (!d->editor || !d->editor->isLatex())
+            return;
+        if (!isDocTrustedForCompile(d))
+            return;
+        if (d->filePath.isEmpty()) {
+            exportPdf();
+            return;
+        }
+        if (m_preview->projectDir().isEmpty() || !m_preview->isEnabled())
+            configureProjectForDoc(d, false);
+    } else if (!m_preview || !m_preview->isEnabled() || m_preview->projectDir().isEmpty() ||
+               m_preview->mainRelPath().isEmpty()) {
         return;
     }
-    if (m_preview->projectDir().isEmpty() || !m_preview->isEnabled())
-        configureProjectForDoc(d, false);
     const QString mainPath = (!m_preview->projectDir().isEmpty() && !m_preview->mainRelPath().isEmpty())
                                  ? QDir(m_preview->projectDir()).filePath(m_preview->mainRelPath())
-                                 : d->filePath;
+                                 : (d ? d->filePath : QString());
+    if (mainPath.isEmpty())
+        return;
     const QFileInfo fi(mainPath);
     PendingExport pe;
     pe.requestId = m_nextExportId++;
