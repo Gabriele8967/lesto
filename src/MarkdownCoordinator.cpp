@@ -41,6 +41,7 @@ MarkdownPreviewPane *MarkdownCoordinator::ensurePane()
         m_pane->hide();
         connect(m_pane, &MarkdownPreviewPane::localFileLinkClicked, this, &MarkdownCoordinator::openLocalFileRequested);
         connect(m_pane, &MarkdownPreviewPane::blockedLinkClicked, this, &MarkdownCoordinator::blockedLinkClicked);
+        connect(m_pane, &MarkdownPreviewPane::tabModeToggled, this, &MarkdownCoordinator::tabModeToggled);
         connect(m_pane, &MarkdownPreviewPane::scrolledToFraction, this, [this](double frac) {
             if (m_syncingFromPreview)
                 return;

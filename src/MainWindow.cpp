@@ -74,8 +74,8 @@ MainWindow::MainWindow(QWidget *parent)
     m_markdown = new MarkdownCoordinator(
         m_workSplit, [this] { return activeTab(); }, [this] { return projectDir(); }, this);
     m_pdf = new PdfCoordinator(
-        {this, m_workSplit, m_editorArea, m_pdfPane, m_diffPane, m_sidebar, m_previewModeButton, m_logButton, m_logView,
-         m_errorLabel, m_hintLabel, m_markdown, m_latex, m_project},
+        {this, m_workSplit, m_tabs, m_editorArea, m_pdfPane, m_diffPane, m_sidebar, m_previewModeButton, m_logButton,
+         m_logView, m_errorLabel, m_hintLabel, m_markdown, m_latex, m_project},
         {[this] { return activeTab(); }, [this] { return sidebarVisible(); },
          [this](bool v) { setSidebarVisible(v); }, [this] { m_session->schedulePersist(); }},
         this);
@@ -1128,15 +1128,24 @@ void MainWindow::setActiveTabLanguage(const QString &langId)
 void MainWindow::closeTab(int index)
 {
     const DocumentId id = m_tabs->docIdAt(index);
-    if (id == 0)
+    if (id == 0) {
+        QWidget *w = m_tabs->widget(index);
+        if (w && w == m_pdfPane && m_pdf) {
+            m_pdf->setPdfAsTab(false);
+            m_pdf->setPreviewShownByUser(false);
+        } else if (w && m_markdown && w == m_markdown->pane() && m_pdf) {
+            m_pdf->setMarkdownAsTab(false);
+            m_pdf->setPreviewShownByUser(false);
+        }
         return;
+    }
     if (!DocumentDialogs::confirmCloseDocument(
             this, m_docs, id, m_tabs->tabText(index).remove(QRegularExpression(QStringLiteral("^● "))),
             [this](DocumentId docId) { return saveTab(m_tabs->visualIndexOfDoc(docId), false); })) {
         return;
     }
     m_docs->closeDocument(id, true);
-    if (m_tabs->count() == 0)
+    if (m_tabs->visualDocIds().isEmpty())
         newUntitledTab(QStringLiteral("text"));
     m_session->schedulePersist();
 }
@@ -1289,7 +1298,14 @@ bool MainWindow::askProjectTrustInteractive()
 void MainWindow::onRunOrCompile()
 {
     DocumentRecord *d = activeTab();
-    if (!d || !d->editor)
+    if (!d) {
+        if (m_pdf && m_pdf->isPdfAsTab() && m_tabs->currentWidget() == m_pdfPane && m_latex &&
+            m_latex->preview()->isEnabled()) {
+            m_latex->preview()->requestDraftNow();
+        }
+        return;
+    }
+    if (!d->editor)
         return;
     if (d->editor->isLatex()) {
         if (!m_latex->isDocTrustedForCompile(d)) {
@@ -1428,8 +1444,14 @@ void MainWindow::closeEvent(QCloseEvent *e)
     }
     // Solo dopo conferma su TUTTE le schede: sincronizza il worker e rimuove le bozze scartate
     // PRIMA di deregistrare l'istanza.
-    if (m_pdf && m_pdf->isPdfDetached())
-        m_pdf->setPdfDetached(false);
+    if (m_pdf) {
+        if (m_pdf->isPdfDetached())
+            m_pdf->setPdfDetached(false);
+        if (m_pdf->isPdfAsTab())
+            m_pdf->setPdfAsTab(false);
+        if (m_pdf->isMarkdownAsTab())
+            m_pdf->setMarkdownAsTab(false);
+    }
     m_docs->finalizeDraftsForExit(discardedIds);
     persistSession();
     WordWrapCoordinator::flushPreferences();

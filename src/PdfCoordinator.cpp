@@ -1,5 +1,6 @@
 #include "PdfCoordinator.h"
 
+#include "EditorTabStrip.h"
 #include "LatexCoordinator.h"
 #include "LatexEditor.h"
 #include "MarkdownCoordinator.h"
@@ -37,6 +38,23 @@ PdfCoordinator::PdfCoordinator(UiRefs ui, Callbacks cb, QObject *parent)
 
 PdfCoordinator::~PdfCoordinator()
 {
+    if (m_pdfAsTab && m_ui.tabStrip && m_ui.pdfPane) {
+        const int idx = m_ui.tabStrip->indexOf(m_ui.pdfPane);
+        if (idx >= 0)
+            m_ui.tabStrip->removeTab(idx);
+        if (m_ui.workSplit)
+            m_ui.workSplit->addWidget(m_ui.pdfPane);
+        m_pdfAsTab = false;
+    }
+    if (m_mdAsTab && m_ui.tabStrip && m_ui.markdown && m_ui.markdown->pane()) {
+        MarkdownPreviewPane *mp = m_ui.markdown->pane();
+        const int idx = m_ui.tabStrip->indexOf(mp);
+        if (idx >= 0)
+            m_ui.tabStrip->removeTab(idx);
+        if (m_ui.workSplit)
+            m_ui.workSplit->addWidget(mp);
+        m_mdAsTab = false;
+    }
     if (m_detachedWindow) {
         if (m_ui.pdfPane && m_ui.pdfPane->parentWidget() == m_detachedWindow) {
             m_ui.pdfPane->setParent(nullptr);
@@ -134,6 +152,8 @@ void PdfCoordinator::setPdfDetached(bool detached)
 {
     if (m_pdfDetached == detached || !m_ui.pdfPane || !m_ui.workSplit)
         return;
+    if (detached && m_pdfAsTab)
+        setPdfAsTab(false);
     m_pdfDetached = detached;
     m_ui.pdfPane->setDetached(detached);
 
@@ -167,6 +187,61 @@ void PdfCoordinator::setPdfDetached(bool detached)
     emit viewChanged();
 }
 
+void PdfCoordinator::setPdfAsTab(bool asTab)
+{
+    if (m_pdfAsTab == asTab || !m_ui.pdfPane || !m_ui.workSplit || !m_ui.tabStrip)
+        return;
+    if (asTab && m_pdfDetached)
+        setPdfDetached(false);
+    m_pdfAsTab = asTab;
+    m_ui.pdfPane->setTabMode(asTab);
+
+    if (asTab) {
+        if (m_viewMode == ViewMode::SourceOnly)
+            m_viewMode = ViewMode::Split;
+        const int idx = m_ui.tabStrip->addTab(m_ui.pdfPane, tr("Anteprima PDF"));
+        m_ui.tabStrip->setTabToolTip(idx, tr("Anteprima PDF LaTeX (clicca una parola per tornare al sorgente)"));
+        if (m_ui.editorArea)
+            m_ui.editorArea->show();
+        m_ui.tabStrip->setCurrentIndex(idx);
+    } else {
+        const int idx = m_ui.tabStrip->indexOf(m_ui.pdfPane);
+        if (idx >= 0)
+            m_ui.tabStrip->removeTab(idx);
+        m_ui.workSplit->addWidget(m_ui.pdfPane);
+        setViewMode(m_viewMode);
+    }
+    emit viewChanged();
+}
+
+void PdfCoordinator::setMarkdownAsTab(bool asTab)
+{
+    if (m_mdAsTab == asTab || !m_ui.markdown || !m_ui.workSplit || !m_ui.tabStrip)
+        return;
+    MarkdownPreviewPane *mp = m_ui.markdown->ensurePane();
+    if (!mp)
+        return;
+    m_mdAsTab = asTab;
+    mp->setTabMode(asTab);
+
+    if (asTab) {
+        if (m_viewMode == ViewMode::SourceOnly)
+            m_viewMode = ViewMode::Split;
+        const int idx = m_ui.tabStrip->addTab(mp, tr("Anteprima Markdown"));
+        m_ui.tabStrip->setTabToolTip(idx, tr("Anteprima Markdown a schermo intero"));
+        if (m_ui.editorArea)
+            m_ui.editorArea->show();
+        m_ui.tabStrip->setCurrentIndex(idx);
+    } else {
+        const int idx = m_ui.tabStrip->indexOf(mp);
+        if (idx >= 0)
+            m_ui.tabStrip->removeTab(idx);
+        m_ui.workSplit->addWidget(mp);
+        setViewMode(m_viewMode);
+    }
+    emit viewChanged();
+}
+
 void PdfCoordinator::wirePdfPane()
 {
     if (!m_ui.pdfPane)
@@ -179,8 +254,15 @@ void PdfCoordinator::wirePdfPane()
         if (m_ui.latex)
             m_ui.latex->preview()->requestDraftNow();
     });
-    connect(m_ui.pdfPane, &PdfPreviewPane::hideRequested, this, [this] { setPreviewShownByUser(false); });
+    connect(m_ui.pdfPane, &PdfPreviewPane::hideRequested, this, [this] {
+        if (m_pdfAsTab)
+            setPdfAsTab(false);
+        setPreviewShownByUser(false);
+    });
     connect(m_ui.pdfPane, &PdfPreviewPane::detachToggled, this, &PdfCoordinator::setPdfDetached);
+    connect(m_ui.pdfPane, &PdfPreviewPane::tabModeToggled, this, &PdfCoordinator::setPdfAsTab);
+    if (m_ui.markdown)
+        connect(m_ui.markdown, &MarkdownCoordinator::tabModeToggled, this, &PdfCoordinator::setMarkdownAsTab);
     connect(m_ui.pdfPane, &PdfPreviewPane::invertPagesToggled, this,
             [this](bool on) { applyInvertPages(on, true); });
 
@@ -264,13 +346,28 @@ void PdfCoordinator::setViewMode(ViewMode mode)
         isLatex ? static_cast<QWidget *>(m_ui.pdfPane)
                 : (isMd && m_ui.markdown ? static_cast<QWidget *>(m_ui.markdown->ensurePane()) : nullptr);
 
-    if (isLatex && m_ui.markdown)
+    if (isLatex && m_ui.markdown && !m_mdAsTab)
         m_ui.markdown->clearAndHide();
-    if (isMd && m_ui.pdfPane) {
+    if (isMd && m_ui.pdfPane && !m_pdfAsTab) {
         if (m_pdfDetached && m_detachedWindow)
             m_detachedWindow->hide();
         else
             m_ui.pdfPane->hide();
+    }
+
+    if (isLatex && m_pdfAsTab) {
+        m_ui.editorArea->show();
+        if (mode == ViewMode::SourceOnly)
+            setPdfAsTab(false);
+        emit viewChanged();
+        return;
+    }
+    if (isMd && m_mdAsTab) {
+        m_ui.editorArea->show();
+        if (mode == ViewMode::SourceOnly)
+            setMarkdownAsTab(false);
+        emit viewChanged();
+        return;
     }
 
     if (isLatex && m_pdfDetached && m_detachedWindow) {
@@ -325,7 +422,7 @@ void PdfCoordinator::updateVisibilityForCurrentTab()
     if (!isLatex) {
         if (m_pdfDetached && m_detachedWindow)
             m_detachedWindow->hide();
-        else if (m_ui.pdfPane)
+        else if (!m_pdfAsTab && m_ui.pdfPane)
             m_ui.pdfPane->hide();
         if (m_ui.logView)
             m_ui.logView->hide();
@@ -334,11 +431,13 @@ void PdfCoordinator::updateVisibilityForCurrentTab()
         if (m_ui.hintLabel)
             m_ui.hintLabel->hide();
     }
-    if (!isMd && m_ui.markdown)
+    if (!isMd && !m_mdAsTab && m_ui.markdown)
         m_ui.markdown->clearAndHide();
 
     if (isLatex) {
-        if (m_pdfDetached && m_detachedWindow) {
+        if (m_pdfAsTab) {
+            m_ui.editorArea->show();
+        } else if (m_pdfDetached && m_detachedWindow) {
             m_ui.editorArea->show();
             if (m_viewMode != ViewMode::SourceOnly) {
                 m_ui.pdfPane->show();
@@ -358,14 +457,19 @@ void PdfCoordinator::updateVisibilityForCurrentTab()
         }
     } else if (isMd && m_ui.markdown) {
         MarkdownPreviewPane *pane = m_ui.markdown->ensurePane();
-        m_ui.editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
-        const bool wasHidden = pane->isHidden();
-        pane->setVisible(m_viewMode != ViewMode::SourceOnly);
-        if (wasHidden && m_viewMode == ViewMode::Split)
-            applyPreviewShare(pane);
-        m_ui.markdown->attachEditorScroll(d->editor.data());
-        m_ui.markdown->syncForDoc(d, true);
-        enforceSmallScreenRule();
+        if (m_mdAsTab) {
+            m_ui.editorArea->show();
+            m_ui.markdown->syncForDoc(d, true);
+        } else {
+            m_ui.editorArea->setVisible(m_viewMode != ViewMode::PdfOnly);
+            const bool wasHidden = pane->isHidden();
+            pane->setVisible(m_viewMode != ViewMode::SourceOnly);
+            if (wasHidden && m_viewMode == ViewMode::Split)
+                applyPreviewShare(pane);
+            m_ui.markdown->attachEditorScroll(d->editor.data());
+            m_ui.markdown->syncForDoc(d, true);
+            enforceSmallScreenRule();
+        }
     } else {
         m_ui.editorArea->show();
         if (m_autoClosedSidebarForPreview && m_ui.project && !m_ui.project->isScratch()) {
@@ -380,8 +484,8 @@ void PdfCoordinator::updateVisibilityForCurrentTab()
 void PdfCoordinator::enforceSmallScreenRule()
 {
     const bool previewVis =
-        (!m_pdfDetached && m_ui.pdfPane && m_ui.pdfPane->isVisible()) ||
-        (m_ui.markdown && m_ui.markdown->isPaneVisible());
+        (!m_pdfDetached && !m_pdfAsTab && m_ui.pdfPane && m_ui.pdfPane->isVisible()) ||
+        (!m_mdAsTab && m_ui.markdown && m_ui.markdown->isPaneVisible());
     if (!previewVis || !m_ui.editorArea || !m_ui.editorArea->isVisible())
         return;
     if (!m_cb.sidebarVisible || !m_cb.sidebarVisible())

@@ -24,6 +24,7 @@ enum class Id {
     Check,
     Sidebar,
     PopOut,
+    TabView,
 };
 
 enum class Tone { Muted, Normal, Accent };

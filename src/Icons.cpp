@@ -37,6 +37,8 @@ const char *pathFor(Id id)
         return "M2.5 3.5c0-.6.4-1 1-1h9c.6 0 1 .4 1 1v9c0 .6-.4 1-1 1h-9c-.6 0-1-.4-1-1zM6 2.5v11";
     case Id::PopOut:
         return "M9 3h4v4M13 3L7.5 8.5M12 9.5v3c0 .6-.4 1-1 1H3.5c-.6 0-1-.4-1-1V5c0-.6.4-1 1-1h3";
+    case Id::TabView:
+        return "M2.5 4.5c0-.6.4-1 1-1h9c.6 0 1 .4 1 1v8c0 .6-.4 1-1 1h-9c-.6 0-1-.4-1-1zM2.5 6.5h11M7.5 3.5v3";
     }
     return "";
 }
