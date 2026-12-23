@@ -314,7 +314,7 @@ cmake --install build --prefix ~/.local    # installazione utente (bin, .desktop
 | `Ctrl+\` | Mostra / nasconde l'anteprima accanto al testo (LaTeX/Markdown) |
 | `F6` | Vista singola sorgente↔anteprima (LaTeX/Markdown) |
 | `Ctrl+M` | Inserisci formula: elenco delle formule pronte con ricerca (LaTeX) |
-| Clic su una parola del PDF (LaTeX) | Vai alla parola nel sorgente |
+| Doppio clic su una parola del PDF (LaTeX) | Vai alla parola nel sorgente |
 | `Ctrl+clic` (LaTeX / Codice) | Vai al punto nel PDF o a definizione LSP |
 | `Ctrl+/` | Commenta / scommenta la riga o la selezione corrente secondo il linguaggio |
 | `Ctrl+S` / `Ctrl+Shift+S` | Salva (scrittura atomica) / Salva con nome |

@@ -215,6 +215,10 @@ add_executable(pdf_markdown_wrap_tests tests/pdf_markdown_wrap_tests.cpp)
 target_link_libraries(pdf_markdown_wrap_tests PRIVATE lesto_core Qt6::Test)
 add_test(NAME pdf_markdown_wrap_tests COMMAND pdf_markdown_wrap_tests)
 
+# Non è un test: stampa la memoria usata in uno scenario fisso.
+add_executable(memory_report tests/memory_report.cpp)
+target_link_libraries(memory_report PRIVATE lesto_core)
+
 add_executable(latex_writing_tests tests/latex_writing_tests.cpp)
 target_link_libraries(latex_writing_tests PRIVATE lesto_core Qt6::Test)
 add_test(NAME latex_writing_tests COMMAND latex_writing_tests)

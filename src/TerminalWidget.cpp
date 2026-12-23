@@ -779,7 +779,7 @@ private:
             return 0;
         const QVector<VTermScreenCell> &last = self->m_scrollback.back();
         const int copyN = qMin(cols, int(last.size()));
-        std::memcpy(cells, last.constData(), size_t(copyN) * sizeof(VTermScreenCell));
+        std::copy_n(last.constData(), copyN, cells);
         for (int c = copyN; c < cols; ++c) {
             std::memset(&cells[c], 0, sizeof(VTermScreenCell));
             cells[c].width = 1;

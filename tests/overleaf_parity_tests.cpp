@@ -609,7 +609,11 @@ private slots:
         };
         const auto open = [&](const QString &path) {
             win.openFile(path, true, false);
-            return QTest::qWaitFor([&] { return win.editor() && win.fileLoaded() && win.activeTab()->filePath == path; });
+            // Su macOS la cartella temporanea sta dietro un collegamento (/var → /private/var).
+            const QString real = QFileInfo(path).canonicalFilePath();
+            return QTest::qWaitFor([&] {
+                return win.editor() && win.fileLoaded() && QFileInfo(win.activeTab()->filePath).canonicalFilePath() == real;
+            });
         };
         QTRY_VERIFY_WITH_TIMEOUT(win.pdfView()->hasDocument() && pane->isVisible(), 30000);
         auto *asTab = button(pane, "Anteprima PDF come scheda"), *detach = button(pane, "Finestra separata anteprima PDF");
@@ -674,6 +678,32 @@ private slots:
         QTRY_VERIFY(window->isVisible());
         QVERIFY(win.close());
         QVERIFY(!window || !window->isVisible());
+    }
+
+    // Chiudere con l'anteprima in scheda o in finestra separata toccava pannelli già distrutti.
+    void closingReleasesPreviewWhereverItIs()
+    {
+        QTemporaryDir dir;
+        const QString tex = dir.filePath("main.tex");
+        QVERIFY(writeFile(tex, simpleDoc));
+        for (const char *place : {"scheda", "finestra"}) {
+            auto win = std::make_unique<MainWindow>();
+            win->openFolder(dir.path(), true);
+            openTex(*win, tex);
+            QPointer<PdfPreviewPane> pane = win->findChild<PdfPreviewPane *>();
+            QTRY_VERIFY_WITH_TIMEOUT(win->pdfView()->hasDocument() && pane->isVisible(), 30000);
+            auto *pdf = win->findChild<PdfCoordinator *>();
+            const bool detached = qstrcmp(place, "finestra") == 0;
+            if (detached)
+                pdf->setPdfDetached(true);
+            else
+                pdf->setPdfAsTab(true);
+            QTRY_VERIFY(pane->isVisible());
+            QPointer<QWidget> window = detached ? pane->window() : nullptr;
+            QVERIFY(win->close());
+            win.reset();
+            QVERIFY2(!pane && !window, place);
+        }
     }
 
     void sidebarButtonFollowsState()

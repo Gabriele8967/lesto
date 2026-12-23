@@ -30,6 +30,12 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           LESTO_REPORT_DIR: ${{ github.workspace }}/phase0-report
         run: ctest --output-on-failure
+      - name: Memoria (schermo a densità doppia)
+        if: always()
+        working-directory: build
+        env:
+          QT_SCALE_FACTOR: "2"
+        run: QT_QPA_PLATFORM=offscreen ./memory_report
       - name: Verifica installazione e pacchetto TGZ
         run: |
           cmake --install build --prefix "${{ github.workspace }}/install-test"
@@ -70,6 +76,12 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           LESTO_REPORT_DIR: ${{ github.workspace }}/phase0-report-macos
         run: ctest --output-on-failure --timeout 180
+      - name: Memoria (finestre vere di macOS)
+        if: always()
+        working-directory: build
+        env:
+          QT_SCALE_FACTOR: "2"
+        run: ./memory_report
       - name: Verifica installazione e pacchetto TGZ
         run: |
           cmake --install build --prefix "${{ github.workspace }}/install-test"

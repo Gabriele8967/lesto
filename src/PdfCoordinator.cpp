@@ -38,32 +38,9 @@ PdfCoordinator::PdfCoordinator(UiRefs ui, Callbacks cb, QObject *parent)
 
 PdfCoordinator::~PdfCoordinator()
 {
-    if (m_pdfAsTab && m_ui.tabStrip && m_ui.pdfPane) {
-        const int idx = m_ui.tabStrip->indexOf(m_ui.pdfPane);
-        if (idx >= 0)
-            m_ui.tabStrip->removeTab(idx);
-        if (m_ui.workSplit)
-            m_ui.workSplit->addWidget(m_ui.pdfPane);
-        m_pdfAsTab = false;
-    }
-    if (m_mdAsTab && m_ui.tabStrip && m_ui.markdown && m_ui.markdown->pane()) {
-        MarkdownPreviewPane *mp = m_ui.markdown->pane();
-        const int idx = m_ui.tabStrip->indexOf(mp);
-        if (idx >= 0)
-            m_ui.tabStrip->removeTab(idx);
-        if (m_ui.workSplit)
-            m_ui.workSplit->addWidget(mp);
-        m_mdAsTab = false;
-    }
-    if (m_detachedWindow) {
-        if (m_ui.pdfPane && m_ui.pdfPane->parentWidget() == m_detachedWindow) {
-            m_ui.pdfPane->setParent(nullptr);
-            if (m_ui.workSplit)
-                m_ui.workSplit->addWidget(m_ui.pdfPane);
-        }
-        delete m_detachedWindow;
-        m_detachedWindow = nullptr;
-    }
+    // Alla chiusura la finestra principale ha già distrutto divisori, schede e pannelli: qui non vanno più toccati.
+    // Resta solo la finestra separata, che non ha genitore e porta con sé l'anteprima che contiene.
+    delete m_detachedWindow;
 }
 
 QWidget *PdfCoordinator::currentPreviewWidget() const

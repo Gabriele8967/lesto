@@ -1703,8 +1703,8 @@ void FindReplaceBar::applyTheme()
 
 bool FindReplaceBar::eventFilter(QObject *watched, QEvent *event)
 {
-    if (isVisible() && watched != m_editor &&
-        (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
+    if ((event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) && isVisible() &&
+        watched != m_editor) {
         auto *ke = static_cast<QKeyEvent *>(event);
         const Qt::KeyboardModifiers mods = ke->modifiers() & ~Qt::KeypadModifier;
         if (mods == Qt::AltModifier) {

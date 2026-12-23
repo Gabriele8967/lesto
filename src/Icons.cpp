@@ -9,7 +9,6 @@
 #include <QLineEdit>
 #include <QPainter>
 #include <QPixmap>
-#include <QPointer>
 #include <QSvgRenderer>
 
 #include <algorithm>
@@ -112,7 +111,7 @@ private:
 };
 
 struct Binding {
-    QPointer<QAbstractButton> button;
+    QAbstractButton *button; // tolto dall'elenco quando il pulsante viene distrutto
     Id id;
     Tone tone;
 };
@@ -132,10 +131,7 @@ void ensureThemeHook()
     QObject::connect(&ThemeManager::instance(), &ThemeManager::themeChanged, [] {
         QList<Binding> &list = bindings();
         for (int i = list.size() - 1; i >= 0; --i) {
-            if (!list[i].button)
-                list.removeAt(i);
-            else
-                list[i].button->setIcon(icon(list[i].id, list[i].tone));
+            list[i].button->setIcon(icon(list[i].id, list[i].tone));
         }
     });
 }
@@ -175,7 +171,7 @@ void bind(QAbstractButton *button, Id id, Tone tone)
     QObject::connect(button, &QObject::destroyed, button, [button] {
         QList<Binding> &list = bindings();
         list.erase(std::remove_if(list.begin(), list.end(),
-                                  [button](const Binding &b) { return !b.button || b.button == button; }),
+                                  [button](const Binding &b) { return b.button == button; }),
                    list.end());
     });
 }
