@@ -322,6 +322,7 @@ PdfView::PdfView(QWidget *parent)
 
     setFocusPolicy(Qt::StrongFocus);
     viewport()->setAutoFillBackground(false);
+    viewport()->setMouseTracking(true);
     verticalScrollBar()->setSingleStep(40);
     horizontalScrollBar()->setSingleStep(40);
 
@@ -1311,6 +1312,13 @@ void PdfView::mouseMoveEvent(QMouseEvent *e)
             m_selThrottle.start();
         e->accept();
         return;
+    }
+    if (m_textSelectionEnabled && m_cur.id) {
+        int page = -1;
+        QPointF pt;
+        viewport()->setCursor(pointToPagePt(e->position(), page, pt) ? Qt::IBeamCursor : Qt::ArrowCursor);
+    } else {
+        viewport()->unsetCursor();
     }
     QAbstractScrollArea::mouseMoveEvent(e);
 }
