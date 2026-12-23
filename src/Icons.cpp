@@ -4,8 +4,9 @@
 
 #include <QAbstractButton>
 #include <QAction>
-#include <QLineEdit>
 #include <QHash>
+#include <QIconEngine>
+#include <QLineEdit>
 #include <QPainter>
 #include <QPixmap>
 #include <QPointer>
@@ -32,6 +33,8 @@ const char *pathFor(Id id)
     case Id::File: return "M4.5 2.5h4.5l2.5 2.5v8.5h-7zM9 2.5V5h2.5";
     case Id::Branch: return "M5 3v10M11 6.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM11 6.5c0 2.5-6 2-6 4.5";
     case Id::Check: return "M3.5 8.5l3 3 6-7";
+    case Id::Sidebar:
+        return "M2.5 3.5c0-.6.4-1 1-1h9c.6 0 1 .4 1 1v9c0 .6-.4 1-1 1h-9c-.6 0-1-.4-1-1zM6 2.5v11";
     }
     return "";
 }
@@ -47,21 +50,53 @@ QColor colorFor(Tone tone)
     return p.fgMuted;
 }
 
-QPixmap render(Id id, const QColor &color, int px, qreal dpr)
+QByteArray svgFor(Id id, const QColor &color)
 {
-    const QByteArray svg = QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" fill=\"none\" "
-                                             "stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"") +
-                           color.name().toLatin1() + QByteArrayLiteral("\"><path d=\"") + pathFor(id) +
-                           QByteArrayLiteral("\"/></svg>");
-    QPixmap pm(int(px * dpr), int(px * dpr));
-    pm.setDevicePixelRatio(dpr);
-    pm.fill(Qt::transparent);
-    QSvgRenderer r(svg);
-    QPainter painter(&pm);
-    painter.setRenderHint(QPainter::Antialiasing);
-    r.render(&painter, QRectF(0, 0, px, px));
-    return pm;
+    return QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" fill=\"none\" "
+                             "stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"") +
+           color.name().toLatin1() + QByteArrayLiteral("\"><path d=\"") + pathFor(id) +
+           QByteArrayLiteral("\"/></svg>");
 }
+
+class SvgIconEngine final : public QIconEngine {
+public:
+    explicit SvgIconEngine(QByteArray svg) : m_svg(std::move(svg)) {}
+
+    void paint(QPainter *painter, const QRect &rect, QIcon::Mode mode, QIcon::State) override
+    {
+        if (!painter || rect.isEmpty())
+            return;
+        QSvgRenderer r(m_svg);
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        if (mode == QIcon::Disabled)
+            painter->setOpacity(0.45);
+        r.render(painter, QRectF(rect));
+        painter->restore();
+    }
+
+    QPixmap pixmap(const QSize &size, QIcon::Mode mode, QIcon::State state) override
+    {
+        return scaledPixmap(size, mode, state, 1.0);
+    }
+
+    QPixmap scaledPixmap(const QSize &size, QIcon::Mode mode, QIcon::State state, qreal scale) override
+    {
+        const qreal dpr = qMax<qreal>(1.0, scale);
+        const QSize phys(qMax(1, qRound(size.width() * dpr)), qMax(1, qRound(size.height() * dpr)));
+        QPixmap pm(phys);
+        pm.setDevicePixelRatio(dpr);
+        pm.fill(Qt::transparent);
+        QPainter painter(&pm);
+        paint(&painter, QRect(QPoint(0, 0), size), mode, state);
+        return pm;
+    }
+
+    QIconEngine *clone() const override { return new SvgIconEngine(m_svg); }
+
+private:
+    QByteArray m_svg;
+};
 
 struct Binding {
     QPointer<QAbstractButton> button;
@@ -104,9 +139,7 @@ QIcon icon(Id id, Tone tone)
         return *it;
     if (cache.size() >= 128)
         cache.clear();
-    QIcon ic;
-    ic.addPixmap(render(id, color, 16, 1.0));
-    ic.addPixmap(render(id, color, 16, 2.0));
+    QIcon ic(new SvgIconEngine(svgFor(id, color)));
     cache.insert(key, ic);
     return ic;
 }

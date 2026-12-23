@@ -9,6 +9,7 @@
 #include "FocusCoordinator.h"
 #include "FormulaLibrary.h"
 #include "GitPanel.h"
+#include "Icons.h"
 #include "LanguageProfile.h"
 #include "LatexCoordinator.h"
 #include "SpellChecker.h"
@@ -364,6 +365,16 @@ void MainWindow::buildUi()
     auto *top = addToolBar(tr("Principale"));
     top->setMovable(false);
     top->setFloatable(false);
+    top->setIconSize(QSize(16, 16));
+
+    m_sidebarBtn = new QToolButton;
+    m_sidebarBtn->setCheckable(true);
+    m_sidebarBtn->setChecked(false);
+    m_sidebarBtn->setToolTip(tr("Mostra / nascondi barra laterale (Ctrl+B)"));
+    m_sidebarBtn->setAccessibleName(tr("Mostra / nascondi barra laterale"));
+    Icons::bind(m_sidebarBtn, Icons::Id::Sidebar, Icons::Tone::Normal);
+    connect(m_sidebarBtn, &QToolButton::toggled, this, &MainWindow::setSidebarVisible);
+    top->addWidget(m_sidebarBtn);
 
     m_projectBtn = new QToolButton;
     m_projectBtn->setText(tr("Nessun progetto"));
@@ -1205,6 +1216,10 @@ void MainWindow::setSidebarVisible(bool visible)
     if (visible) {
         const int total = qMax(width(), 800);
         m_outerSplit->setSizes({qBound(190, m_lastSidebarWidth, 420), qMax(400, total - m_lastSidebarWidth)});
+    }
+    if (m_sidebarBtn) {
+        QSignalBlocker b(m_sidebarBtn);
+        m_sidebarBtn->setChecked(visible);
     }
     if (m_sidebarAction) {
         QSignalBlocker b(m_sidebarAction);
