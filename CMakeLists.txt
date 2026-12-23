@@ -83,6 +83,7 @@ add_library(lesto_core STATIC
   src/MainWindow.cpp
   src/MarkdownCoordinator.cpp
   src/MarkdownPreviewPane.cpp
+  src/MemoryTrim.cpp
   src/NotificationBanners.cpp
   src/OutlinePanel.cpp
   src/PdfCoordinator.cpp

@@ -72,7 +72,9 @@ public:
     void syncTexInverseAt(int page1Based, double xPt, double yPt, const PdfWordContext &word = {});
 
     void exportPdf();
+    // Compila e salva <nome>.pdf accanto al sorgente. Chiede prima di sostituire un PDF non salvato da Lesto.
     void savePdfBesideSource();
+    void setReplaceQuestion(std::function<bool(const QString &)> ask) { m_askReplace = std::move(ask); }
     void handleErrorLinkClicked();
     LatexStatusView statusSummary() const;
     QString detailsTooltip() const;
@@ -127,4 +129,5 @@ private:
     std::optional<PendingExport> m_pendingExport;
     quint64 m_nextExportId = 1;
     QString m_exportPathOverride;
+    std::function<bool(const QString &)> m_askReplace;
 };

@@ -3,6 +3,7 @@
 #include "DocumentController.h"
 
 #include <QObject>
+#include <QPointer>
 
 #include <functional>
 
@@ -93,6 +94,7 @@ protected:
     bool eventFilter(QObject *obj, QEvent *e) override;
 
 private:
+    void removePreviewTab(QWidget *preview, QWidget *origin);
     QWidget *currentPreviewWidget() const;
     void applyPreviewShare(QWidget *preview);
     void onSplitterMoved(int handleIndex);
@@ -104,6 +106,8 @@ private:
     QWidget *m_detachedWindow = nullptr;
     bool m_pdfDetached = false;
     bool m_pdfAsTab = false;
+    QPointer<QWidget> m_pdfTabOrigin; // documento da cui l'anteprima è diventata una scheda
+    QPointer<QWidget> m_mdTabOrigin;
     bool m_mdAsTab = false;
     bool m_invertPages = false;
     bool m_autoClosedSidebarForPreview = false;

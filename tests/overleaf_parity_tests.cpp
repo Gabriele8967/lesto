@@ -1,18 +1,24 @@
 // Gesti di scrittura e di compilazione su progetti LaTeX locali.
 #include "latex_paint_probe.h"
 #include "LatexContext.h"
+#include "LatexCoordinator.h"
 #include <QMimeData>
 #include <QContextMenuEvent>
 #include <QAction>
 #include <QMenu>
 #include <QStatusBar>
+#include "EditorTabStrip.h"
 #include "FindReplaceBar.h"
+#include "MarkdownPreviewPane.h"
+#include "PdfCoordinator.h"
+#include "PdfPreviewPane.h"
 #include "LatexEditor.h"
 #include "MainWindow.h"
 #include "PdfView.h"
 #include "PreviewController.h"
 #include "SyncTex.h"
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QClipboard>
 #include <QFile>
@@ -27,6 +33,7 @@
 #include <QSettings>
 #include <QSignalSpy>
 #include <QStandardPaths>
+#include <QTabBar>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -497,6 +504,251 @@ private slots:
         QCOMPARE(line, 4);
     }
 
+    // Documento principale in una sottocartella del progetto aperto.
+    void mainInSubfolder_data()
+    {
+        QTest::addColumn<bool>("full");
+        QTest::newRow("anteprima") << false;
+        QTest::newRow("completa") << true;
+    }
+
+    void mainInSubfolder()
+    {
+        QFETCH(bool, full);
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("tesi/parti");
+        QDir(dir.path()).mkpath("comuni");
+        QVERIFY(writeFile(dir.filePath("comuni/macro.tex"), "\\newcommand{\\saluto}{Dalla radice.}\n"));
+        QVERIFY(writeFile(dir.filePath("tesi/vicino.tex"), "Accanto al documento.\n"));
+        QVERIFY(writeFile(dir.filePath("tesi/parti/uno.tex"), "Capitolo incluso.\n"));
+        const QString path = dir.filePath("tesi/main.tex");
+        // Tre modi di indicare un file: dalla cartella del documento, con \include, dalla radice del progetto.
+        QVERIFY(writeFile(path, "\\documentclass{article}\n\\begin{document}\n\\input{comuni/macro}\n\\saluto\n"
+                                "\\input{vicino}\n\\include{parti/uno}\n\\end{document}\n"));
+        MainWindow win;
+        win.openFolder(dir.path(), true);
+        openTex(win, path);
+        QCOMPARE(win.currentLatexMainRelPath(), QString("tesi/main.tex"));
+        if (full)
+            QTest::keyClick(win.editor(), Qt::Key_F5);
+        QTRY_VERIFY_WITH_TIMEOUT(win.lastResult().finishedAt > 0 &&
+                                 (!full || win.lastResult().kind == CompileResult::Full), 60000);
+        QVERIFY2(win.lastResult().ok, qPrintable(win.lastResult().failure + win.lastResult().log.right(1500)));
+        const QString text = pdfText(win.lastResult().pdfPath).simplified();
+        QVERIFY2(text.contains("Dalla radice.") && text.contains("Accanto al documento.") &&
+                 text.contains("Capitolo incluso."), qPrintable(text));
+    }
+
+    void syncTexAndErrorsFromSubfolder()
+    {
+        if (!SyncTexRunner::isAvailable())
+            QSKIP("synctex non installato");
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("tesi/parti");
+        QDir(dir.path()).mkpath("comuni");
+        const QString main = dir.filePath("tesi/main.tex");
+        const QStringList parts{dir.filePath("tesi/parti/uno.tex"), dir.filePath("comuni/due.tex")};
+        QVERIFY(writeFile(parts[0], "Capitolo incluso.\n"));
+        QVERIFY(writeFile(parts[1], "\nTesto comune.\n"));
+        QVERIFY(writeFile(main, "\\documentclass{article}\n\\begin{document}\nPrima frase.\n\n"
+                                "\\input{parti/uno}\n\n\\input{comuni/due}\n\\end{document}\n"));
+        MainWindow win;
+        win.openFolder(dir.path(), true);
+        openTex(win, main);
+        QTRY_VERIFY_WITH_TIMEOUT(win.lastResult().ok, 30000);
+        const QString pdf = win.lastResult().pdfPath, mirror = win.preview()->mirrorSrcDir();
+        for (int i = 0; i < parts.size(); ++i) {
+            SyncTexRunner tex;
+            QSignalSpy forward(&tex, &SyncTexRunner::forwardReady), inverse(&tex, &SyncTexRunner::inverseReady);
+            tex.forwardSearch(dir.path(), mirror, pdf, parts[i], i + 1, 0);
+            QTRY_COMPARE(forward.size(), 1);
+            const auto f = forward.first().first().value<SyncTexForwardResult>();
+            QVERIFY2(f.ok, qPrintable(parts[i] + ": " + f.error));
+            tex.inverseSearch(dir.path(), mirror, pdf, 1, f.pdfPointRect.center().x(), f.pdfPointRect.center().y());
+            QTRY_COMPARE(inverse.size(), 1);
+            const auto r = inverse.first().first().value<SyncTexInverseResult>();
+            QVERIFY2(r.ok, qPrintable(r.error));
+            QCOMPARE(QFileInfo(r.absSourcePath).canonicalFilePath(), QFileInfo(parts[i]).canonicalFilePath());
+            QCOMPARE(r.line1Based, i + 1);
+        }
+        // Un errore nel file comune porta al file del progetto, non alla copia privata.
+        for (const QString &part : parts) {
+            const QString other = part == parts[0] ? parts[1] : parts[0];
+            QVERIFY(writeFile(other, "Testo.\n"));
+            QVERIFY(writeFile(part, "Testo.\n\\comandoInesistente\n"));
+            const double before = win.lastResult().finishedAt;
+            win.editor()->insertAt("% modifica\n", 2, 0);
+            win.preview()->requestDraftNow();
+            QTRY_VERIFY_WITH_TIMEOUT(win.lastResult().finishedAt > before && !win.lastResult().ok, 30000);
+            auto *latex = win.findChild<LatexCoordinator *>();
+            QSignalSpy opened(latex, &LatexCoordinator::openLocationRequested);
+            latex->handleErrorLinkClicked();
+            QCOMPARE(opened.size(), 1);
+            QCOMPARE(QFileInfo(opened.first().at(0).toString()).canonicalFilePath(), QFileInfo(part).canonicalFilePath());
+            QCOMPARE(opened.first().at(1).toInt(), 2);
+            win.openFile(main, true, false);
+            QTRY_VERIFY(win.fileLoaded() && win.editor()->text().contains("documentclass"));
+        }
+    }
+
+    void previewsMoveBetweenPaneTabAndWindow()
+    {
+        QTemporaryDir dir;
+        const QString tex = dir.filePath("main.tex"), md = dir.filePath("note.md"), txt = dir.filePath("a.txt");
+        QVERIFY(writeFile(tex, simpleDoc) && writeFile(md, "# Titolo\n\nTesto.\n") && writeFile(txt, "ciao\n"));
+        MainWindow win;
+        win.openFolder(dir.path(), true);
+        openTex(win, tex);
+        auto *pane = win.findChild<PdfPreviewPane *>();
+        auto *tabs = win.findChild<EditorTabStrip *>();
+        const auto button = [](QWidget *owner, const QString &name) -> QAbstractButton * {
+            for (auto *b : owner->findChildren<QAbstractButton *>())
+                if (b->accessibleName() == name)
+                    return b;
+            return nullptr;
+        };
+        const auto open = [&](const QString &path) {
+            win.openFile(path, true, false);
+            return QTest::qWaitFor([&] { return win.editor() && win.fileLoaded() && win.activeTab()->filePath == path; });
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(win.pdfView()->hasDocument() && pane->isVisible(), 30000);
+        auto *asTab = button(pane, "Anteprima PDF come scheda"), *detach = button(pane, "Finestra separata anteprima PDF");
+        QVERIFY(asTab && detach);
+
+        // Affiancata → scheda: visibile, F5 compila anche da lì, il testo resta raggiungibile.
+        const int docs = win.tabCount();
+        asTab->click();
+        QTRY_COMPARE(tabs->currentWidget(), static_cast<QWidget *>(pane));
+        QVERIFY(pane->isVisible());
+        const double before = win.lastResult().finishedAt;
+        QTest::keyClick(&win, Qt::Key_F5);
+        QTRY_VERIFY_WITH_TIMEOUT(win.lastResult().finishedAt > before, 60000);
+        QCOMPARE(win.lastResult().kind, CompileResult::Full);
+        // Passando ad altri file la scheda resta, e l'editore non sparisce mai.
+        for (const QString &path : {txt, md, tex}) {
+            QVERIFY2(open(path), qPrintable(path));
+            QVERIFY2(win.editor()->isVisible(), qPrintable(path));
+            QVERIFY(tabs->indexOf(pane) >= 0);
+        }
+        // La × della scheda chiude solo l'anteprima; riaprendola torna affiancata.
+        win.closeTab(tabs->indexOf(pane));
+        QVERIFY(tabs->indexOf(pane) < 0 && !pane->isVisible());
+        QCOMPARE(win.editor()->isVisible(), true);
+        auto *pdf = win.findChild<PdfCoordinator *>();
+        pdf->setPreviewShownByUser(true);
+        QTRY_VERIFY(pane->isVisible() && win.editor()->isVisible());
+        QVERIFY(!asTab->isChecked());
+
+        // Finestra separata: chiuderla riaggancia l'anteprima.
+        detach->click();
+        QTRY_VERIFY(pane->isVisible() && pane->window() != &win);
+        QPointer<QWidget> window = pane->window();
+        QVERIFY(open(txt));
+        QTRY_VERIFY(!pane->isVisible());
+        QVERIFY(open(tex));
+        QTRY_VERIFY(pane->isVisible() && pane->window() == window);
+        // Dalla finestra separata direttamente alla scheda.
+        asTab->click();
+        QTRY_COMPARE(tabs->currentWidget(), static_cast<QWidget *>(pane));
+        QVERIFY(!window->isVisible() && !detach->isChecked());
+        detach->click();
+        QTRY_VERIFY(pane->window() == window && window->isVisible() && tabs->indexOf(pane) < 0);
+        window->close();
+        QTRY_VERIFY(pane->window() == &win && pane->isVisible());
+        QVERIFY(!detach->isChecked());
+
+        // Markdown come scheda, con il PDF affiancato al documento LaTeX.
+        QVERIFY(open(md));
+        auto *mdPane = win.findChild<MarkdownPreviewPane *>();
+        QTRY_VERIFY(mdPane && mdPane->isVisible());
+        button(mdPane, "Anteprima Markdown come scheda")->click();
+        QTRY_COMPARE(tabs->currentWidget(), static_cast<QWidget *>(mdPane));
+        QVERIFY(open(tex));
+        QTRY_VERIFY(pane->isVisible() && pane->window() == &win);
+        win.closeTab(tabs->indexOf(mdPane));
+        QVERIFY(tabs->indexOf(mdPane) < 0);
+        QCOMPARE(tabs->count(), docs + 2);
+
+        // Chiudere Lesto con la finestra separata aperta non la lascia orfana.
+        detach->click();
+        QTRY_VERIFY(window->isVisible());
+        QVERIFY(win.close());
+        QVERIFY(!window || !window->isVisible());
+    }
+
+    void sidebarButtonFollowsState()
+    {
+        QTemporaryDir dir;
+        QVERIFY(writeFile(dir.filePath("a.txt"), "ciao\n"));
+        MainWindow win;
+        win.openFolder(dir.path(), true);
+        openTex(win, dir.filePath("a.txt"));
+        QAbstractButton *button = nullptr;
+        for (auto *b : win.findChildren<QAbstractButton *>())
+            if (b->accessibleName() == "Mostra / nascondi barra laterale")
+                button = b;
+        QVERIFY(button);
+        for (int i = 0; i < 2; ++i) {
+            const bool shown = win.sidebarVisible();
+            QCOMPARE(button->isChecked(), shown);
+            QTest::keyClick(&win, Qt::Key_B, Qt::ControlModifier);
+            QCOMPARE(win.sidebarVisible(), !shown);
+            QCOMPARE(button->isChecked(), !shown);
+        }
+        button->click();
+        QCOMPARE(win.sidebarVisible(), button->isChecked());
+    }
+
+    void doubleClickOnTabBarOpensOneTab()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("a.txt");
+        QVERIFY(writeFile(path, "ciao\n"));
+        MainWindow win;
+        openTex(win, path);
+        auto *bar = win.findChild<QTabBar *>();
+        QVERIFY(bar);
+        QWidget *strip = bar->parentWidget();
+        const int before = win.tabCount();
+        const QPoint empty(strip->width() - 20, bar->height() / 2);
+        QWidget *target = strip->childAt(empty) ? strip->childAt(empty) : strip;
+        QTest::mouseDClick(target, Qt::LeftButton, Qt::NoModifier, target->mapFrom(strip, empty));
+        QCOMPARE(win.tabCount(), before + 1);
+    }
+
+    void savePdfAsksBeforeReplacingForeignFile()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("main.tex"), out = dir.filePath("main.pdf");
+        QVERIFY(writeFile(path, simpleDoc));
+        QVERIFY(writeFile(out, "%PDF di un'altra persona"));
+        MainWindow win;
+        openTex(win, path);
+        QTRY_VERIFY_WITH_TIMEOUT(win.lastResult().ok, 30000);
+        auto *latex = win.findChild<LatexCoordinator *>();
+        QVERIFY(latex);
+        int asked = 0;
+        bool answer = false;
+        latex->setReplaceQuestion([&](const QString &) { ++asked; return answer; });
+        const auto content = [&] { QFile f(out); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); };
+        latex->savePdfBesideSource();
+        QTest::qWait(300);
+        QCOMPARE(asked, 1);
+        QCOMPARE(content(), QByteArray("%PDF di un'altra persona"));
+        answer = true;
+        latex->savePdfBesideSource();
+        QTRY_VERIFY_WITH_TIMEOUT(content().startsWith("%PDF-1"), 60000);
+        QCOMPARE(asked, 2);
+        // Il file ora è di Lesto: i salvataggi successivi non chiedono più.
+        QTRY_VERIFY(win.preview()->state() == PreviewController::State::Idle);
+        QFile::remove(out);
+        latex->savePdfBesideSource();
+        QTRY_VERIFY_WITH_TIMEOUT(content().startsWith("%PDF-1"), 60000);
+        latex->savePdfBesideSource();
+        QTest::qWait(200);
+        QCOMPARE(asked, 2);
+    }
+
     void pdfClickLandsOnWord_data()
     {
         QTest::addColumn<QString>("word");   // parola cliccata nel PDF
@@ -530,7 +782,7 @@ private slots:
         QTemporaryDir dir;
         const QString path = dir.filePath("main.tex");
         QVERIFY(writeFile(dir.filePath("cap.tex"), "Un capitolo separato.\n"));
-        QVERIFY(writeFile(path, "\\documentclass{article}\n\\usepackage[T1]{fontenc}\n\\begin{document}\n" + body +
+        QVERIFY(writeFile(path, "\\documentclass{article}\n\\usepackage[T1]{fontenc}\n\\IfFileExists{lmodern.sty}{\\usepackage{lmodern}}{}\n\\begin{document}\n" + body +
                                     "\\input{cap}\n\\end{document}\n"));
         MainWindow win;
         win.openFolder(dir.path(), true);

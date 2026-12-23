@@ -230,7 +230,7 @@ con i pacchetti equivalenti (vedi [Compilazione per sviluppatori](#installazione
     ambigue e pacchetti che aprono file di output nel preambolo, più ripiego automatico su `pdflatex`
     standard) e compilazione completa/esportazione PDF (`F5` / `Ctrl+E`, `latexmk -norc`,
     `-no-shell-escape`).
-  - **SyncTeX bidirezionale** (un clic su una parola del PDF porta alla stessa parola nel sorgente; `Ctrl+clic` sul sorgente porta al PDF), segnalazione mappa vecchia con
+  - **SyncTeX bidirezionale** (doppio clic su una parola del PDF porta alla stessa parola nel sorgente, trascinando si seleziona il testo; `Ctrl+clic` sul sorgente porta al PDF), segnalazione mappa vecchia con
     aggiornamento e precedenza allo scorrimento manuale.
 - **Git in un solo pannello (`Ctrl+Shift+G`)**: lettura locale asincrona (`git --no-optional-locks
   status --porcelain=v2 --branch -z`), Inizializza/Clona, spunta a tre stati (con conservazione dello
@@ -403,6 +403,9 @@ e garantisce piena fedeltà tipografica.
   comunque avvicinarsi o superare i 400 ms.
 - **Memoria PSS** (`/proc/<pid>/smaps_rollup`):
   - Processo IDE con 5 sorgenti brevi aperti e PDF chiuso: **35,0 MiB** (obiettivo ≤ 180 MiB).
+  - Schermo a densità doppia (Retina), un documento LaTeX compilato 25 volte e 3 PDF da 40 pagine aperti, memoria
+    privata: massimo **162 MiB**, **73 MiB** dopo dieci secondi di riposo. Le pagine disegnate si liberano quando la
+    scheda non è visibile. Su macOS il valore di Monitoraggio Attività comprende anche i buffer della finestra.
   - Consumo aggregato con visualizzatore PDF, terminale e server di linguaggio attivi: **175,1 MiB**.
 
 ---
@@ -423,7 +426,7 @@ perdita di testo.
   - un documento composto da pochi blocchi enormi (per esempio tabelle da migliaia di righe) viene
     disegnato in un unico passaggio, con una breve pausa dell'interfaccia;
   - le immagini locali molto grandi vengono decodificate sul thread grafico.
-- **Visualizzatore PDF**: a zoom molto alto l'uso di memoria cresce sensibilmente.
+- **Visualizzatore PDF**: a zoom molto alto l'uso di memoria cresce sensibilmente finché la pagina è visibile.
 - **LSP**: le colonne delle diagnostiche possono andare perse per i file usciti dalla cache.
 - **Ricerca nel progetto senza `ripgrep`**: la ricerca di righe vuote non trova risultati (con `ripgrep`
   installato, come indicato sopra, funziona).

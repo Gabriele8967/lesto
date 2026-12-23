@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "MemoryTrim.h"
 #include "SessionManager.h"
 #include "ThemeManager.h"
 #include "TimingLog.h"
@@ -21,6 +22,7 @@
 
 int main(int argc, char **argv)
 {
+    MemoryTrim::tuneAllocator();
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("Lesto"));
     QApplication::setOrganizationName(QStringLiteral("Lesto"));

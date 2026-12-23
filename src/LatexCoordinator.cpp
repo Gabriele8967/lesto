@@ -505,7 +505,10 @@ void LatexCoordinator::onCompileResult(const CompileResult &r)
         m_errorFile.clear();
         if (!r.summary.errors.isEmpty()) {
             const LatexMessage &e = r.summary.errors.first();
-            m_errorFile = e.file.isEmpty() ? m_preview->mainRelPath() : e.file;
+            m_errorFile = e.file.isEmpty() ? m_preview->mainRelPath() : QDir::cleanPath(e.file);
+            // Un file trovato dalla radice del progetto ha il percorso della copia privata compilata.
+            if (const QString mirror = m_preview->mirrorSrcDir() + QLatin1Char('/'); m_errorFile.startsWith(mirror))
+                m_errorFile = m_errorFile.mid(mirror.size());
             m_errorLine = e.line;
             text = e.line > 0 ? tr("%1, riga %2: %3").arg(m_errorFile).arg(e.line).arg(e.message) : e.message;
             const bool sameFile = d && !d->filePath.isEmpty() &&
@@ -538,16 +541,14 @@ void LatexCoordinator::handleErrorLinkClicked()
 {
     const QString projDir = m_project ? m_project->canonicalRoot() : QString();
     if (!m_errorFile.isEmpty() && !projDir.isEmpty()) {
-        const QString target = QDir(projDir).filePath(m_errorFile);
-        if (QFileInfo::exists(target)) {
-            emit openLocationRequested(target, m_errorLine, 0);
-            return;
-        }
-        if (m_preview && !m_preview->mainRelPath().isEmpty()) {
-            const QString mainDir = QFileInfo(QDir(projDir).filePath(m_preview->mainRelPath())).absolutePath();
-            const QString relTarget = QDir(mainDir).filePath(m_errorFile);
-            if (QFileInfo::exists(relTarget)) {
-                emit openLocationRequested(relTarget, m_errorLine, 0);
+        // I percorsi del log partono dalla cartella del documento principale, altrimenti dalla radice del progetto.
+        QStringList bases{projDir};
+        if (m_preview && !m_preview->mainRelPath().isEmpty())
+            bases.prepend(QFileInfo(QDir(projDir).filePath(m_preview->mainRelPath())).absolutePath());
+        for (const QString &base : std::as_const(bases)) {
+            const QString target = QDir(base).filePath(m_errorFile);
+            if (QFileInfo::exists(target)) {
+                emit openLocationRequested(target, m_errorLine, 0);
                 return;
             }
         }
@@ -648,6 +649,24 @@ void LatexCoordinator::exportPdf()
     m_preview->requestFull(pe.requestId);
 }
 
+// PDF già salvati con «Salva PDF»: per questi non serve più chiedere conferma.
+static const QString kSavedPdfsKey = QStringLiteral("latex/savedPdfs");
+
+static QStringList savedPdfPaths()
+{
+    return QSettings().value(kSavedPdfsKey).toStringList();
+}
+
+static void rememberSavedPdf(const QString &path)
+{
+    QStringList paths = savedPdfPaths();
+    if (paths.value(0) == path)
+        return;
+    paths.removeAll(path);
+    paths.prepend(path);
+    QSettings().setValue(kSavedPdfsKey, QStringList(paths.mid(0, 200)));
+}
+
 void LatexCoordinator::savePdfBesideSource()
 {
     DocumentRecord *d = m_activeDocProvider ? m_activeDocProvider() : nullptr;
@@ -672,13 +691,24 @@ void LatexCoordinator::savePdfBesideSource()
     if (mainPath.isEmpty())
         return;
     const QFileInfo fi(mainPath);
+    const QString target = fi.absolutePath() + QLatin1Char('/') + fi.completeBaseName() + QStringLiteral(".pdf");
+    if (QFileInfo::exists(target) && !savedPdfPaths().contains(target)) {
+        const bool replace =
+            m_askReplace ? m_askReplace(target)
+                         : QMessageBox::question(m_host, tr("Sostituire il PDF?"),
+                                                 tr("%1 esiste già e non è stato salvato da Lesto. Sostituirlo?")
+                                                     .arg(QDir::toNativeSeparators(target)),
+                                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+        if (!replace)
+            return;
+    }
     PendingExport pe;
     pe.requestId = m_nextExportId++;
     pe.targetGen = m_preview->targetGen();
     pe.projectDir = m_preview->projectDir();
     pe.mainRelPath = m_preview->mainRelPath();
     pe.requestedRev = m_targetSourceRev;
-    pe.directTargetPath = fi.absolutePath() + QLatin1Char('/') + fi.completeBaseName() + QStringLiteral(".pdf");
+    pe.directTargetPath = target;
     m_pendingExport = pe;
     m_preview->requestFull(pe.requestId);
     emit statusMessage(tr("Compilazione e salvataggio PDF in %1…").arg(pe.directTargetPath), 4000);
@@ -711,6 +741,14 @@ void LatexCoordinator::finishExport(const CompileResult &r)
         QMessageBox::warning(m_host, tr("Esportazione non riuscita"), tr("Impossibile scrivere %1").arg(target));
         return;
     }
+    if (!directTarget.isEmpty()) {
+        rememberSavedPdf(target);
+        emit statusMessage(r.rev == m_targetSourceRev
+                               ? tr("PDF salvato in %1").arg(target)
+                               : tr("PDF salvato in %1, senza le modifiche fatte durante la compilazione").arg(target),
+                           5000);
+        return;
+    }
     const quint64 curRev = m_targetSourceRev;
     if (r.rev != curRev && m_exportPathOverride.isEmpty())
         QMessageBox::information(
@@ -718,7 +756,5 @@ void LatexCoordinator::finishExport(const CompileResult &r)
             tr("Il testo è cambiato durante la preparazione: il PDF esportato corrisponde alla "
                "revisione %1, non alle modifiche successive.")
                 .arg(r.rev));
-    emit statusMessage(directTarget.isEmpty() ? tr("PDF esportato in %1").arg(target)
-                                              : tr("PDF salvato in %1").arg(target),
-                       5000);
+    emit statusMessage(tr("PDF esportato in %1").arg(target), 5000);
 }

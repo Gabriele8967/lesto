@@ -87,12 +87,20 @@ public:
     QPixmap scaledPixmap(const QSize &size, QIcon::Mode mode, QIcon::State state, qreal scale) override
     {
         const qreal dpr = qMax<qreal>(1.0, scale);
+        // Qt chiede l'icona a ogni ridisegno del pulsante: l'SVG si interpreta una volta per dimensione.
+        const QString key = QStringLiteral("%1x%2@%3/%4").arg(size.width()).arg(size.height()).arg(dpr).arg(int(mode));
+        if (const auto it = m_rendered.constFind(key); it != m_rendered.constEnd())
+            return *it;
         const QSize phys(qMax(1, qRound(size.width() * dpr)), qMax(1, qRound(size.height() * dpr)));
         QPixmap pm(phys);
         pm.setDevicePixelRatio(dpr);
         pm.fill(Qt::transparent);
         QPainter painter(&pm);
         paint(&painter, QRect(QPoint(0, 0), size), mode, state);
+        painter.end();
+        if (m_rendered.size() >= 8)
+            m_rendered.clear();
+        m_rendered.insert(key, pm);
         return pm;
     }
 
@@ -100,6 +108,7 @@ public:
 
 private:
     QByteArray m_svg;
+    QHash<QString, QPixmap> m_rendered;
 };
 
 struct Binding {

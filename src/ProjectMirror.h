@@ -44,5 +44,6 @@ private:
     QString m_workDir;
     QHash<QString, Entry> m_known;        // file del progetto già copiati
     QHash<QString, QByteArray> m_overlayHash; // ultima bozza scritta per percorso
+    bool m_projectTooBig = false;
     QStringList m_dirs;
 };

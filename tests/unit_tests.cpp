@@ -120,6 +120,32 @@ private slots:
         LogSummary c = LogParser::parse(runaway, "riga uno\n$\\frac{1}{2$.\n\n\\section{Dimostrazione}\n");
         QCOMPARE(c.errors.first().line, 2);
     }
+    void mirrorOfHugeWorkspaceKeepsDocumentFolder()
+    {
+        QTemporaryDir proj, cache;
+        const auto put = [&](const QString &rel) {
+            QDir().mkpath(QFileInfo(proj.filePath(rel)).absolutePath());
+            QFile f(proj.filePath(rel));
+            QVERIFY(f.open(QIODevice::WriteOnly) && f.write("x") == 1);
+        };
+        for (int i = 0; i <= ProjectMirror::kMaxFiles; ++i)
+            put(QStringLiteral("dati/f%1.txt").arg(i));
+        put("tesi/main.tex");
+        put("tesi/parti/uno.tex");
+        const QString out = cache.path() + "/src";
+        ProjectMirror m(proj.path(), out);
+        auto st = m.sync({}, "tesi");
+        QVERIFY(st.truncated && !st.error.isEmpty());
+        QVERIFY(QFileInfo::exists(out + "/tesi/main.tex") && QFileInfo::exists(out + "/tesi/parti/uno.tex"));
+        QVERIFY(!QFileInfo::exists(out + "/dati"));
+        QVERIFY(m.directories().contains("tesi/parti"));
+        // Le compilazioni successive guardano solo la cartella del documento e vedono i file nuovi.
+        put("tesi/parti/due.tex");
+        st = m.sync({}, "tesi");
+        QCOMPARE(st.scanned, 3);
+        QVERIFY(QFileInfo::exists(out + "/tesi/parti/due.tex"));
+    }
+
     void mirror()
     {
         QTemporaryDir proj, cache;

@@ -187,6 +187,15 @@ void PdfCoordinator::setPdfDetached(bool detached)
     emit viewChanged();
 }
 
+void PdfCoordinator::removePreviewTab(QWidget *preview, QWidget *origin)
+{
+    // Dall'anteprima si torna al documento da cui era stata aperta, non alla scheda vicina.
+    if (origin && m_ui.tabStrip->currentWidget() == preview && m_ui.tabStrip->indexOf(origin) >= 0)
+        m_ui.tabStrip->setCurrentWidget(origin);
+    if (const int idx = m_ui.tabStrip->indexOf(preview); idx >= 0)
+        m_ui.tabStrip->removeTab(idx);
+}
+
 void PdfCoordinator::setPdfAsTab(bool asTab)
 {
     if (m_pdfAsTab == asTab || !m_ui.pdfPane || !m_ui.workSplit || !m_ui.tabStrip)
@@ -199,15 +208,14 @@ void PdfCoordinator::setPdfAsTab(bool asTab)
     if (asTab) {
         if (m_viewMode == ViewMode::SourceOnly)
             m_viewMode = ViewMode::Split;
+        m_pdfTabOrigin = m_ui.tabStrip->currentWidget();
         const int idx = m_ui.tabStrip->addTab(m_ui.pdfPane, tr("Anteprima PDF"));
-        m_ui.tabStrip->setTabToolTip(idx, tr("Anteprima PDF LaTeX (clicca una parola per tornare al sorgente)"));
+        m_ui.tabStrip->setTabToolTip(idx, tr("Anteprima PDF LaTeX (doppio clic su una parola per tornare al sorgente)"));
         if (m_ui.editorArea)
             m_ui.editorArea->show();
         m_ui.tabStrip->setCurrentIndex(idx);
     } else {
-        const int idx = m_ui.tabStrip->indexOf(m_ui.pdfPane);
-        if (idx >= 0)
-            m_ui.tabStrip->removeTab(idx);
+        removePreviewTab(m_ui.pdfPane, m_pdfTabOrigin);
         m_ui.workSplit->addWidget(m_ui.pdfPane);
         setViewMode(m_viewMode);
     }
@@ -227,15 +235,14 @@ void PdfCoordinator::setMarkdownAsTab(bool asTab)
     if (asTab) {
         if (m_viewMode == ViewMode::SourceOnly)
             m_viewMode = ViewMode::Split;
+        m_mdTabOrigin = m_ui.tabStrip->currentWidget();
         const int idx = m_ui.tabStrip->addTab(mp, tr("Anteprima Markdown"));
         m_ui.tabStrip->setTabToolTip(idx, tr("Anteprima Markdown a schermo intero"));
         if (m_ui.editorArea)
             m_ui.editorArea->show();
         m_ui.tabStrip->setCurrentIndex(idx);
     } else {
-        const int idx = m_ui.tabStrip->indexOf(mp);
-        if (idx >= 0)
-            m_ui.tabStrip->removeTab(idx);
+        removePreviewTab(mp, m_mdTabOrigin);
         m_ui.workSplit->addWidget(mp);
         setViewMode(m_viewMode);
     }

@@ -19,7 +19,7 @@ jobs:
             libgl-dev libxkbcommon-dev \
             texlive-latex-base texlive-latex-recommended \
             texlive-fonts-recommended texlive-lang-italian \
-            texlive-binaries latexmk
+            texlive-binaries latexmk lmodern
       - name: Compilazione
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -58,7 +58,7 @@ jobs:
           brew install --cask basictex
           export PATH="/Library/TeX/texbin:$PATH"
           sudo tlmgr update --self || true
-          sudo tlmgr install latexmk babel-italian hyphen-italian ec
+          sudo tlmgr install latexmk babel-italian hyphen-italian ec lm
           echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
       - name: Compilazione
         run: |

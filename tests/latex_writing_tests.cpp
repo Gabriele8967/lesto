@@ -401,6 +401,63 @@ private slots:
     }
 
     // Solo i contorni grigi accanto al bianco diventano più scuri; colori e interni restano identici.
+    void flattenOnWhiteMatchesPainter()
+    {
+        QImage page(64, 64, QImage::Format_ARGB32_Premultiplied);
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x)
+                page.setPixel(x, y, qPremultiply(qRgba(x * 4, y * 4, (x * y) % 256, (x * 7 + y * 13) % 256)));
+        QImage expected(page.size(), QImage::Format_RGB32);
+        expected.fill(Qt::white);
+        QPainter(&expected).drawImage(0, 0, page);
+        const QImage flat = flattenOnWhite(page);
+        QCOMPARE(flat.format(), QImage::Format_RGB32);
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x) {
+                const QRgb a = flat.pixel(x, y), b = expected.pixel(x, y);
+                QVERIFY2(qAbs(qRed(a) - qRed(b)) <= 1 && qAbs(qGreen(a) - qGreen(b)) <= 1 && qAbs(qBlue(a) - qBlue(b)) <= 1,
+                         qPrintable(QString("%1,%2: %3 %4").arg(x).arg(y).arg(a, 0, 16).arg(b, 0, 16)));
+            }
+    }
+
+    void idlePdfReleasesPages()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("doc.pdf");
+        {
+            QPdfWriter pdf(path);
+            QPainter p(&pdf);
+            for (int i = 0; i < 12; ++i) {
+                if (i)
+                    pdf.newPage();
+                p.drawText(500, 900, QString("Pagina %1").arg(i));
+            }
+        }
+        PdfView view;
+        view.resize(700, 600);
+        view.show();
+        view.showRevision(path, 1, 0);
+        QTRY_VERIFY(view.hasDocument() && view.visiblePagesReady());
+        auto *bar = view.verticalScrollBar();
+        for (int i = 0; i <= 12; ++i) {
+            bar->setValue(bar->maximum() * i / 12);
+            QTRY_VERIFY(view.visiblePagesReady());
+        }
+        bar->setValue(bar->maximum() / 2);
+        QTRY_VERIFY(view.visiblePagesReady());
+        QTest::qWait(100); // pagine vicine
+        const qint64 scrolled = view.cachedImageBytes();
+        view.trimIdleImages();
+        QVERIFY(view.visiblePagesReady());
+        QVERIFY2(view.cachedImageBytes() < scrolled / 2,
+                 qPrintable(QString("%1 di %2").arg(view.cachedImageBytes()).arg(scrolled)));
+        view.hide();
+        view.trimIdleImages();
+        QCOMPARE(view.cachedImageBytes(), 0);
+        view.show();
+        QTRY_VERIFY_WITH_TIMEOUT(view.visiblePagesReady(), 1000);
+    }
+
     void strengthenTouchesOnlyTextEdges()
     {
         QImage img(20, 20, QImage::Format_RGB32);

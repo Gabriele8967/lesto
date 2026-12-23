@@ -29,6 +29,9 @@ struct PdfSearchHit {
 // restano leggibili alle risoluzioni normali. Colori, sfondi e interno delle figure non cambiano.
 void strengthenTextEdges(QImage &page);
 
+// Pagina opaca (RGB32) su fondo bianco, sul posto: una seconda copia costerebbe 10-15 MB su uno schermo Retina.
+QImage flattenOnWhite(QImage page);
+
 // Lavoratore che apre i PDF, disegna le pagine, cerca testo ed estrae selezioni fuori dal thread grafico.
 class PdfRenderWorker : public QObject {
     Q_OBJECT
@@ -46,6 +49,7 @@ public slots:
     void selectText(int docId, quint64 selGen, int page, QPointF startPt, QPointF endPt);
     void selectAllOnPage(int docId, quint64 selGen, int page);
     void close(int docId);
+    void releaseMemory();
 
 signals:
     void opened(int docId, const QVector<QSizeF> &pointSizes, const QString &error, bool passwordRequired, double ms);
@@ -94,6 +98,8 @@ public:
     bool hasSelection() const { return !m_selectedText.isEmpty(); }
     QString selectedText() const { return m_selectedText; }
     void copySelection();
+    // Libera le pagine disegnate che non servono: tutte se la vista è nascosta, quelle lontane se è ferma.
+    void trimIdleImages();
     void selectAllOnPage(int page0 = -1);
     void clearSelection();
 
@@ -152,6 +158,8 @@ signals:
 protected:
     void paintEvent(QPaintEvent *) override;
     void resizeEvent(QResizeEvent *) override;
+    void hideEvent(QHideEvent *) override;
+    void showEvent(QShowEvent *) override;
     void scrollContentsBy(int dx, int dy) override;
     bool viewportEvent(QEvent *) override;
     void wheelEvent(QWheelEvent *) override;
@@ -204,6 +212,7 @@ private:
     void maybeSwap();
     void evict();
     void pruneOffscreenStaleImages();
+    void scheduleTrim();
     void insertDocImage(Doc &doc, int page, const QImage &image);
     void removeDocImage(Doc &doc, int page);
     void clearDocInvertedImages(Doc &doc);
@@ -269,6 +278,10 @@ private:
     bool m_manualScrollRecently = false;
     QTimer m_manualScrollTimer;
 
+    QTimer m_trimTimer; // libera le pagine che non servono quando l'anteprima è ferma o nascosta
+
     static constexpr int kGap = 12;
+    static constexpr int kIdleTrimMs = 3000;
+    static constexpr int kHiddenTrimMs = 10000;
     static constexpr qint64 kMemoryBudget = 48ll * 1024 * 1024;
 };

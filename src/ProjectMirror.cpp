@@ -51,97 +51,61 @@ ProjectMirror::Stats ProjectMirror::sync(const QHash<QString, QByteArray> &overl
     // 1) Elenca i file del progetto, con un tetto per evitare di copiare la home intera.
     QHash<QString, QFileInfo> files;
     QStringList dirs;
-    qint64 total = 0;
-    QStringList pending{m_projectDir};
-    while (!pending.isEmpty() && !st.truncated) {
-        const QString dir = pending.takeFirst();
-        QDirIterator di(dir, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden);
-        while (di.hasNext()) {
-            di.next();
-            QFileInfo fi = di.fileInfo();
-            if (fi.isSymLink() && !fi.exists())
-                continue;
-            const QString rel = QDir(m_projectDir).relativeFilePath(fi.absoluteFilePath());
-            if (fi.isDir()) {
-                if (!isExcludedName(fi.fileName(), true)) {
-                    pending << fi.absoluteFilePath();
-                    dirs << rel;
-                }
-                continue;
-            }
-            if (isExcludedName(fi.fileName(), false))
-                continue;
-            ++st.scanned;
-            total += fi.size();
-            if (st.scanned > kMaxFiles || total > kMaxBytes) {
-                st.truncated = true;
-                break;
-            }
-            files.insert(rel, fi);
-        }
-    }
-    if (st.truncated) {
-        // Ripiega sulla sottocartella del documento principale (se diversa dalla radice),
-        // altrimenti sui soli file nella radice del progetto.
+    const QDir project(m_projectDir);
+    // Falso se la cartella supera i limiti.
+    const auto scan = [&](const QString &root) {
         files.clear();
         dirs.clear();
-        const QString cleanFocus = QDir::cleanPath(focusRelDir);
-        const bool hasSubdirFocus = !cleanFocus.isEmpty() && cleanFocus != QLatin1String(".") &&
-                                    !cleanFocus.startsWith(QLatin1String(".."));
-        const QString focusAbs = hasSubdirFocus ? QDir(m_projectDir).filePath(cleanFocus) : QString();
-        bool focusTruncated = false;
-        if (hasSubdirFocus && QFileInfo(focusAbs).isDir()) {
-            int subScanned = 0;
-            qint64 subTotal = 0;
-            QStringList subPending{focusAbs};
-            dirs << cleanFocus;
-            while (!subPending.isEmpty() && !focusTruncated) {
-                const QString d = subPending.takeFirst();
-                QDirIterator di(d, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden);
-                while (di.hasNext()) {
-                    di.next();
-                    QFileInfo fi = di.fileInfo();
-                    if (fi.isSymLink() && !fi.exists())
-                        continue;
-                    const QString rel = QDir(m_projectDir).relativeFilePath(fi.absoluteFilePath());
-                    if (fi.isDir()) {
-                        if (!isExcludedName(fi.fileName(), true)) {
-                            subPending << fi.absoluteFilePath();
-                            dirs << rel;
-                        }
-                        continue;
+        int count = 0;
+        qint64 total = 0;
+        QStringList pending{root};
+        while (!pending.isEmpty()) {
+            QDirIterator di(pending.takeFirst(), QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden);
+            while (di.hasNext()) {
+                di.next();
+                const QFileInfo fi = di.fileInfo();
+                if (fi.isSymLink() && !fi.exists())
+                    continue;
+                const QString rel = project.relativeFilePath(fi.absoluteFilePath());
+                if (fi.isDir()) {
+                    if (!isExcludedName(fi.fileName(), true)) {
+                        pending << fi.absoluteFilePath();
+                        dirs << rel;
                     }
-                    if (isExcludedName(fi.fileName(), false))
-                        continue;
-                    ++subScanned;
-                    subTotal += fi.size();
-                    if (subScanned > kMaxFiles || subTotal > kMaxBytes) {
-                        focusTruncated = true;
-                        break;
-                    }
-                    files.insert(rel, fi);
+                    continue;
                 }
-            }
-            if (focusTruncated) {
-                files.clear();
-                dirs.clear();
-                dirs << cleanFocus;
-                QDir fdir(focusAbs);
-                for (const QFileInfo &fi : fdir.entryInfoList(QDir::Files)) {
-                    if (!isExcludedName(fi.fileName(), false) && fi.size() < 64 * 1024 * 1024)
-                        files.insert(QDir(m_projectDir).relativeFilePath(fi.absoluteFilePath()), fi);
-                }
-            }
-        } else {
-            QDir top(m_projectDir);
-            for (const QFileInfo &fi : top.entryInfoList(QDir::Files)) {
-                if (!isExcludedName(fi.fileName(), false) && fi.size() < 64 * 1024 * 1024)
-                    files.insert(fi.fileName(), fi);
+                if (isExcludedName(fi.fileName(), false))
+                    continue;
+                ++st.scanned;
+                total += fi.size();
+                if (++count > kMaxFiles || total > kMaxBytes)
+                    return false;
+                files.insert(rel, fi);
             }
         }
-        st.error = hasSubdirFocus && !focusTruncated
-                       ? QStringLiteral("Cartella progetto troppo grande: copiata solo la cartella del documento")
-                       : QStringLiteral("Cartella troppo grande: copiati solo i file accanto al documento");
+        return true;
+    };
+
+    const QString focus = QDir::cleanPath(focusRelDir);
+    const bool hasFocus = !focus.isEmpty() && focus != QLatin1String(".") && !focus.startsWith(QLatin1String("..")) &&
+                          QFileInfo(project.filePath(focus)).isDir();
+    // Un progetto oltre i limiti non si riesamina tutto a ogni compilazione.
+    if (m_projectTooBig || !scan(m_projectDir)) {
+        m_projectTooBig = true;
+        st.truncated = true;
+        if (hasFocus && scan(project.filePath(focus))) {
+            dirs.prepend(focus);
+            st.error = QStringLiteral("Cartella progetto troppo grande: copiata solo la cartella del documento");
+        } else {
+            // Solo i file accanto al documento.
+            files.clear();
+            dirs = hasFocus ? QStringList{focus} : QStringList{};
+            for (const QFileInfo &fi : QDir(hasFocus ? project.filePath(focus) : m_projectDir).entryInfoList(QDir::Files)) {
+                if (!isExcludedName(fi.fileName(), false) && fi.size() < 64 * 1024 * 1024)
+                    files.insert(project.relativeFilePath(fi.absoluteFilePath()), fi);
+            }
+            st.error = QStringLiteral("Cartella troppo grande: copiati solo i file accanto al documento");
+        }
     }
     m_dirs = dirs;
 

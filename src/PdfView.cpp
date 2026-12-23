@@ -1,4 +1,5 @@
 #include "PdfView.h"
+#include "MemoryTrim.h"
 
 #include "Clock.h"
 #include "ThemeManager.h"
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <tuple>
 
 Q_DECLARE_METATYPE(QVector<PdfSearchHit>)
 Q_DECLARE_METATYPE(std::shared_ptr<std::atomic<bool>>)
@@ -112,6 +114,23 @@ void strengthenTextEdges(QImage &page)
     }
 }
 
+QImage flattenOnWhite(QImage page)
+{
+    if (page.format() != QImage::Format_ARGB32_Premultiplied)
+        page = std::move(page).convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    const int w = page.width(), h = page.height();
+    for (int y = 0; y < h; ++y) {
+        auto *row = reinterpret_cast<QRgb *>(page.scanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const QRgb c = row[x];
+            // Colori già moltiplicati per l'opacità: sul bianco si aggiunge a ogni canale quanto manca.
+            row[x] = c + (255u - (c >> 24)) * 0x01010101u;
+        }
+    }
+    page.reinterpretAsFormat(QImage::Format_RGB32);
+    return page;
+}
+
 void PdfRenderWorker::render(int docId, int page, QSize pixelSize, quint64 generation)
 {
     if ((m_abortAll && m_abortAll->load(std::memory_order_relaxed)) ||
@@ -126,13 +145,8 @@ void PdfRenderWorker::render(int docId, int page, QSize pixelSize, quint64 gener
     QImage img = doc->render(page, pixelSize, opts);
     if (!img.isNull()) {
         // Pagina già opaca su bianco: il thread grafico la copia soltanto, senza fusione dei colori.
-        QImage opaque(img.size(), QImage::Format_RGB32);
-        opaque.fill(Qt::white);
-        QPainter p(&opaque);
-        p.drawImage(0, 0, img);
-        p.end();
-        strengthenTextEdges(opaque);
-        img = opaque;
+        img = flattenOnWhite(std::move(img));
+        strengthenTextEdges(img);
     }
     emit rendered(docId, page, img, generation, Clock::nowMs() - t0);
 }
@@ -305,6 +319,11 @@ void PdfRenderWorker::close(int docId)
     delete m_docs.take(docId);
 }
 
+void PdfRenderWorker::releaseMemory()
+{
+    MemoryTrim::releaseUnused();
+}
+
 // ---------------------------------------------------------------- vista
 
 PdfView::PdfView(QWidget *parent)
@@ -334,6 +353,9 @@ PdfView::PdfView(QWidget *parent)
 
     m_manualScrollTimer.setSingleShot(true);
     connect(&m_manualScrollTimer, &QTimer::timeout, this, [this] { m_manualScrollRecently = false; });
+
+    m_trimTimer.setSingleShot(true);
+    connect(&m_trimTimer, &QTimer::timeout, this, &PdfView::trimIdleImages);
 
     m_selThrottle.setSingleShot(true);
     m_selThrottle.setInterval(25);
@@ -555,6 +577,7 @@ void PdfView::onRendered(int docId, int page, const QImage &image, quint64 gener
         return;
     d->inflight.remove(page);
     insertDocImage(*d, page, image);
+    scheduleTrim();
     if (d == &m_cur) {
         evict();
         viewport()->update();
@@ -783,6 +806,42 @@ void PdfView::evict()
             break;
         removeDocImage(m_cur, p);
     }
+}
+
+void PdfView::scheduleTrim()
+{
+    m_trimTimer.start(isVisible() ? kIdleTrimMs : kHiddenTrimMs);
+}
+
+void PdfView::trimIdleImages()
+{
+    // Anteprima nascosta o scheda in secondo piano: nessuna pagina serve, si ridisegnano in pochi millisecondi.
+    // Anteprima ferma: bastano le pagine visibili e le vicine, già pronte per lo scorrimento.
+    int first = 0, last = -1;
+    if (isVisible()) {
+        std::tie(first, last) = visibleRange(m_cur, verticalScrollBar()->value());
+        --first;
+        ++last;
+    }
+    const QList<int> pages = m_cur.images.keys();
+    for (int p : pages) {
+        if (p < first || p > last)
+            removeDocImage(m_cur, p);
+    }
+    QMetaObject::invokeMethod(m_worker, "releaseMemory", Qt::QueuedConnection);
+}
+
+void PdfView::hideEvent(QHideEvent *e)
+{
+    QAbstractScrollArea::hideEvent(e);
+    scheduleTrim();
+}
+
+void PdfView::showEvent(QShowEvent *e)
+{
+    QAbstractScrollArea::showEvent(e);
+    requestPages(m_cur, true);
+    scheduleTrim();
 }
 
 void PdfView::pruneOffscreenStaleImages()
@@ -1208,6 +1267,7 @@ void PdfView::scrollContentsBy(int dx, int dy)
     requestPages(m_cur, true);
     if (m_next)
         requestPages(*m_next, false);
+    scheduleTrim();
     viewport()->update();
 }
 
@@ -1397,7 +1457,7 @@ void PdfView::contextMenuEvent(QContextMenuEvent *e)
     copyAct->setEnabled(!m_selectedText.isEmpty());
 
     if (m_textSelectionEnabled) {
-        QAction *selAllAct = menu.addAction(tr("Seleziona tutto"), this,
+        QAction *selAllAct = menu.addAction(tr("Seleziona tutta la pagina"), this,
                                             [this, targetPage = onPage ? page : -1] { selectAllOnPage(targetPage); });
         selAllAct->setShortcut(QKeySequence::SelectAll);
     }

@@ -81,6 +81,24 @@ QString resolveFlsPath(const QString &pwd, const QString &rawPath)
     return canon.isEmpty() ? QDir::cleanPath(fi.absoluteFilePath()) : canon;
 }
 
+// Si compila dalla cartella del documento principale; i file indicati a partire dalla radice del progetto
+// (per esempio \input{capitoli/uno} con il documento in tesi/) si trovano lo stesso.
+QProcessEnvironment texEnvironment(const QString &workDir, const QString &mirrorRoot)
+{
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    if (QDir::cleanPath(workDir) == QDir::cleanPath(mirrorRoot))
+        return env;
+    const QChar sep = QDir::listSeparator();
+    for (const char *name : {"TEXINPUTS", "BIBINPUTS", "BSTINPUTS"}) {
+        const QString key = QString::fromLatin1(name);
+        // Il separatore finale mantiene le cartelle predefinite di TeX.
+        env.insert(key, QStringLiteral(".") + sep + mirrorRoot + sep + env.value(key));
+    }
+    // Quei file compaiono nel log col percorso intero: senza questo TeX lo spezza a 79 caratteri.
+    env.insert(QStringLiteral("max_print_line"), QStringLiteral("1000"));
+    return env;
+}
+
 struct FlsBuildResult {
     bool ok = false;
     bool hardReject = false; // true se ha aperto file di output imprevisti (es. imakeidx, minitoc)
@@ -473,7 +491,8 @@ void PreviewController::schedulePreambleFormatBuild(const QString &hash, const Q
     m_buildingPreambleHashes.insert(hash);
     auto *p = new QProcess(this);
     m_fmtBuildProc = p;
-    p->setWorkingDirectory(compileWorkDir.isEmpty() ? mirrorSrc : compileWorkDir);
+    p->setWorkingDirectory(compileWorkDir);
+    p->setProcessEnvironment(texEnvironment(compileWorkDir, mirrorSrc));
     p->setProgram(pdflatex);
     p->setArguments({QStringLiteral("-ini"), QStringLiteral("-recorder"), QStringLiteral("-no-shell-escape"),
                      QStringLiteral("-interaction=nonstopmode"), QStringLiteral("-halt-on-error"),
@@ -927,8 +946,14 @@ void PreviewController::startNext()
         SyncOut out;
         out.stats = mirror->sync(overlays, QFileInfo(mainRel).path());
         QDir().mkpath(outDir);
-        for (const QString &d : mirror->directories())
+        // \include scrive <cartella>/<file>.aux: servono le sottocartelle viste dal documento principale.
+        const QString mainDir = QFileInfo(mainRel).path();
+        const QString prefix = mainDir == QLatin1String(".") ? QString() : mainDir + '/';
+        for (const QString &d : mirror->directories()) {
             QDir().mkpath(outDir + '/' + d);
+            if (!prefix.isEmpty() && d.startsWith(prefix))
+                QDir().mkpath(outDir + '/' + d.mid(prefix.size()));
+        }
 
         // Convalida manifest -recorder DOPO la sincronizzazione del mirror (include disk + schede non salvate!).
         if (eligibleForFmt) {
@@ -972,9 +997,7 @@ void PreviewController::launchProcess()
     // #22: prefissa `./` al nome file così file inizianti con `-` (es. `-appunti.tex` o `-pdflatex=...`)
     // non vengono mai interpretati come opzioni da latexmk o pdflatex!
     const QString safeMainRel =
-        (!mainBaseFile.isEmpty() && !mainBaseFile.startsWith(QLatin1Char('/')) && !mainBaseFile.startsWith(QLatin1String("./")))
-            ? (QStringLiteral("./") + mainBaseFile)
-            : mainBaseFile;
+        mainBaseFile.isEmpty() ? mainBaseFile : QStringLiteral("./") + mainBaseFile;
     QStringList args;
     // Nessuno shell escape e nessun file di configurazione del progetto.
     const QStringList common{"-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-synctex=1"};
@@ -992,7 +1015,8 @@ void PreviewController::launchProcess()
 
     auto *p = new QProcess(this);
     a.process = p;
-    p->setWorkingDirectory(compileWorkDir.isEmpty() ? mirrorSrc : compileWorkDir);
+    p->setWorkingDirectory(compileWorkDir);
+    p->setProcessEnvironment(texEnvironment(compileWorkDir, mirrorSrc));
     p->setProgram(exe);
     p->setArguments(args);
     p->setStandardInputFile(QProcess::nullDevice());
