@@ -68,6 +68,7 @@ add_library(lesto_core STATIC
   src/FormulaLibrary.cpp
   src/FormulaPalette.cpp
   src/Icons.cpp
+  src/ImageDocumentTab.cpp
   src/GitClient.cpp
   src/GitPanel.cpp
   src/LanguageDetector.cpp
