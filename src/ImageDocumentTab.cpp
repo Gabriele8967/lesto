@@ -13,6 +13,7 @@
 #include <QMouseEvent>
 #include <QNativeGestureEvent>
 #include <QPainter>
+#include <QPaintEvent>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -54,7 +55,7 @@ public:
     }
 
 protected:
-    void paintEvent(QPaintEvent *) override
+    void paintEvent(QPaintEvent *e) override
     {
         QPainter p(this);
         const ThemePalette &pal = ThemeManager::instance().palette();
@@ -76,21 +77,22 @@ protected:
             constexpr int tile = 10;
             p.save();
             p.setClipRect(target);
-            p.fillRect(target, c1);
-            for (int ty = target.top(); ty < target.bottom(); ty += tile) {
-                const int row = (ty - target.top()) / tile;
-                for (int tx = target.left() + (row % 2) * tile; tx < target.right(); tx += tile * 2)
-                    p.fillRect(QRect(tx, ty, tile, tile), c2);
+            // Solo la parte visibile: a zoom alto l'immagine intera avrebbe milioni di riquadri.
+            const QRect vis = target.intersected(e->rect());
+            p.fillRect(vis, c1);
+            const int firstRow = (vis.top() - target.top()) / tile;
+            const int firstCol = (vis.left() - target.left()) / tile;
+            for (int row = firstRow; target.top() + row * tile <= vis.bottom(); ++row) {
+                for (int col = firstCol + ((firstCol + row) % 2 == 0 ? 0 : 1);
+                     target.left() + col * tile <= vis.right(); col += 2)
+                    p.fillRect(QRect(target.left() + col * tile, target.top() + row * tile, tile, tile), c2);
             }
             p.restore();
         }
 
         if (m_owner->m_isSvg) {
-            QSvgRenderer svg(m_owner->m_svgBytes);
-            if (svg.isValid()) {
-                p.setRenderHint(QPainter::Antialiasing, true);
-                svg.render(&p, QRectF(target));
-            }
+            p.setRenderHint(QPainter::Antialiasing, true);
+            m_owner->m_svg->render(&p, QRectF(target));
         } else {
             p.setRenderHint(QPainter::SmoothPixmapTransform, m_owner->m_zoom <= 3.0);
             p.drawImage(target, m_owner->m_image);
@@ -159,8 +161,8 @@ ImageDocumentTab::ImageDocumentTab(const QString &filePath, QWidget *parent)
     tb->addWidget(m_infoLabel);
 
     m_openAsTextBtn = new QToolButton;
-    m_openAsTextBtn->setText(tr("Apri come testo"));
-    m_openAsTextBtn->setToolTip(tr("Apri il sorgente testuale (sola lettura)"));
+    m_openAsTextBtn->setText(tr("Modifica sorgente"));
+    m_openAsTextBtn->setToolTip(tr("Apri il sorgente SVG nell'editor"));
     m_openAsTextBtn->hide();
     connect(m_openAsTextBtn, &QToolButton::clicked, this, &ImageDocumentTab::openAsReadOnlyTextRequested);
     tb->addWidget(m_openAsTextBtn);
@@ -279,7 +281,8 @@ void ImageDocumentTab::reloadFromDisk()
     m_loaded = false;
     m_isSvg = false;
     m_image = QImage();
-    m_svgBytes.clear();
+    delete m_svg;
+    m_svg = nullptr;
     m_imageSize = QSize();
     m_formatLabel.clear();
     m_lastError.clear();
@@ -300,13 +303,11 @@ void ImageDocumentTab::reloadFromDisk()
     if (ext == QLatin1String("svg")) {
         QFile f(m_filePath);
         if (f.open(QIODevice::ReadOnly)) {
-            const QByteArray bytes = f.readAll();
-            QSvgRenderer svg(bytes);
-            if (svg.isValid()) {
-                m_svgBytes = bytes;
+            m_svg = new QSvgRenderer(f.readAll(), this);
+            if (m_svg->isValid()) {
                 m_isSvg = true;
                 m_loaded = true;
-                m_imageSize = svg.defaultSize();
+                m_imageSize = m_svg->defaultSize();
                 if (m_imageSize.isEmpty())
                     m_imageSize = QSize(256, 256);
                 m_formatLabel = QStringLiteral("SVG");
@@ -341,6 +342,8 @@ void ImageDocumentTab::reloadFromDisk()
             m_zoom = computeFitZoom();
     } else {
         m_errorLabel->setText(m_lastError);
+        m_errorOpenTextBtn->setText(ext == QLatin1String("svg") ? tr("Modifica sorgente")
+                                                               : tr("Apri comunque come testo (sola lettura)"));
         m_errorBar->show();
     }
     updateCanvasSize();

@@ -1188,6 +1188,9 @@ int DocumentController::recoverDrafts(const QString &projectFilter,
             const DocumentId existingId = findByCanonicalPath(canonDraftFile);
             if (existingId != 0) {
                 DocumentRecord *existing = record(existingId);
+                // Bozza di un SVG riaperto come immagine: torna al sorgente, così la bozza resta legata al file.
+                if (existing && existing->kind == DocumentKind::Image && isKnownTextFileName(canonDraftFile))
+                    openBinaryAsReadOnlyText(existingId);
                 // CRITICO: riutilizza la scheda esistente SOLO se è pulita o ancora in caricamento!
                 // Se ha già modifiche non salvate o una bozza recuperata, apri una copia di recupero distinta
                 // così non si perdono MAI modifiche già presenti nell'editor!
@@ -1412,21 +1415,31 @@ void DocumentController::convertTextTabToBinary(DocumentId id, qint64 fileSizeBy
 bool DocumentController::openBinaryAsReadOnlyText(DocumentId id)
 {
     DocumentRecord *r = record(id);
-    if (!r || (r->kind != DocumentKind::Binary && r->kind != DocumentKind::Pdf) || r->filePath.isEmpty())
+    if (!r || r->kind == DocumentKind::Text || r->filePath.isEmpty())
         return false;
+
+    // Un SVG è testo: il sorgente resta modificabile e salvabile. Tutto il resto è in sola lettura.
+    const bool editable = r->kind == DocumentKind::Image && isKnownTextFileName(r->filePath);
+    QString langId = QStringLiteral("text");
+    if (editable) {
+        if (const LanguageProfile *prof = LanguageRegistry::instance().detectForFile(r->filePath))
+            langId = prof->id;
+        if (r->draftId.isEmpty())
+            r->draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    }
 
     QWidget *oldWidget = r->customWidget.data();
     auto *ed = new LatexEditor;
-    ed->setLanguage(QStringLiteral("text"));
-    ed->setReadOnly(true);
+    ed->setLanguage(langId);
+    ed->setReadOnly(true); // fino al termine della lettura asincrona
 
     if (oldWidget)
         m_widgetToId.remove(oldWidget);
     r->customWidget = nullptr;
     r->editor = ed;
     r->kind = DocumentKind::Text;
-    r->forceReadOnly = true;
-    r->languageId = QStringLiteral("text");
+    r->forceReadOnly = !editable;
+    r->languageId = langId;
     r->loadState = LoadState::Loading;
     ++r->loadGen;
     wireEditor(r);

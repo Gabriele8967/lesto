@@ -10,6 +10,7 @@
 class QLabel;
 class QPushButton;
 class QScrollArea;
+class QSvgRenderer;
 class QToolButton;
 
 // Scheda standalone per visualizzare immagini (PNG, JPG, WebP, GIF, BMP, TIFF, SVG, ecc.):
@@ -67,7 +68,7 @@ private:
     double m_zoom = 1.0;
     QSize m_imageSize;
     QImage m_image;
-    QByteArray m_svgBytes;
+    QSvgRenderer *m_svg = nullptr; // figlio della scheda, analizzato una sola volta per caricamento
 
     QWidget *m_toolbar = nullptr;
     QToolButton *m_zoomOutBtn = nullptr;

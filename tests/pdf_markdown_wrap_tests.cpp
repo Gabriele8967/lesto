@@ -953,6 +953,27 @@ private slots:
         QVERIFY(badTab != nullptr);
         QVERIFY(!badTab->hasImage());
         QVERIFY(!badTab->lastError().isEmpty());
+
+        // 4) Il PNG corrotto si apre davvero come testo, in sola lettura
+        emit badTab->openAsReadOnlyTextRequested();
+        QTRY_VERIFY(win.editor() && win.activeTab()->loadState == LoadState::Ready);
+        QCOMPARE(win.activeTab()->kind, DocumentKind::Text);
+        QVERIFY(win.activeTab()->forceReadOnly && win.editor()->isReadOnly());
+
+        // 5) Il sorgente SVG si modifica e si salva
+        win.openFile(svgPath, true, false);
+        svgTab = qobject_cast<ImageDocumentTab *>(win.activeTab()->customWidget.data());
+        QVERIFY(svgTab != nullptr);
+        emit svgTab->openAsReadOnlyTextRequested();
+        QTRY_VERIFY(win.editor() && win.activeTab()->loadState == LoadState::Ready);
+        QCOMPARE(win.activeTab()->languageId, QStringLiteral("xml"));
+        QVERIFY(!win.editor()->isReadOnly());
+        QVERIFY(!win.activeTab()->draftId.isEmpty());
+        win.editor()->append(QStringLiteral("<!-- modificato -->\n"));
+        QVERIFY(win.saveTab(win.activeTabIndex(), false));
+        QFile saved(svgPath);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QVERIFY(saved.readAll().endsWith("<!-- modificato -->\n"));
     }
 };
 

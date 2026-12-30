@@ -425,6 +425,39 @@ private slots:
         QVERIFY2(sawA && sawB, "Una delle due bozze dello stesso file è andata persa nel recupero!");
     }
 
+    // Un SVG si apre come immagine: la bozza del suo sorgente deve tornare nella stessa scheda, legata al file.
+    void draft10b_svgDraftReturnsToItsImageTab()
+    {
+        SessionManager::clearAllDrafts();
+        QTemporaryDir proj;
+        const QString file = proj.path() + "/schema.svg";
+        writeBytes(file, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>\n");
+        const QString canonFile = QFileInfo(file).canonicalFilePath();
+
+        RecoveredDraft d;
+        d.instanceId = QStringLiteral("inst-99999996-deadS");
+        d.draftId = QStringLiteral("draft-10-S");
+        d.filePath = canonFile;
+        d.languageId = QStringLiteral("xml");
+        d.content = "<svg><!-- BOZZA_SVG --></svg>\n";
+        SessionManager::saveDraft(d);
+
+        DocumentController docs(QStringLiteral("inst-prova-svg"));
+        const DocumentId id = docs.openFile(0, QString(), file, QString());
+        QCOMPARE(docs.record(id)->kind, DocumentKind::Image);
+        docs.recoverDrafts(QString(), canonFile, 0, QString());
+        QTest::qWait(300); // la lettura asincrona dal disco non deve sovrascrivere la bozza
+
+        const DocumentRecord *r = docs.record(id);
+        const bool ok = r && r->kind == DocumentKind::Text && r->filePath == canonFile && r->hasRecoveredDraft &&
+                        !r->forceReadOnly && r->editor && !r->editor->isReadOnly() &&
+                        r->editor->text().contains(QStringLiteral("BOZZA_SVG"));
+        const int count = docs.allDocumentIds().size();
+        SessionManager::clearAllDrafts();
+        QVERIFY2(ok, "La bozza del sorgente SVG non è tornata nella scheda del suo file!");
+        QCOMPARE(count, 1);
+    }
+
     // #12: Digitazione continua senza mai una pausa di 800 ms deve comunque persistere la bozza entro max-wait (5 s)!
     void draft12_continuousTypingPersistsWithinMaxWait()
     {
