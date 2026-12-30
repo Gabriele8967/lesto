@@ -28,7 +28,7 @@ using ProjectId = quint64;  // 0 = Scratch / file esterno; > 0 = progetto aperto
 enum class TextEncoding { Utf8, Utf16LE, Utf16BE, Windows1252, Latin1 };
 enum class EolStyle { LF, CRLF, CR, Mixed };
 enum class LoadState { Unloaded, Loading, Ready, LoadFailed };
-enum class DocumentKind { Text, Pdf, Binary };
+enum class DocumentKind { Text, Pdf, Image, Binary };
 
 struct DiskVersion {
     quint64 dev = 0;
@@ -86,7 +86,7 @@ struct DocumentRecord {
 
     QString languageId;
     QPointer<LatexEditor> editor;
-    QPointer<QWidget> customWidget; // PdfDocumentTab* per PDF, BinaryFilePlaceholder* per binari
+    QPointer<QWidget> customWidget; // PdfDocumentTab* per PDF, ImageDocumentTab* per immagini, BinaryFilePlaceholder* per binari
 
     QWidget *tabWidget() const;
 

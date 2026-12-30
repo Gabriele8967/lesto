@@ -1077,7 +1077,9 @@ void MainWindow::updateTopBar()
     m_wordWrap->syncForDocument(d);
     const bool nonText = d && d->kind != DocumentKind::Text;
     if (nonText) {
-        m_langBtn->setText(d->kind == DocumentKind::Pdf ? tr("PDF") : tr("Binario"));
+        m_langBtn->setText(d->kind == DocumentKind::Pdf     ? tr("PDF")
+                           : d->kind == DocumentKind::Image ? tr("Immagine")
+                                                            : tr("Binario"));
         m_langBtn->setEnabled(false);
         m_runAction->setText(tr("Esegui"));
         m_runAction->setEnabled(false);

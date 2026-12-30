@@ -1,5 +1,6 @@
 #include "DocumentController.h"
 
+#include "ImageDocumentTab.h"
 #include "LanguageProfile.h"
 #include "LatexEditor.h"
 #include "PdfDocumentTab.h"
@@ -755,6 +756,17 @@ DocumentKind DocumentController::detectFileKind(const QString &absPath,
         return DocumentKind::Pdf;
     }
 
+    // 3) Immagini (PNG, JPG, WebP, GIF, BMP, ICO, TIFF, SVG, ecc.) -> scheda visualizzatore immagine.
+    static const QSet<QString> imageExts{
+        QStringLiteral("png"),  QStringLiteral("jpg"),  QStringLiteral("jpeg"), QStringLiteral("webp"),
+        QStringLiteral("gif"),  QStringLiteral("bmp"),  QStringLiteral("ico"),  QStringLiteral("tif"),
+        QStringLiteral("tiff"), QStringLiteral("svg"),  QStringLiteral("ppm"),  QStringLiteral("pgm"),
+        QStringLiteral("pbm"),  QStringLiteral("xbm"),  QStringLiteral("xpm"),  QStringLiteral("avif"),
+        QStringLiteral("heic"),
+    };
+    if (imageExts.contains(fi.suffix().toLower()))
+        return DocumentKind::Image;
+
     if (hasBinaryContent(head))
         return DocumentKind::Binary;
 
@@ -796,8 +808,8 @@ DocumentId DocumentController::openFile(ProjectId ownerProjectId,
     bool detectedPdfByContent = false;
     const DocumentKind kind = detectFileKind(canon, &detectedSize, &detectedPdfByContent);
 
-    // File PDF o binari: scheda dedicata (mai caricati come testo modificabile, nessuna bozza!)
-    if (kind == DocumentKind::Pdf || kind == DocumentKind::Binary) {
+    // File PDF, immagini o binari: scheda dedicata (mai caricati come testo modificabile, nessuna bozza!)
+    if (kind == DocumentKind::Pdf || kind == DocumentKind::Image || kind == DocumentKind::Binary) {
         if (reuseDocId != 0) {
             if (DocumentRecord *cand = record(reuseDocId);
                 cand &&
@@ -816,7 +828,9 @@ DocumentId DocumentController::openFile(ProjectId ownerProjectId,
         rec->filePath = canon;
         rec->isPreview = preview;
         rec->loadState = LoadState::Ready;
-        rec->languageId = (kind == DocumentKind::Pdf) ? QStringLiteral("pdf") : QStringLiteral("binary");
+        rec->languageId = (kind == DocumentKind::Pdf)     ? QStringLiteral("pdf")
+                          : (kind == DocumentKind::Image) ? QStringLiteral("image")
+                                                          : QStringLiteral("binary");
 
         const DocumentId docId = rec->id;
         if (kind == DocumentKind::Pdf) {
@@ -824,6 +838,11 @@ DocumentId DocumentController::openFile(ProjectId ownerProjectId,
             connect(pdfTab, &PdfDocumentTab::openAsReadOnlyTextRequested, this,
                     [this, docId] { openBinaryAsReadOnlyText(docId); });
             rec->customWidget = pdfTab;
+        } else if (kind == DocumentKind::Image) {
+            auto *imgTab = new ImageDocumentTab(canon);
+            connect(imgTab, &ImageDocumentTab::openAsReadOnlyTextRequested, this,
+                    [this, docId] { openBinaryAsReadOnlyText(docId); });
+            rec->customWidget = imgTab;
         } else {
             auto *binW = new BinaryFilePlaceholder(canon, detectedSize);
             connect(binW, &BinaryFilePlaceholder::openAsReadOnlyTextRequested, this,
@@ -1783,6 +1802,9 @@ bool DocumentController::onPathRenamed(const QString &oldPath, const QString &ne
         if (r->kind == DocumentKind::Pdf) {
             if (auto *pdfTab = qobject_cast<PdfDocumentTab *>(r->customWidget.data()))
                 pdfTab->setFilePath(updated);
+        } else if (r->kind == DocumentKind::Image) {
+            if (auto *imgTab = qobject_cast<ImageDocumentTab *>(r->customWidget.data()))
+                imgTab->setFilePath(updated);
         } else if (r->kind == DocumentKind::Binary) {
             if (auto *binW = qobject_cast<BinaryFilePlaceholder *>(r->customWidget.data()))
                 binW->setFilePath(updated);

@@ -1,4 +1,5 @@
 #include "DocumentController.h"
+#include "ImageDocumentTab.h"
 #include "LatexEditor.h"
 #include "MainWindow.h"
 #include "MarkdownPreviewPane.h"
@@ -889,6 +890,69 @@ private slots:
                  "ALTO: l'anteprima/compilazione LaTeX è stata abilitata per un .tex in cartella mai autorizzata!");
         QVERIFY2(win.preview()->startedJobs() == jobsBefore && compileResults == 0,
                  "ALTO: una compilazione LaTeX è partita su un .tex esterno non autorizzato!");
+    }
+
+    void imageViewerTabPngSvgCorruptAndReload()
+    {
+        QTemporaryDir proj;
+        const QString pngPath = proj.path() + QStringLiteral("/grafico.png");
+        const QString svgPath = proj.path() + QStringLiteral("/schema.svg");
+        const QString badPng = proj.path() + QStringLiteral("/corrotto.png");
+
+        QImage img(320, 180, QImage::Format_ARGB32);
+        img.fill(QColor(0x25, 0x63, 0xeb, 0xcc));
+        QVERIFY(img.save(pngPath, "PNG"));
+        writeFile(svgPath,
+                  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"80\" viewBox=\"0 0 120 80\">"
+                  "<rect width=\"120\" height=\"80\" fill=\"#2563eb\"/></svg>\n");
+        writeFile(badPng, "not a valid png file");
+
+        QCOMPARE(DocumentController::detectFileKind(pngPath), DocumentKind::Image);
+        QCOMPARE(DocumentController::detectFileKind(svgPath), DocumentKind::Image);
+        QCOMPARE(DocumentController::detectFileKind(badPng), DocumentKind::Image);
+
+        MainWindow win;
+        win.resize(1200, 800);
+        showAndActivate(win);
+
+        // 1) PNG valido: scheda ImageDocumentTab, dimensioni corrette, zoom e ricarica su modifica disco
+        win.openFile(pngPath, true, false);
+        QCOMPARE(win.activeTab()->kind, DocumentKind::Image);
+        QVERIFY(win.editor() == nullptr);
+        auto *imgTab = qobject_cast<ImageDocumentTab *>(win.activeTab()->customWidget.data());
+        QVERIFY(imgTab != nullptr);
+        QVERIFY(imgTab->hasImage());
+        QCOMPARE(imgTab->imagePixelSize(), QSize(320, 180));
+        imgTab->setActualSize();
+        QVERIFY(qAbs(imgTab->zoomFactor() - 1.0) < 0.01);
+        imgTab->zoomStep(1);
+        QVERIFY(imgTab->zoomFactor() > 1.1);
+        imgTab->setFitToWindow();
+        QVERIFY(imgTab->fitToWindow());
+        QVERIFY(!win.saveTab(win.activeTabIndex(), false));
+
+        // Modifica su disco -> ricarica dimensioni aggiornate
+        QImage img2(640, 240, QImage::Format_RGB32);
+        img2.fill(Qt::green);
+        QVERIFY(img2.save(pngPath, "PNG"));
+        imgTab->reloadFromDisk();
+        QCOMPARE(imgTab->imagePixelSize(), QSize(640, 240));
+
+        // 2) SVG valido
+        win.openFile(svgPath, true, false);
+        QCOMPARE(win.activeTab()->kind, DocumentKind::Image);
+        auto *svgTab = qobject_cast<ImageDocumentTab *>(win.activeTab()->customWidget.data());
+        QVERIFY(svgTab != nullptr);
+        QVERIFY(svgTab->hasImage());
+        QCOMPARE(svgTab->imagePixelSize(), QSize(120, 80));
+
+        // 3) PNG corrotto -> nessun crash, errore chiaro
+        win.openFile(badPng, true, false);
+        QCOMPARE(win.activeTab()->kind, DocumentKind::Image);
+        auto *badTab = qobject_cast<ImageDocumentTab *>(win.activeTab()->customWidget.data());
+        QVERIFY(badTab != nullptr);
+        QVERIFY(!badTab->hasImage());
+        QVERIFY(!badTab->lastError().isEmpty());
     }
 };
 
